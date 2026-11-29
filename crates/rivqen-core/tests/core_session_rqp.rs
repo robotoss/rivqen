@@ -10,7 +10,9 @@
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::too_many_lines
 )]
 
 use rivqen_cache::driver::StorageDriver;
@@ -281,7 +283,10 @@ fn core_session_flow_rqp_first_visit_then_stored_snapshot() {
     assert_eq!(lookup.public, None);
     let key = lookup.request;
     let answer = LookupResult::new(
-        store.read(key.partition, &key.key, UnixTime(WALL)).unwrap().map(Snapshot::new),
+        store
+            .read(key.partition, &key.key, UnixTime(WALL))
+            .unwrap()
+            .map(Snapshot::new),
         store.partition_epoch(key.partition).unwrap(),
         store.site_epoch().unwrap(),
     );
@@ -293,7 +298,12 @@ fn core_session_flow_rqp_first_visit_then_stored_snapshot() {
     assert!(!spec.fallback);
     let id = spec.request;
 
-    let mut head = ResponseMeta::new(id, inputs.status, inputs.response_fields.clone(), inputs.final_url.clone());
+    let mut head = ResponseMeta::new(
+        id,
+        inputs.status,
+        inputs.response_fields.clone(),
+        inputs.final_url.clone(),
+    );
     head.redirected = inputs.redirected;
     head.fields_visible = inputs.fields_visible;
     head.credentials = match inputs.credentials {
@@ -302,11 +312,19 @@ fn core_session_flow_rqp_first_visit_then_stored_snapshot() {
         None => Credentials::Unknown,
     };
     let after_head = engine.handle(now(2), handle, Event::HttpResponseHead(head));
-    assert!(after_head.iter().all(|a| matches!(a, Action::ScheduleTimer(_))), "{after_head:?}");
+    assert!(
+        after_head
+            .iter()
+            .all(|a| matches!(a, Action::ScheduleTimer(_))),
+        "{after_head:?}"
+    );
     let (first, rest) = inputs.body.split_at(inputs.body.len() / 2);
     for part in [first, rest] {
         let chunk = BodyChunk::new(id, part.to_vec());
-        assert_eq!(engine.handle(now(3), handle, Event::HttpBodyChunk(chunk)), Vec::new());
+        assert_eq!(
+            engine.handle(now(3), handle, Event::HttpBodyChunk(chunk)),
+            Vec::new()
+        );
     }
     let actions = engine.handle(now(4), handle, Event::HttpCompleted(id));
     let shown: Vec<_> = actions
@@ -343,5 +361,10 @@ fn core_session_flow_rqp_first_visit_then_stored_snapshot() {
         panic!("{actions:?}");
     };
     assert_eq!(lookup.request, key);
-    assert!(store.read(key.partition, &key.key, UnixTime(WALL)).unwrap().is_some());
+    assert!(
+        store
+            .read(key.partition, &key.key, UnixTime(WALL))
+            .unwrap()
+            .is_some()
+    );
 }

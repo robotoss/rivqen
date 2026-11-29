@@ -125,7 +125,7 @@ fn map(out: &mut Out<'_>, effects: Vec<Effect>) {
                 body: PageBytes::new(body),
             })),
             Effect::AnswerNull(id) => {
-                out.push(Action::Intercept(InterceptAnswer::Null(intercept(id))))
+                out.push(Action::Intercept(InterceptAnswer::Null(intercept(id))));
             }
             Effect::AnswerDocument {
                 intercept: id,

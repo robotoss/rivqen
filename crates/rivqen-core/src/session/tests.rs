@@ -6,6 +6,7 @@
 //! generation, and the outcome maps of results that the RQP stub of the
 //! contract never gives. The flows are integration tests
 //! (`tests/core_session_*.rs`).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use rivqen_model::error::ErrorCode;
 use rivqen_model::limits::ResourceLimits;
@@ -41,7 +42,7 @@ fn core_session_config_rqp_engine_gets_the_settings_and_the_limits() {
         timeout_total_ms: 20_000,
         ..ResourceLimits::default()
     };
-    let mut config = EngineConfig::new(limits.clone());
+    let mut config = EngineConfig::new(limits);
     config.protocols.rqp_allowlist = vec!["https://shop.example.com".to_owned()];
     config.protocols.build = Some(Build::Debug);
     config.protocols.allow_http = true;
@@ -184,7 +185,12 @@ fn core_session_outcome_rqp_results_map_as_core_api_section_3() {
         (RqpOutcome::Stored, None, false, Outcome::FirstLoad),
         (RqpOutcome::Stored, None, true, Outcome::TemplateChanged),
         (RqpOutcome::Patched, None, true, Outcome::DataUpdated),
-        (RqpOutcome::NotModified, None, true, Outcome::CacheHitNotModified),
+        (
+            RqpOutcome::NotModified,
+            None,
+            true,
+            Outcome::CacheHitNotModified,
+        ),
         (RqpOutcome::Normal, None, false, fallback(None)),
         (
             RqpOutcome::Rejected,
@@ -257,10 +263,9 @@ fn core_session_bounds_open_over_the_handle_bound_loads_normally() {
     let mut engine = Engine::new(config).unwrap();
     for _ in 0..MAX_HANDLES {
         let id = engine.sessions.allocate().unwrap();
-        engine.sessions.keep(
-            id,
-            Slot::new(Kind::Rqp(SessionId(id)), String::new()),
-        );
+        engine
+            .sessions
+            .keep(id, Slot::new(Kind::Rqp(SessionId(id)), String::new()));
     }
     let url = "https://shop.example.com/catalog".to_owned();
     let (_, actions) = engine.open(

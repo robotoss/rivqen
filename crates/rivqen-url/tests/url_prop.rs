@@ -249,6 +249,20 @@ fn check_result(input: &str, parsed: &ParsedUrl) -> Result<(), TestCaseError> {
     // The origin of the WHATWG parser of the crate `url`.
     let reference = url::Url::parse(input).unwrap();
     prop_assert_eq!(parsed.origin(), reference.origin().ascii_serialization());
+    // The host: the host of the WHATWG parser, in ASCII lower case, and the
+    // origin is `scheme://host[:port]`.
+    let host = parsed.host();
+    prop_assert_eq!(Some(host), reference.host_str(), "{:?}", input);
+    prop_assert!(!host.is_empty() && !host.bytes().any(|b| b.is_ascii_uppercase()));
+    let port = after_scheme.strip_prefix(host).unwrap_or("-");
+    prop_assert!(
+        port.is_empty()
+            || port
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())),
+        "{:?}",
+        input
+    );
     // The canonical URL is ASCII, at most 3 times U (a `%` becomes `%25`),
     // decodes to the bytes of U, and is a fixed point.
     let cache = parsed.cache_url(&[]);

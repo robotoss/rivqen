@@ -11,7 +11,9 @@
 //! - the serialized origin and the path, for the manifest check (manifest
 //!   and patch section 1.6);
 //! - the canonical URL of the cache key (cache identity section 2, steps 1
-//!   to 6).
+//!   to 6);
+//! - the host, for the site of a cache entry (cache identity rule 5,
+//!   DL-233 L-3; WP-08 S4).
 //!
 //! A host that is not ASCII, a host with a punycode label (a label that
 //! starts with `xn--`, ASCII case-insensitive, also after the
@@ -93,6 +95,9 @@ pub struct ParsedUrl {
     path_start: usize,
     /// Byte offset of the `?` in `binding`, or its length.
     path_end: usize,
+    /// Byte range of the host in `origin`.
+    host_start: usize,
+    host_end: usize,
 }
 
 impl fmt::Debug for ParsedUrl {
@@ -122,6 +127,18 @@ impl ParsedUrl {
     #[must_use]
     pub fn origin(&self) -> &str {
         &self.origin
+    }
+
+    /// The host of the serialized origin, without the scheme and the port:
+    /// a domain in ASCII lower case, a dotted-decimal IPv4 address, or an
+    /// IPv6 address in brackets in the one WHATWG form (`[2001:db8::1]`).
+    /// A host with unusual ASCII characters stays as the WHATWG parser
+    /// writes it (DL-226 I-3).
+    #[must_use]
+    pub fn host(&self) -> &str {
+        self.origin
+            .get(self.host_start..self.host_end)
+            .unwrap_or_default()
     }
 
     /// The path, without the query (manifest and patch section 1.6).
@@ -181,6 +198,7 @@ pub fn parse(input: &str) -> Result<ParsedUrl, UrlError> {
     if !host_is_accepted(&url) {
         return Err(UrlError::Host);
     }
+    let host_len = url.host_str().map_or(0, str::len);
 
     url.set_fragment(None);
     let path_len = url.path().len();
@@ -205,13 +223,39 @@ pub fn parse(input: &str) -> Result<ParsedUrl, UrlError> {
         .get(..path_start)
         .ok_or(UrlError::Syntax)?
         .to_owned();
+    let (host_start, host_end) = host_range(&origin, scheme_name, host_len)?;
     Ok(ParsedUrl {
         scheme,
         binding,
         origin,
         path_start,
         path_end,
+        host_start,
+        host_end,
     })
+}
+
+/// The byte range of the host in a serialized origin
+/// `scheme://host[:port]` whose host is `host_len` bytes long. Fail closed
+/// (`Syntax`) when the origin does not have that form, or when the host is
+/// empty or has an ASCII upper-case letter: the WHATWG serializer writes
+/// neither, so these checks do not fail with the `url` of this build.
+fn host_range(origin: &str, scheme: &str, host_len: usize) -> Result<(usize, usize), UrlError> {
+    let start = scheme.len().checked_add(3).ok_or(UrlError::Syntax)?;
+    let end = start.checked_add(host_len).ok_or(UrlError::Syntax)?;
+    let prefix_ok = origin
+        .strip_prefix(scheme)
+        .is_some_and(|rest| rest.starts_with("://"));
+    let host = origin.get(start..end).ok_or(UrlError::Syntax)?;
+    let rest = origin.get(end..).ok_or(UrlError::Syntax)?;
+    let port_ok = rest.is_empty()
+        || rest
+            .strip_prefix(':')
+            .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()));
+    if !prefix_ok || host.is_empty() || !port_ok || host.bytes().any(|b| b.is_ascii_uppercase()) {
+        return Err(UrlError::Syntax);
+    }
+    Ok((start, end))
 }
 
 /// The host check after the parse: a host is present, and no label of it
@@ -225,7 +269,29 @@ fn host_is_accepted(url: &url::Url) -> bool {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use super::host_is_accepted;
+    use super::{UrlError, host_is_accepted, host_range};
+
+    #[test]
+    fn host_range_fails_closed_for_an_origin_of_another_form() {
+        assert_eq!(host_range("https://a.example", "https", 9), Ok((8, 17)));
+        assert_eq!(host_range("https://[::1]:80", "https", 5), Ok((8, 13)));
+        for (origin, len) in [
+            ("https://a.example", 8),    // the rest is not a port
+            ("https://a.example", 10),   // over the end
+            ("https://A.example", 9),    // upper case
+            ("https://", 0),             // no host
+            ("http://a.example", 9),     // another scheme
+            ("https:/a.example", 9),     // no `://`
+            ("https://a.example:", 9),   // an empty port
+            ("https://a.example:8x", 9), // a port that is not digits
+        ] {
+            assert_eq!(
+                host_range(origin, "https", len),
+                Err(UrlError::Syntax),
+                "{origin}"
+            );
+        }
+    }
 
     #[test]
     fn host_check_after_parse() {

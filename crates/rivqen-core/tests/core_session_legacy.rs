@@ -589,6 +589,50 @@ fn core_session_partition_event_after_a_delivery_gives_no_load() {
     assert_eq!(actions.last(), Some(&Action::SessionClosed));
 }
 
+/// The stop by `Event::PartitionChanged` of a Standard session that
+/// answered an intercept gives no normal load: FSM-06 counts the answer of
+/// the intercept as a delivery.
+#[test]
+fn core_session_partition_event_after_an_intercept_document_gives_no_load() {
+    let fixture = fixture("FX-LEG-CL-CS01-S");
+    let mut adapter = Adapter::new(&fixture);
+    let (handle, _) = adapter.open();
+    adapter.pump();
+    let answer = adapter.event(handle, Event::Intercept(InterceptId(9)));
+    assert!(matches!(
+        answer.first(),
+        Some(Action::Intercept(InterceptAnswer::Head { .. }))
+    ));
+    let actions = adapter.event(handle, Event::PartitionChanged);
+    assert!(
+        !actions.iter().any(|a| matches!(a, Action::LoadNormally(_))),
+        "{actions:?}"
+    );
+    assert_eq!(results(&actions).len(), 1);
+    assert_eq!(actions.last(), Some(&Action::SessionClosed));
+}
+
+/// The intercept that the stop answers with no document (`Null`) counts as
+/// the delivery too.
+#[test]
+fn core_session_partition_event_answering_the_intercept_with_null_gives_no_load() {
+    let fixture = fixture("FX-LEG-CL-CS01-S");
+    let mut adapter = Adapter::new(&fixture);
+    let (handle, _) = adapter.open();
+    // The session has no document yet: the intercept waits.
+    assert_eq!(adapter.event(handle, Event::Intercept(InterceptId(9))), []);
+    let actions = adapter.event(handle, Event::PartitionChanged);
+    assert!(
+        actions.contains(&Action::Intercept(InterceptAnswer::Null(InterceptId(9)))),
+        "{actions:?}"
+    );
+    assert!(
+        !actions.iter().any(|a| matches!(a, Action::LoadNormally(_))),
+        "{actions:?}"
+    );
+    assert_eq!(actions.last(), Some(&Action::SessionClosed));
+}
+
 #[test]
 fn core_session_partition_event_stops_only_its_session() {
     let fixture = fixture("FX-LEG-CL-CS01-Q");

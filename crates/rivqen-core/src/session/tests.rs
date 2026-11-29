@@ -469,3 +469,116 @@ fn core_session_bounds_closed_legacy_slots_are_freed_oldest_first() {
     assert!(engine.sessions.get_mut(third).is_some());
     assert_eq!(engine.sessions.len(), 3, "only one slot is freed");
 }
+
+#[test]
+fn core_session_handle_keeps_its_id_and_generation() {
+    let handle = SessionHandle::new(5, 9);
+    assert_eq!((handle.id(), handle.generation()), (5, 9));
+    assert_eq!(
+        format!("{handle:?}"),
+        "SessionHandle { id: 5, generation: 9 }"
+    );
+}
+
+#[test]
+fn core_session_debug_slot_has_exact_text_without_the_url() {
+    let url = "https://shop.example.com/catalog".to_owned();
+    let mut slot = Slot::new(Kind::Rqp(SessionId(77)), url);
+    assert_eq!(
+        format!("{slot:?}"),
+        "Slot { generation: 0, kind: Rqp(SessionId(77)), url_len: 32, delivered: false, \
+         closed: false, found: false, requests: 0 }"
+    );
+    slot.generation = 4;
+    slot.delivered = true;
+    slot.closed = true;
+    slot.found = true;
+    slot.requests = vec![
+        (RequestId::new(1), ExchangeId(0)),
+        (RequestId::new(2), ExchangeId(1)),
+    ];
+    assert_eq!(
+        format!("{slot:?}"),
+        "Slot { generation: 4, kind: Rqp(SessionId(77)), url_len: 32, delivered: true, \
+         closed: true, found: true, requests: 2 }"
+    );
+}
+
+#[cfg(feature = "legacy")]
+#[test]
+fn core_session_debug_slot_names_the_legacy_kind() {
+    let slot = Slot::new(Kind::Legacy(SessionId(3)), String::new());
+    assert_eq!(
+        format!("{slot:?}"),
+        "Slot { generation: 0, kind: Legacy(SessionId(3)), url_len: 0, delivered: false, \
+         closed: false, found: false, requests: 0 }"
+    );
+}
+
+#[test]
+fn core_session_debug_protocol_config_has_exact_text_without_the_origins() {
+    #[allow(unused_mut)]
+    let mut config = ProtocolConfig {
+        rqp_allowlist: vec!["https://shop.example.com".to_owned()],
+        build: Some(Build::Debug),
+        allow_http: true,
+        public_enabled: true,
+        public_origins: vec!["https://a.example.com".to_owned(); 2],
+        authenticated_cache: true,
+        ..ProtocolConfig::default()
+    };
+    let text = format!("{config:?}");
+    assert!(!text.contains("example"), "{text}");
+    #[cfg(not(feature = "legacy"))]
+    {
+        assert_eq!(
+            text,
+            "ProtocolConfig { rqp_allowlist: 1, build: Some(Debug), allow_http: true, \
+             public_enabled: true, public_origins: 2, authenticated_cache: true }"
+        );
+        assert_eq!(
+            format!("{:?}", ProtocolConfig::default()),
+            "ProtocolConfig { rqp_allowlist: 0, build: None, allow_http: false, \
+             public_enabled: false, public_origins: 0, authenticated_cache: false }"
+        );
+    }
+    #[cfg(feature = "legacy")]
+    {
+        config.legacy_origins = vec!["https://legacy.example.com".to_owned(); 3];
+        let period = rivqen_session::legacy::types::DEFAULT_UNAVAILABLE_TIME_MS;
+        assert_eq!(
+            format!("{config:?}"),
+            format!(
+                "ProtocolConfig {{ rqp_allowlist: 1, build: Some(Debug), allow_http: true, \
+                 public_enabled: true, public_origins: 2, authenticated_cache: true, \
+                 legacy_origins: 3, legacy: LegacyOptions {{ presentation: Quick, \
+                 accept_diff: true, unavailable_time_ms: {period}, \
+                 support_local_server: false }} }}"
+            )
+        );
+    }
+}
+
+#[test]
+fn core_session_debug_open_request_has_exact_text_without_url_or_nonce() {
+    let mut open = OpenRequest::new(
+        "https://shop.example.com/catalog".to_owned(),
+        PARTITION,
+        Secret::new([1; 32]),
+    );
+    open.platform_fields = vec![FieldLine::new("x-secret", "value-1234")];
+    open.nonce = Some([9; 16]);
+    open.anonymous = true;
+    open.network_valid = false;
+    assert_eq!(
+        format!("{open:?}"),
+        "OpenRequest { url_len: 32, partition: PartitionId(03030303), anonymous: true, \
+         network_valid: false, platform_fields: 1, nonce: true, .. }"
+    );
+    let plain = OpenRequest::new(String::new(), PARTITION, Secret::new([1; 32]));
+    assert_eq!(
+        format!("{plain:?}"),
+        "OpenRequest { url_len: 0, partition: PartitionId(03030303), anonymous: false, \
+         network_valid: true, platform_fields: 0, nonce: false, .. }"
+    );
+}

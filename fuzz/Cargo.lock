@@ -134,6 +134,7 @@ checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
 dependencies = [
  "block-buffer",
  "crypto-common",
+ "ctutils",
 ]
 
 [[package]]
@@ -175,6 +176,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hmac"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f"
+dependencies = [
+ "digest",
+]
+
+[[package]]
 name = "hybrid-array"
 version = "0.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -208,6 +218,12 @@ checksum = "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9"
 dependencies = [
  "hybrid-array",
 ]
+
+[[package]]
+name = "itoa"
+version = "1.0.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jobserver"
@@ -245,6 +261,12 @@ dependencies = [
  "pkg-config",
  "vcpkg",
 ]
+
+[[package]]
+name = "memchr"
+version = "2.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "percent-encoding"
@@ -302,6 +324,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rivqen-core"
+version = "0.1.0"
+dependencies = [
+ "rivqen-cache",
+ "rivqen-model",
+ "rivqen-proto",
+ "rivqen-proto-legacy",
+ "rivqen-session",
+ "rivqen-template",
+ "rivqen-url",
+]
+
+[[package]]
 name = "rivqen-diff"
 version = "0.1.0"
 dependencies = [
@@ -317,12 +352,14 @@ version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
  "rivqen-cache",
+ "rivqen-core",
  "rivqen-diff",
  "rivqen-model",
  "rivqen-proto",
  "rivqen-proto-legacy",
  "rivqen-store",
  "rivqen-template",
+ "rivqen-testkit",
  "rivqen-url",
 ]
 
@@ -358,6 +395,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "rivqen-session"
+version = "0.1.0"
+dependencies = [
+ "hmac",
+ "rivqen-cache",
+ "rivqen-diff",
+ "rivqen-integrity",
+ "rivqen-model",
+ "rivqen-proto",
+ "rivqen-proto-legacy",
+ "rivqen-template",
+ "rivqen-url",
+ "sha2",
+]
+
+[[package]]
 name = "rivqen-store"
 version = "0.1.0"
 dependencies = [
@@ -377,6 +430,18 @@ dependencies = [
  "rivqen-integrity",
  "rivqen-model",
  "rivqen-proto",
+]
+
+[[package]]
+name = "rivqen-testkit"
+version = "0.1.0"
+dependencies = [
+ "rivqen-cache",
+ "rivqen-integrity",
+ "rivqen-model",
+ "rivqen-proto",
+ "rivqen-url",
+ "serde_json",
 ]
 
 [[package]]
@@ -427,6 +492,19 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
+]
+
+[[package]]
+name = "serde_json"
+version = "1.0.151"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+dependencies = [
+ "itoa",
+ "memchr",
+ "serde",
+ "serde_core",
+ "zmij",
 ]
 
 [[package]]
@@ -534,3 +612,9 @@ name = "zeroize"
 version = "1.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e13084392c5e4bc371903e2935a5eaeed24905a7511356b883835e18a78f6879"
+
+[[package]]
+name = "zmij"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"

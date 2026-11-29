@@ -55,9 +55,11 @@
 //! - No action names a session after its `SessionClosed`; `SessionClosed`
 //!   is the last action of its list. A close for another reason than
 //!   `cancel` comes after a delivery (a document, a normal load, an
-//!   intercept answer; FSM-06). `cancel` gives no normal load, ends an
-//!   open session with `SessionClosed`, and a second `cancel` gives
-//!   nothing (FSM-04).
+//!   intercept answer; FSM-06). `cancel` and `NavigationCancelled` give
+//!   no normal load, end an open session with `SessionClosed`, and a
+//!   second `cancel` gives nothing (FSM-04). `PartitionChanged` of a
+//!   handle stops its session as a partition change does (FSM-06 holds)
+//!   and gives no cache write (DL-238 L-1).
 //! - An origin with no protocol gets one `LoadNormally` and no other
 //!   action. Every `LoadNormally` names the URL of its navigation.
 //! - An RQP navigation sends at most two requests, the second one the
@@ -399,13 +401,20 @@ impl Run {
     }
 
     fn event(&mut self, index: usize, event: Event) {
-        let cause = if matches!(event, Event::NavigationCancelled | Event::PartitionChanged) {
+        let cause = if matches!(event, Event::NavigationCancelled) {
             Cause::Cancel
         } else {
             Cause::Other
         };
+        let stop = matches!(event, Event::PartitionChanged);
         let handle = self.tracks[index].handle;
         let actions = self.engine.handle(self.now(), handle, event);
+        if stop {
+            assert!(
+                !actions.iter().any(|a| matches!(a, Action::CommitCache(_))),
+                "a write at the partition event of a handle"
+            );
+        }
         self.record(index, &actions, cause);
     }
 

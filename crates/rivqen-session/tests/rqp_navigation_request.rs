@@ -3,7 +3,13 @@
 
 //! The request of an RQP navigation (negotiation sections 6.1 and 6.2;
 //! WP-08 S3 T-01): `rqp_navigation_request_*`.
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
 
 mod rqp_navigation_support;
 
@@ -248,7 +254,7 @@ fn rqp_navigation_request_broken_snapshot_gives_a_normal_load() {
     s.meta.blocks = vec![block; 257];
     let plan = plan(Some(&s), Some(nonce()), false);
     assert!(!plan.rqp);
-    assert!(plan.fields.is_empty());
+    assert_eq!(plan.fields, Vec::new());
     assert!(!plan.offered_delta && plan.nonce.is_none() && plan.if_none_match.is_none());
     // Without a nonce the block list is not sent, so the request still has
     // its `If-None-Match`.

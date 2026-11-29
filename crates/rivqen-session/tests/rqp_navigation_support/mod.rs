@@ -6,7 +6,7 @@
 //! client fixtures, and a response view with neutral facts.
 //!
 //! Each test binary uses a part of these helpers.
-#![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
+#![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use rivqen_cache::key::Partition;
 use rivqen_cache::partition::Credentials;

@@ -3,7 +3,13 @@
 
 //! A `304` of an RQP navigation (negotiation section 6.3 item 1; H-58,
 //! DL-036, H-65, H-81; WP-08 S3 T-01): `rqp_navigation_304_*`.
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
 
 mod rqp_navigation_support;
 

@@ -139,3 +139,36 @@ fn rqp_navigation_other_debug_has_no_content() {
     // DL-231 (a): the store decision is in Debug.
     assert!(format!("{d:?}").contains("stored: true"), "{d:?}");
 }
+
+/// The exact `Debug` texts of the contract types: kinds, codes, counts and
+/// lengths only.
+#[test]
+fn rqp_navigation_other_debug_texts_are_exact() {
+    let id = "FX-RQ-C32-NONCE-ACCEPTED";
+    let s = snapshot(id, Partition::Scoped(P));
+    let plan = plan(Some(&s), Some(nonce_of(id)), false);
+    let (body, fields) = (body(id), fields(id));
+    let response = view(200, &fields, &body);
+    let d = decide(&config(), &plan, P, Some(&s), &response);
+    let new = d.snapshot.as_ref().unwrap();
+    assert_eq!(
+        format!("{:?}", config()),
+        "RqpConfig { allowlist: 1, build: Release, allow_http: false, \
+         public_enabled: false, public_origins: 0, authenticated_cache: false, .. }"
+    );
+    assert_eq!(
+        format!("{plan:?}"),
+        "RequestPlan { fields: 6, rqp: true, offered_delta: true, nonce: true, \
+         if_none_match: true, fallback: false, .. }"
+    );
+    assert_eq!(
+        format!("{response:?}"),
+        "ResponseView { redirected: false, status: 200, fields: 3, body_len: 115, \
+         fields_visible: true, credentials: Absent, partition_changed: false, .. }"
+    );
+    assert_eq!(
+        format!("{new:?}"),
+        "NewSnapshot { partition: Scoped(PartitionId(01010101)), from_delta: true, \
+         original_len: 266, blocks: 3, .. }"
+    );
+}

@@ -8,7 +8,6 @@
 //! (`tests/core_session_*.rs`).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use rivqen_model::error::ErrorCode;
 use rivqen_model::limits::ResourceLimits;
 use rivqen_session::common::Deadlines;
 use rivqen_session::rqp::types::RqpOutcome;
@@ -278,9 +277,87 @@ fn core_session_handle_failure_kinds_keep_their_kind() {
     for (kind, want) in cases {
         assert_eq!(rqp::transport(kind), want);
     }
-    let id = rivqen_model::ids::RequestId::new(41);
-    assert_eq!(rqp::request_id(rqp::exchange(id)), id);
-    assert_eq!(rqp::exchange(id).0, 41);
+}
+
+#[test]
+fn core_session_handle_request_ids_are_given_once_up_to_the_last() {
+    let mut ids = RequestIds::new();
+    assert_eq!(ids.allocate(), Some(RequestId::FIRST));
+    assert_eq!(ids.allocate(), Some(RequestId::new(1)));
+    ids.next = Some(RequestId::new(u64::MAX));
+    assert_eq!(ids.allocate(), Some(RequestId::new(u64::MAX)));
+    assert_eq!(ids.allocate(), None, "no id is given twice");
+    assert_eq!(ids.allocate(), None);
+}
+
+fn rqp_engine() -> Engine {
+    let mut config = EngineConfig::default();
+    config.protocols.rqp_allowlist = vec!["https://shop.example.com".to_owned()];
+    Engine::new(config).unwrap()
+}
+
+fn open_request(url: &str) -> OpenRequest {
+    OpenRequest::new(url.to_owned(), PARTITION, Secret::new([1; 32]))
+}
+
+/// The actions of a session that could get no request id: no request, one
+/// normal load of `url`, a fallback result, the close (the timer of the
+/// engine may stay; its tick gives no action).
+fn assert_fails_closed(actions: &[Action], url: &str) {
+    let kinds: Vec<_> = actions
+        .iter()
+        .filter(|a| !matches!(a, Action::ScheduleTimer(_)))
+        .collect();
+    let [
+        Action::LoadNormally(load),
+        Action::Result(result),
+        Action::SessionClosed,
+    ] = kinds.as_slice()
+    else {
+        panic!("{actions:?}");
+    };
+    assert_eq!(load.url, url);
+    assert!(matches!(result.outcome, Outcome::Fallback(_)), "{result:?}");
+}
+
+#[test]
+fn core_session_handle_request_ids_used_up_load_normally_and_close() {
+    // DL-238 M-2: with no request id left, the session cannot get its
+    // answers: a normal load, no request, the close.
+    let mut engine = rqp_engine();
+    let url = "https://shop.example.com/catalog";
+    let (handle, _) = engine.open(now(), open_request(url));
+    engine.sessions.requests.next = None;
+    let actions = engine.handle(
+        now(),
+        handle,
+        Event::CacheResult(LookupResult::new(None, Epoch(1), Epoch(1))),
+    );
+    assert_fails_closed(&actions, url);
+    assert_eq!(engine.sessions.len(), 0, "the closed RQP session goes");
+    assert_eq!(engine.cancel(now(), handle), Vec::new());
+}
+
+#[test]
+fn core_session_handle_request_ids_full_map_of_a_handle_loads_normally() {
+    let mut engine = rqp_engine();
+    let url = "https://shop.example.com/catalog";
+    let (handle, _) = engine.open(now(), open_request(url));
+    let slot = engine.sessions.get_mut(handle).unwrap();
+    for n in 0..MAX_REQUESTS_PER_SESSION {
+        slot.requests.push((
+            RequestId::new(u64::MAX - n as u64),
+            ExchangeId(u64::MAX - n as u64),
+        ));
+    }
+    let actions = engine.handle(
+        now(),
+        handle,
+        Event::CacheResult(LookupResult::new(None, Epoch(1), Epoch(1))),
+    );
+    assert_fails_closed(&actions, url);
+    // The id was not taken from the engine counter.
+    assert_eq!(engine.sessions.requests.next, Some(RequestId::FIRST));
 }
 
 #[test]
@@ -313,4 +390,86 @@ fn core_session_bounds_open_over_the_handle_bound_loads_normally() {
     );
     assert_eq!(actions, vec![Action::LoadNormally(LoadUrl { url })]);
     assert_eq!(engine.sessions.len(), MAX_HANDLES);
+}
+
+/// An engine with an RQP origin and a legacy origin, and a table of
+/// `max_handles` handles.
+#[cfg(feature = "legacy")]
+fn mixed_engine(max_handles: usize) -> Engine {
+    let mut config = EngineConfig::default();
+    config.protocols.legacy_origins = vec!["https://legacy.example.com".to_owned()];
+    let mut engine = Engine::new(config).unwrap();
+    engine.sessions.max_handles = max_handles;
+    engine
+}
+
+#[cfg(feature = "legacy")]
+#[test]
+fn core_session_bounds_closed_legacy_slots_are_freed_when_full() {
+    // DL-238 CR-1: a full table first destroys the closed legacy sessions,
+    // oldest first; the legacy engine frees their keys (CL-07).
+    const OTHER: PartitionId = PartitionId::from_bytes([4; 32]);
+    let first_url = "https://legacy.example.com/a";
+    let mut engine = mixed_engine(2);
+    let (stopped, actions) = engine.open(now(), open_request(first_url));
+    assert!(matches!(actions.as_slice(), [Action::CacheLookup(_)]));
+    let groups = engine.on_partition_changed(now(), PARTITION);
+    assert_eq!(groups.len(), 2, "the revoke and the stopped session");
+    assert!(engine.sessions.get_mut(stopped).unwrap().closed);
+    let mut other = OpenRequest::new(
+        "https://legacy.example.com/b".to_owned(),
+        OTHER,
+        Secret::new([1; 32]),
+    );
+    other.anonymous = true;
+    let (open, actions) = engine.open(now(), other);
+    assert!(matches!(actions.as_slice(), [Action::CacheLookup(_)]));
+    assert_eq!(engine.sessions.len(), 2, "the table is full");
+
+    // The key of the stopped session is taken until its destroy; the full
+    // table destroys it, so the same key opens again.
+    let (again, actions) = engine.open(now(), open_request(first_url));
+    assert!(
+        matches!(actions.as_slice(), [Action::CacheLookup(_)]),
+        "{actions:?}"
+    );
+    assert_eq!(engine.sessions.len(), 2);
+    assert!(engine.sessions.get_mut(stopped).is_none(), "the slot went");
+    assert_eq!(engine.cancel(now(), stopped), Vec::new());
+    assert!(engine.sessions.get_mut(open).is_some());
+    assert!(engine.sessions.get_mut(again).is_some());
+
+    // No closed slot remains: the open is refused.
+    let url = "https://legacy.example.com/c";
+    let (_, actions) = engine.open(now(), open_request(url));
+    assert_eq!(
+        actions,
+        vec![Action::LoadNormally(LoadUrl {
+            url: url.to_owned()
+        })]
+    );
+    assert_eq!(engine.sessions.len(), 2);
+}
+
+#[cfg(feature = "legacy")]
+#[test]
+fn core_session_bounds_closed_legacy_slots_are_freed_oldest_first() {
+    let mut engine = mixed_engine(3);
+    let mut handles = Vec::new();
+    for path in ["a", "b", "c"] {
+        let url = format!("https://legacy.example.com/{path}");
+        let (handle, _) = engine.open(now(), open_request(&url));
+        handles.push(handle);
+    }
+    let _ = engine.on_partition_changed(now(), PARTITION);
+    assert_eq!(engine.sessions.len(), 3);
+    let (_, actions) = engine.open(now(), open_request("https://legacy.example.com/d"));
+    assert!(matches!(actions.as_slice(), [Action::CacheLookup(_)]));
+    assert!(
+        engine.sessions.get_mut(handles[0]).is_none(),
+        "the oldest goes"
+    );
+    assert!(engine.sessions.get_mut(handles[1]).is_some());
+    assert!(engine.sessions.get_mut(handles[2]).is_some());
+    assert_eq!(engine.sessions.len(), 3, "only one slot is freed");
 }

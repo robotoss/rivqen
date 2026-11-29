@@ -25,8 +25,14 @@
 //! - `SessionClosed` is the last action of its list. A session that closes
 //!   for another reason than `cancel` has a delivery to the web view (a
 //!   document, a normal load of the URL of the navigation, an intercept
-//!   answer) before it (FSM-06). `cancel` gives no normal load and ends an
-//!   open session with `SessionClosed`; a second `cancel` gives nothing.
+//!   answer) before it (FSM-06). `cancel` and `NavigationCancelled` give
+//!   no normal load and end an open session with `SessionClosed`; a second
+//!   `cancel` gives nothing. `PartitionChanged` of a handle stops its
+//!   session as a partition change does (FSM-06 holds) and gives no cache
+//!   write: the revoke comes from `on_partition_changed` (DL-238 L-1).
+//! - Every `SendHttpRequest` of the engine has a new request id: no two
+//!   requests of one engine share an id (data model section 1, DL-238
+//!   M-2).
 //! - An RQP navigation sends at most two requests: the request, then at
 //!   most one fallback load (`RequestSpec::fallback`). A legacy navigation
 //!   sends at most one (S4 has no refresh). No session sends for an origin
@@ -431,6 +437,8 @@ struct Run {
     mono: u64,
     tracks: Vec<Track>,
     trace: Trace,
+    /// Every request id that the engine gave, in any session.
+    request_ids: Vec<RequestId>,
 }
 
 impl Run {
@@ -443,6 +451,7 @@ impl Run {
             mono: 0,
             tracks: Vec::new(),
             trace: Vec::new(),
+            request_ids: Vec::new(),
         }
     }
 
@@ -501,6 +510,14 @@ impl Run {
     fn record(&mut self, index: usize, actions: Vec<Action>, cause: Cause) -> TestCaseResult {
         check(&mut self.tracks[index], &actions, cause)?;
         for action in &actions {
+            if let Action::SendHttpRequest(spec) = action {
+                prop_assert!(
+                    !self.request_ids.contains(&spec.request),
+                    "a request id of the engine used twice: {:?}",
+                    spec.request
+                );
+                self.request_ids.push(spec.request);
+            }
             if let Action::CommitCache(txn) = action {
                 self.store
                     .apply(txn.clone().into_transaction())
@@ -512,13 +529,21 @@ impl Run {
     }
 
     fn event(&mut self, index: usize, event: Event) -> TestCaseResult {
-        let cause = if matches!(event, Event::NavigationCancelled | Event::PartitionChanged) {
+        let cause = if matches!(event, Event::NavigationCancelled) {
             Cause::Cancel
         } else {
             Cause::Other
         };
+        let stop = matches!(event, Event::PartitionChanged);
         let handle = self.tracks[index].handle;
         let actions = self.engine.handle(self.now(), handle, event);
+        if stop {
+            prop_assert!(
+                !actions.iter().any(|a| matches!(a, Action::CommitCache(_))),
+                "a write at the partition event of a handle: {:?}",
+                actions
+            );
+        }
         self.record(index, actions, cause)
     }
 

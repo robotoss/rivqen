@@ -6,9 +6,9 @@
 
 use rivqen_cache::key::Partition;
 use rivqen_model::error::ErrorCode;
-use rivqen_model::ids::{CacheKey as ModelCacheKey, RequestId};
+use rivqen_model::ids::CacheKey as ModelCacheKey;
 use rivqen_model::safe::PageBytes;
-use rivqen_session::common::{ExchangeId, TransportError};
+use rivqen_session::common::TransportError;
 use rivqen_session::rqp::engine::{RqpEffect, RqpInput, RqpLookup, RqpResponseHead};
 use rivqen_session::rqp::types::RqpOutcome;
 
@@ -22,16 +22,6 @@ use crate::event::{Event, HttpFailureKind, Snapshot};
 /// The status of a document that the RQP session gives to the web view.
 const DOCUMENT_STATUS: u16 = 200;
 
-/// The exchange of the answers to the request `request`.
-pub(super) const fn exchange(request: RequestId) -> ExchangeId {
-    ExchangeId(request.get())
-}
-
-/// The request id of `exchange`.
-pub(super) const fn request_id(exchange: ExchangeId) -> RequestId {
-    RequestId::new(exchange.0)
-}
-
 /// The transport error of a failure kind.
 pub(super) const fn transport(kind: HttpFailureKind) -> TransportError {
     match kind {
@@ -43,7 +33,8 @@ pub(super) const fn transport(kind: HttpFailureKind) -> TransportError {
 }
 
 /// The input of an RQP session for `event`, or `None` when the session has
-/// no input for it. A lookup answer sets [`Slot::found`].
+/// no input for it: also an HTTP event with a request id that the handle
+/// did not give (DL-238 M-2). A lookup answer sets [`Slot::found`].
 pub(super) fn input(event: Event, slot: &mut Slot) -> Option<RqpInput> {
     match event {
         Event::CacheResult(result) => {
@@ -57,7 +48,7 @@ pub(super) fn input(event: Event, slot: &mut Slot) -> Option<RqpInput> {
             })))
         }
         Event::HttpResponseHead(meta) => Some(RqpInput::ResponseHead(Box::new(RqpResponseHead {
-            exchange: exchange(meta.request),
+            exchange: slot.exchange(meta.request)?,
             status: meta.status,
             fields: meta.fields,
             final_url: meta.final_url,
@@ -66,19 +57,19 @@ pub(super) fn input(event: Event, slot: &mut Slot) -> Option<RqpInput> {
             credentials: meta.credentials,
         }))),
         Event::HttpBodyChunk(chunk) => Some(RqpInput::BodyChunk {
-            exchange: exchange(chunk.request),
+            exchange: slot.exchange(chunk.request)?,
             bytes: chunk.bytes,
         }),
         Event::HttpCompleted(request) => Some(RqpInput::BodyEnd {
-            exchange: exchange(request),
+            exchange: slot.exchange(request)?,
         }),
         Event::HttpFailed(failure) => Some(RqpInput::TransportFailed {
-            exchange: exchange(failure.request),
+            exchange: slot.exchange(failure.request)?,
             error: transport(failure.kind),
         }),
         Event::Tick(_) => Some(RqpInput::Tick),
         // RQP has no web view, page or bridge input in WP-08; the cancel
-        // and the partition change are `Engine::cancel`.
+        // is `Engine::cancel` and the partition change `Engine::stop`.
         Event::WebViewReady
         | Event::BridgeReady
         | Event::PageRendered
@@ -129,11 +120,15 @@ fn map(out: &mut Out<'_>, effects: Vec<RqpEffect>) {
                     public: public.map(key),
                 }));
             }
-            RqpEffect::Send(request) => out.push(Action::SendHttpRequest(RequestSpec {
-                request: request_id(request.exchange),
-                fields: request.fields,
-                fallback: request.fallback,
-            })),
+            RqpEffect::Send(request) => match out.request(request.exchange) {
+                Some(id) => out.push(Action::SendHttpRequest(RequestSpec {
+                    request: id,
+                    fields: request.fields,
+                    fallback: request.fallback,
+                })),
+                // No request id: the session cannot get its answers.
+                None => out.defect(),
+            },
             RqpEffect::Show { document } => out.push(Action::LoadDocument(Document {
                 status: DOCUMENT_STATUS,
                 fields: Vec::new(),
@@ -165,4 +160,29 @@ pub(super) fn apply(
         map(out, destroy());
         out.close();
     }
+}
+
+/// The stop of an RQP session for `Event::PartitionChanged` (DL-238 L-1):
+/// `destroy` are the effects of the destroy of the session. Its result and
+/// its close are replaced by the stop of the RQP engine: a normal load when
+/// nothing was delivered, the result `Rejected` with `code`, the close. The
+/// destroy gives no other effect; one that the facade does not know only
+/// marks a defect, and the normal load and the close follow anyway (the
+/// session is already gone in its engine).
+pub(super) fn stop(out: &mut Out<'_>, destroy: Vec<RqpEffect>, code: ErrorCode) {
+    let rest = destroy
+        .into_iter()
+        .filter(|effect| !matches!(effect, RqpEffect::Result { .. } | RqpEffect::Closed))
+        .collect();
+    map(out, rest);
+    if !out.slot.delivered {
+        out.load_normally();
+    }
+    let found = out.slot.found;
+    out.push(Action::Result(result(
+        RqpOutcome::Rejected,
+        Some(code),
+        found,
+    )));
+    out.close();
 }

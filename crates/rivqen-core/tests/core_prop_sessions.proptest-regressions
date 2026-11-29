@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 7221ff3b206209ede89ef335f25d051b49baaef84533f05f0f8a9844c1dd4722 # shrinks to settings = Settings { public: false, standard: false, max_sessions: 2 }, ops = [Open { target: 0, other: false, nonce: false, network: false }, Cancel { h: 0, how: 2 }]

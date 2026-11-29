@@ -36,8 +36,19 @@
 //! - An effect that the facade does not know (a variant that a later
 //!   version of a session engine adds) is a defect: the facade gives
 //!   [`Action::LoadNormally`] and destroys the session (fail closed).
-//! - Bounds: at most [`MAX_HANDLES`] handles with a session; over it,
-//!   [`Engine::open`] gives a normal load and no session. The facade copies
+//! - Request ids (data model section 1, DL-238 M-2): the facade gives each
+//!   request of a session (each `Send` effect) a [`RequestId`] from one
+//!   checked counter of the engine, so no two requests of one engine have
+//!   the same id, and no id is used again. Each handle keeps the map from
+//!   its ids to the exchanges of its session (at most
+//!   [`MAX_REQUESTS_PER_SESSION`]); an HTTP event with an id that is not in
+//!   the map of its handle (an id of another session, or of no request)
+//!   gives no action. When the counter or the map is used up, the session
+//!   gets a normal load and is destroyed (fail closed, as a defect).
+//! - Bounds: at most [`MAX_HANDLES`] handles with a session. When the table
+//!   is full, [`Engine::open`] first destroys the closed legacy sessions,
+//!   oldest handle first (their CL-07 keys, DL-238 CR-1); when no closed
+//!   slot remains, it gives a normal load and no session. The facade copies
 //!   no body: it moves the bytes of the event into the session input and of
 //!   the effect into the action. It keeps the URL of the navigation per
 //!   session (at most `rivqen_url::MAX_URL_BYTES`).
@@ -56,12 +67,13 @@ use std::collections::BTreeMap;
 
 use rivqen_cache::key::Partition;
 use rivqen_cache::txn::{CacheTransaction, Epoch, Expect, Preconditions, TxnOp, Writer};
+use rivqen_model::error::ErrorCode;
 use rivqen_model::http::FieldLine;
-use rivqen_model::ids::PartitionId;
+use rivqen_model::ids::{PartitionId, RequestId};
 use rivqen_model::safe::Secret;
 use rivqen_proto::types::Nonce;
 pub use rivqen_session::common::Now;
-use rivqen_session::common::SessionId;
+use rivqen_session::common::{ExchangeId, SessionId};
 #[cfg(feature = "legacy")]
 pub use rivqen_session::legacy::types::Presentation;
 #[cfg(feature = "legacy")]
@@ -79,6 +91,12 @@ use crate::event::{Event, PressureLevel};
 /// most 256 open sessions and 1024 stopped ones; the bound is above their
 /// sum, so it only stops an adapter that never cancels.
 pub(crate) const MAX_HANDLES: usize = 2048;
+
+/// The most requests that one handle maps to the exchanges of its session.
+/// An RQP session sends at most two requests (the request and the one
+/// fallback load) and a legacy session one per generation (one in S4, which
+/// has no reload); the bound leaves room and keeps the map small.
+pub(crate) const MAX_REQUESTS_PER_SESSION: usize = 8;
 
 /// The handle id that names no session.
 const ENGINE_ID: u64 = 0;
@@ -107,6 +125,9 @@ struct Slot {
     /// The opening lookup found a stored entry (RQP: `Stored` is
     /// `TemplateChanged`, not `FirstLoad`).
     found: bool,
+    /// The request ids of this handle and the exchanges of its session, in
+    /// the order of the sends (at most [`MAX_REQUESTS_PER_SESSION`]).
+    requests: Vec<(RequestId, ExchangeId)>,
 }
 
 impl Slot {
@@ -118,7 +139,17 @@ impl Slot {
             delivered: false,
             closed: false,
             found: false,
+            requests: Vec::new(),
         }
+    }
+
+    /// The exchange of the request `request` of this handle, or `None` when
+    /// the handle gave no request with that id.
+    fn exchange(&self, request: RequestId) -> Option<ExchangeId> {
+        self.requests
+            .iter()
+            .find(|(id, _)| *id == request)
+            .map(|(_, exchange)| *exchange)
     }
 }
 
@@ -131,7 +162,31 @@ impl fmt::Debug for Slot {
             .field("delivered", &self.delivered)
             .field("closed", &self.closed)
             .field("found", &self.found)
+            .field("requests", &self.requests.len())
             .finish()
+    }
+}
+
+/// The request ids of one engine (data model section 1: monotonic per
+/// engine). Each id is given once; after the last id, none.
+#[derive(Debug)]
+pub(crate) struct RequestIds {
+    /// The next id; `None` when every id was given.
+    next: Option<RequestId>,
+}
+
+impl RequestIds {
+    const fn new() -> Self {
+        Self {
+            next: Some(RequestId::FIRST),
+        }
+    }
+
+    /// A new request id, or `None` when the ids are used up.
+    fn allocate(&mut self) -> Option<RequestId> {
+        let id = self.next?;
+        self.next = id.next();
+        Some(id)
     }
 }
 
@@ -142,6 +197,11 @@ pub(crate) struct Sessions {
     slots: BTreeMap<u64, Slot>,
     /// The id of the next handle; ids are never used again.
     next_id: u64,
+    /// The request ids of the engine (DL-238 M-2).
+    requests: RequestIds,
+    /// The most handles with a session ([`MAX_HANDLES`]; a unit test sets a
+    /// smaller table).
+    max_handles: usize,
 }
 
 impl Sessions {
@@ -149,6 +209,8 @@ impl Sessions {
         Self {
             slots: BTreeMap::new(),
             next_id: ENGINE_ID.saturating_add(1),
+            requests: RequestIds::new(),
+            max_handles: MAX_HANDLES,
         }
     }
 
@@ -171,6 +233,16 @@ impl Sessions {
             .filter(|slot| slot.generation == handle.generation)
     }
 
+    /// The slot of `handle` (as [`Self::get_mut`]) and the request ids of
+    /// the engine.
+    fn slot_and_requests(&mut self, handle: SessionHandle) -> Option<(&mut Slot, &mut RequestIds)> {
+        let slot = self
+            .slots
+            .get_mut(&handle.id)
+            .filter(|slot| slot.generation == handle.generation)?;
+        Some((slot, &mut self.requests))
+    }
+
     /// The handle id of the session `id` of the engine of `kind`.
     fn find(&self, kind: Kind) -> Option<u64> {
         self.slots
@@ -183,21 +255,37 @@ impl Sessions {
 /// The actions of one call for one session.
 pub(crate) struct Out<'a> {
     slot: &'a mut Slot,
+    /// The request ids of the engine.
+    requests: &'a mut RequestIds,
     actions: Vec<Action>,
     /// The call is `cancel`: no normal load at the close (FSM-04).
     cancelling: bool,
-    /// An effect that the facade does not know.
+    /// An effect that the facade does not know or cannot map (no request
+    /// id left).
     defect: bool,
 }
 
 impl<'a> Out<'a> {
-    const fn new(slot: &'a mut Slot, cancelling: bool) -> Self {
+    const fn new(slot: &'a mut Slot, requests: &'a mut RequestIds, cancelling: bool) -> Self {
         Self {
             slot,
+            requests,
             actions: Vec::new(),
             cancelling,
             defect: false,
         }
+    }
+
+    /// A new request id for the exchange `exchange` of the session, kept in
+    /// the map of the handle. `None` after the close, when the map of the
+    /// handle is full, or when the ids of the engine are used up.
+    fn request(&mut self, exchange: ExchangeId) -> Option<RequestId> {
+        if self.slot.closed || self.slot.requests.len() >= MAX_REQUESTS_PER_SESSION {
+            return None;
+        }
+        let id = self.requests.allocate()?;
+        self.slot.requests.push((id, exchange));
+        Some(id)
     }
 
     /// One action. After the close, no action.
@@ -230,7 +318,7 @@ impl<'a> Out<'a> {
         self.slot.closed = true;
     }
 
-    /// An effect that the facade does not map.
+    /// An effect that the facade does not map (or a request with no id).
     fn defect(&mut self) {
         self.defect = true;
     }
@@ -482,8 +570,10 @@ impl Engine {
     /// action `LoadNormally` only; its later events give no action.
     ///
     /// The URL goes through `rivqen_url::parse`; a URL that does not parse
-    /// gets no protocol (a normal load). Over [`MAX_HANDLES`] handles with
-    /// a session, a normal load and no session.
+    /// gets no protocol (a normal load). When [`MAX_HANDLES`] handles have a
+    /// session, the closed legacy sessions are destroyed first, oldest
+    /// handle first (DL-238 CR-1); with no closed one left, a normal load
+    /// and no session.
     pub fn open(&mut self, now: Now, request: OpenRequest) -> (SessionHandle, Vec<Action>) {
         let Some(id) = self.sessions.allocate() else {
             return (
@@ -495,7 +585,7 @@ impl Engine {
         let Ok(url) = rivqen_url::parse(&request.url) else {
             return (handle, load_only(request.url));
         };
-        if self.sessions.len() >= MAX_HANDLES {
+        if !self.make_room(now) {
             return (handle, load_only(request.url));
         }
         match self.protocol_of(url.origin()) {
@@ -509,7 +599,7 @@ impl Engine {
                 };
                 let (session, effects) = self.rqp.open(now, open);
                 let mut slot = Slot::new(Kind::Rqp(session), request.url);
-                let mut out = Out::new(&mut slot, false);
+                let mut out = Out::new(&mut slot, &mut self.sessions.requests, false);
                 let rqp_engine = &mut self.rqp;
                 rqp::apply(&mut out, effects, || {
                     rqp_engine.handle(now, session, RqpInput::Destroy)
@@ -533,7 +623,7 @@ impl Engine {
                 };
                 let (session, effects) = engine.open(now, context);
                 let mut slot = Slot::new(Kind::Legacy(session), request.url);
-                let mut out = Out::new(&mut slot, false);
+                let mut out = Out::new(&mut slot, &mut self.sessions.requests, false);
                 legacy::apply(&mut out, effects, || {
                     engine.handle(now, session, LegacyInput::Destroy)
                 });
@@ -552,15 +642,20 @@ impl Engine {
     /// One event of the session `session`.
     ///
     /// The event maps to the input of the session engine of the handle and
-    /// each effect to one action, in order. `NavigationCancelled` and
-    /// `PartitionChanged` are [`Engine::cancel`]. An event that the session
-    /// has no input for gives no action. A handle of an older generation,
-    /// of a closed session or of no session gives no action.
+    /// each effect to one action, in order. `NavigationCancelled` is
+    /// [`Engine::cancel`]; `PartitionChanged` stops the session as a
+    /// partition change does (see [`Event::PartitionChanged`]). An event
+    /// that the session has no input for gives no action, and so does an
+    /// HTTP event with a request id that this handle did not give. A
+    /// handle of an older generation, of a closed session or of no session
+    /// gives no action.
     pub fn handle(&mut self, now: Now, session: SessionHandle, event: Event) -> Vec<Action> {
-        if matches!(event, Event::NavigationCancelled | Event::PartitionChanged) {
-            return self.cancel(now, session);
+        match event {
+            Event::NavigationCancelled => return self.cancel(now, session),
+            Event::PartitionChanged => return self.stop(now, session),
+            _ => {}
         }
-        let Some(slot) = self.sessions.get_mut(session) else {
+        let Some((slot, requests)) = self.sessions.slot_and_requests(session) else {
             return Vec::new();
         };
         if slot.closed {
@@ -572,7 +667,7 @@ impl Engine {
                     return Vec::new();
                 };
                 let effects = self.rqp.handle(now, id, input);
-                let mut out = Out::new(slot, false);
+                let mut out = Out::new(slot, requests, false);
                 let rqp_engine = &mut self.rqp;
                 rqp::apply(&mut out, effects, || {
                     rqp_engine.handle(now, id, RqpInput::Destroy)
@@ -585,10 +680,10 @@ impl Engine {
                     return Vec::new();
                 };
                 let mut effects = Vec::new();
-                for input in legacy::inputs(event) {
+                for input in legacy::inputs(event, slot) {
                     effects.extend(engine.handle(now, id, input));
                 }
-                let mut out = Out::new(slot, false);
+                let mut out = Out::new(slot, requests, false);
                 legacy::apply(&mut out, effects, || {
                     engine.handle(now, id, LegacyInput::Destroy)
                 });
@@ -619,7 +714,7 @@ impl Engine {
                     return Vec::new();
                 }
                 let effects = self.rqp.handle(now, id, RqpInput::Destroy);
-                let mut out = Out::new(&mut slot, true);
+                let mut out = Out::new(&mut slot, &mut self.sessions.requests, true);
                 rqp::apply(&mut out, effects, Vec::new);
                 out.close();
                 out.actions
@@ -637,12 +732,104 @@ impl Engine {
                     drop(effects);
                     return Vec::new();
                 }
-                let mut out = Out::new(&mut slot, true);
+                let mut out = Out::new(&mut slot, &mut self.sessions.requests, true);
                 legacy::apply(&mut out, effects, Vec::new);
                 out.close();
                 out.actions
             }
         }
+    }
+
+    /// `Event::PartitionChanged` of one handle (DL-238 L-1, CR-2): the
+    /// session stops as [`Engine::on_partition_changed`] stops it, not as
+    /// [`Engine::cancel`]: its result, a normal load when nothing was
+    /// delivered (FSM-06), and [`Action::SessionClosed`]. The revoke of the
+    /// partition and the stop of the other sessions stay with
+    /// [`Engine::on_partition_changed`]. A closed session gives no action.
+    ///
+    /// The session engines have no public stop of one session, so the
+    /// session gets its destroy input:
+    ///
+    /// - RQP: the destroy result is replaced by the result of a stop
+    ///   (`Rejected`, `AUTH_PARTITION_CHANGED`; the outcome is a fallback
+    ///   with that code), after the normal load, as the stop of the RQP
+    ///   engine gives it. No write.
+    /// - Legacy: the destroy runs the same close as the stop of CL-06 (the
+    ///   result codes of the session, the null answers of the waiting
+    ///   intercepts, the end of the open streams); the engine frees the key
+    ///   at once, so the handle goes.
+    fn stop(&mut self, now: Now, handle: SessionHandle) -> Vec<Action> {
+        let Some(mut slot) = self.sessions.take(handle) else {
+            return Vec::new();
+        };
+        if slot.closed {
+            self.sessions.keep(handle.id, slot);
+            return Vec::new();
+        }
+        let requests = &mut self.sessions.requests;
+        match slot.kind {
+            Kind::Rqp(id) => {
+                let effects = self.rqp.handle(now, id, RqpInput::Destroy);
+                let mut out = Out::new(&mut slot, requests, false);
+                rqp::stop(&mut out, effects, ErrorCode::AuthPartitionChanged);
+                out.actions
+            }
+            #[cfg(feature = "legacy")]
+            Kind::Legacy(id) => {
+                let effects = self.legacy.as_mut().map_or_else(Vec::new, |engine| {
+                    engine.handle(now, id, LegacyInput::Destroy)
+                });
+                let mut out = Out::new(&mut slot, requests, false);
+                legacy::apply(&mut out, effects, Vec::new);
+                out.close();
+                out.actions
+            }
+        }
+    }
+
+    /// Room for one more handle: true when the table has fewer than its
+    /// bound of handles, after the closed legacy sessions are destroyed,
+    /// oldest handle first (DL-238 CR-1).
+    fn make_room(&mut self, now: Now) -> bool {
+        while self.sessions.len() >= self.sessions.max_handles {
+            if !self.free_oldest_closed(now) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Destroys the closed legacy session with the oldest handle: its slot
+    /// goes and the legacy engine frees its key (CL-07). The destroy of a
+    /// closed session gives no effect that an action could name (no action
+    /// names a closed session), so its effects are dropped. False when no
+    /// closed legacy session has a handle.
+    #[cfg(feature = "legacy")]
+    fn free_oldest_closed(&mut self, now: Now) -> bool {
+        let oldest = self
+            .sessions
+            .slots
+            .iter()
+            .find_map(|(id, slot)| match slot.kind {
+                Kind::Legacy(session) if slot.closed => Some((*id, session)),
+                Kind::Legacy(_) | Kind::Rqp(_) => None,
+            });
+        let Some((id, session)) = oldest else {
+            return false;
+        };
+        self.sessions.slots.remove(&id);
+        if let Some(engine) = self.legacy.as_mut() {
+            drop(engine.handle(now, session, LegacyInput::Destroy));
+        }
+        true
+    }
+
+    /// Without the legacy engine no closed session keeps a handle (an RQP
+    /// session is dropped at its close).
+    #[cfg(not(feature = "legacy"))]
+    const fn free_oldest_closed(&mut self, now: Now) -> bool {
+        let _ = (self, now);
+        false
     }
 
     /// The account of `partition` changed (cache identity rule 4): the
@@ -665,10 +852,13 @@ impl Engine {
             let Some(id) = self.sessions.find(Kind::Rqp(session)) else {
                 continue;
             };
-            let Some(slot) = self.sessions.slots.get_mut(&id) else {
+            let Sessions {
+                slots, requests, ..
+            } = &mut self.sessions;
+            let Some(slot) = slots.get_mut(&id) else {
                 continue;
             };
-            let mut out = Out::new(slot, false);
+            let mut out = Out::new(slot, requests, false);
             let rqp_engine = &mut self.rqp;
             rqp::apply(&mut out, effects, || {
                 rqp_engine.handle(now, session, RqpInput::Destroy)
@@ -678,10 +868,13 @@ impl Engine {
         #[cfg(feature = "legacy")]
         if let Some(engine) = self.legacy.as_mut() {
             for (id, session, effects) in legacy::stopped(&self.sessions, engine, now, partition) {
-                let Some(slot) = self.sessions.slots.get_mut(&id) else {
+                let Sessions {
+                    slots, requests, ..
+                } = &mut self.sessions;
+                let Some(slot) = slots.get_mut(&id) else {
                     continue;
                 };
-                let mut out = Out::new(slot, false);
+                let mut out = Out::new(slot, requests, false);
                 legacy::apply(&mut out, effects, || {
                     engine.handle(now, session, LegacyInput::Destroy)
                 });

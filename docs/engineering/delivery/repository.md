@@ -57,7 +57,7 @@ rivqen/
 │   ├── traces/                   # captured upstream behavior        (WP-01)
 │   └── conformance/              # reports of live lab runs          (WP-02)
 ├── docs/                         # this site                         (WP-00)
-├── tools/
+├── tools/                        # commands: see CI/CD, local commands
 │   ├── upstream-lab/             # traces of upstream servers        (WP-01)
 │   ├── legacy-fixtures/          # model and generator, legacy       (WP-02)
 │   └── mutation/                 # diff → mutation tool arguments    (WP-24)
@@ -81,6 +81,7 @@ rivqen/
 |---|---|
 | `fixtures/malformed/` | `legacy/`: 22 negative cases `FX-LEG-MAL-*` in the format of `fixtures/legacy`, with their own `pages/`. `seeds/`: 33 raw pages and 21 request field values for fuzz targets |
 | `server/conformance/` | `src/` and `bin/`: the runner. `harness/`: the test harness with the control endpoint. `e2e/`: the driver that starts the harness and the runner |
+| `tools/fulltest.sh` | The one script for all tests and checks, local and CI. Groups and commands: [CI/CD, local commands](/engineering/delivery/ci-cd#_6-local-commands) |
 | `tools/legacy-fixtures/` | Model of the legacy servers, `gen.mjs` (writes and checks `expected.json`, also with `--dir`) |
 | `tools/upstream-lab/` | Lab harnesses for the three upstream servers, `run_traces.py`, `conformance.sh` |
 | `evidence/conformance/` | Reports of the runner against the live upstream servers (`upstream-lab-<date>.json` and a classified summary `.md`) |

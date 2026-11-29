@@ -2,12 +2,15 @@
 // SPDX-FileCopyrightText: The Rivqen Authors
 
 //! Engine configuration and its check (core API section 1; resource-limits
-//! sections 1.1 and 3). Owner: WP-05 S2 T-04.
+//! sections 1.1 and 3). Owner: WP-05 S2 T-04; the engine and the origin
+//! check: WP-08 S4 T-03 (H-161, H-69).
 //!
 //! [`Engine::new`] accepts a configuration only when every limit is inside
-//! its safe range ([`Limit::range`]) and every pair of [`Limit::NOT_ABOVE`]
-//! holds. The check only compares numbers: no arithmetic, no allocation
-//! except the boxed cause of the error.
+//! its safe range ([`Limit::range`]), every pair of [`Limit::NOT_ABOVE`]
+//! holds, and every entry of an origin list of [`ProtocolConfig`] is its own
+//! serialized origin ([`OriginError`]; negotiation section 6.1, H-69, H-70,
+//! DL-041). The limit check only compares numbers: no arithmetic, no
+//! allocation except the boxed cause of the error.
 
 use core::error::Error;
 use core::fmt;
@@ -15,8 +18,16 @@ use core::fmt;
 use rivqen_model::context::{Context, RivqenError};
 use rivqen_model::error::{ErrorCode, HasErrorCode};
 use rivqen_model::limits::{Limit, ResourceLimits};
+use rivqen_session::common::Deadlines;
+#[cfg(feature = "legacy")]
+use rivqen_session::legacy::engine::LegacyEngine;
+#[cfg(feature = "legacy")]
+use rivqen_session::legacy::types::LegacyConfig;
+use rivqen_session::rqp::engine::{RqpEngine, RqpEngineConfig};
+use rivqen_session::rqp::types::{Build, RqpConfig};
+use rivqen_url::UrlError;
 
-use crate::session::ProtocolConfig;
+use crate::session::{ProtocolConfig, Sessions};
 
 /// The operation name in the [`Context`] of a configuration error.
 pub const CONFIG_OP: &str = "engine_new";
@@ -79,6 +90,9 @@ pub enum Violation {
     AboveMax,
     /// The value is above the value of this other limit.
     Above(Limit),
+    /// The value does not fit the `usize` of this target (a target with a
+    /// `usize` smaller than 64 bits).
+    TargetSize,
 }
 
 /// A configuration value outside its safe range. It names the limit and the
@@ -90,7 +104,7 @@ pub struct ConfigError {
 }
 
 impl ConfigError {
-    const fn new(limit: Limit, violation: Violation) -> Self {
+    pub(crate) const fn new(limit: Limit, violation: Violation) -> Self {
         Self { limit, violation }
     }
 
@@ -131,17 +145,238 @@ impl fmt::Display for ConfigError {
             Violation::BelowMin => write!(f, "{name} is below its safe range"),
             Violation::AboveMax => write!(f, "{name} is above its safe range"),
             Violation::Above(bound) => write!(f, "{name} is above {}", bound.name()),
+            Violation::TargetSize => write!(f, "{name} does not fit this target"),
         }
     }
 }
 
 impl Error for ConfigError {}
 
-/// The core engine. WP-05 has only the checked configuration; sessions, stores
-/// and the event loop come with WP-07 and WP-08.
-#[derive(Debug)]
+/// The origin list of [`ProtocolConfig`] that holds a refused entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OriginList {
+    /// [`ProtocolConfig::rqp_allowlist`].
+    RqpAllowlist,
+    /// [`ProtocolConfig::public_origins`].
+    PublicOrigins,
+    /// `ProtocolConfig::legacy_origins` (feature `legacy`).
+    LegacyOrigins,
+}
+
+impl OriginList {
+    /// The name of the list in the configuration.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::RqpAllowlist => "rqp_allowlist",
+            Self::PublicOrigins => "public_origins",
+            Self::LegacyOrigins => "legacy_origins",
+        }
+    }
+}
+
+/// Why an origin entry is refused (negotiation section 6.1, rule 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OriginReason {
+    /// The entry holds `*` (H-70): an exact host, never a wildcard.
+    Wildcard,
+    /// The URL parser refuses the text (not an absolute URL, over the size
+    /// limit).
+    NotUrl,
+    /// The scheme is not `https` or `http` (DL-041).
+    Scheme,
+    /// The entry has a user name or a password (H-68).
+    UserInfo,
+    /// The host is absent, not ASCII, or has a punycode label: a navigation
+    /// to such a host never gets a session (DL-225), so the entry can never
+    /// match.
+    Host,
+    /// The entry is not equal to its own serialized origin (upper case, a
+    /// default port, a path, a trailing `/`; H-69).
+    NotOrigin,
+}
+
+impl OriginReason {
+    const fn text(self) -> &'static str {
+        match self {
+            Self::Wildcard => "it holds a wildcard",
+            Self::NotUrl => "it is not an absolute URL",
+            Self::Scheme => "its scheme is not https or http",
+            Self::UserInfo => "it has user information",
+            Self::Host => "its host is absent, not ASCII or punycode",
+            Self::NotOrigin => "it is not its own serialized origin",
+        }
+    }
+}
+
+/// An entry of an origin list that is not a serialized origin (H-69). It
+/// names the list, the index of the entry and the reason; never the entry
+/// text, which can hold a password (DL-042).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OriginError {
+    list: OriginList,
+    index: usize,
+    reason: OriginReason,
+}
+
+impl OriginError {
+    /// The list of the entry.
+    #[must_use]
+    pub const fn list(&self) -> OriginList {
+        self.list
+    }
+
+    /// The index of the entry in its list (from 0).
+    #[must_use]
+    pub const fn index(&self) -> usize {
+        self.index
+    }
+
+    /// The reason.
+    #[must_use]
+    pub const fn reason(&self) -> OriginReason {
+        self.reason
+    }
+
+    /// The origin error inside an error of [`Engine::new`], if any.
+    #[must_use]
+    pub fn of(error: &RivqenError) -> Option<&Self> {
+        error
+            .source()
+            .and_then(|cause| cause.downcast_ref::<Self>())
+    }
+}
+
+impl HasErrorCode for OriginError {
+    /// `CONFIG_INVALID` (H-69): the SDK does not start with an entry that
+    /// can never match.
+    fn code(&self) -> ErrorCode {
+        ErrorCode::ConfigInvalid
+    }
+}
+
+impl fmt::Display for OriginError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "entry {} of {} is refused: {}",
+            self.index,
+            self.list.name(),
+            self.reason.text()
+        )
+    }
+}
+
+impl Error for OriginError {}
+
+/// The reason why `entry` is not a serialized origin, or `None` when it is
+/// one.
+fn origin_reason(entry: &str) -> Option<OriginReason> {
+    if entry.contains('*') {
+        return Some(OriginReason::Wildcard);
+    }
+    match rivqen_url::parse(entry) {
+        Ok(url) if url.origin() == entry => None,
+        Ok(_) => Some(OriginReason::NotOrigin),
+        Err(UrlError::Scheme) => Some(OriginReason::Scheme),
+        Err(UrlError::UserInfo) => Some(OriginReason::UserInfo),
+        Err(UrlError::Host) => Some(OriginReason::Host),
+        Err(_) => Some(OriginReason::NotUrl),
+    }
+}
+
+/// The first refused entry of the lists of `protocols`, in the order
+/// RQP allowlist, public origins, legacy origins.
+fn check_origins(protocols: &ProtocolConfig) -> Result<(), OriginError> {
+    let lists = [
+        (OriginList::RqpAllowlist, &protocols.rqp_allowlist),
+        (OriginList::PublicOrigins, &protocols.public_origins),
+        #[cfg(feature = "legacy")]
+        (OriginList::LegacyOrigins, &protocols.legacy_origins),
+    ];
+    for (list, entries) in lists {
+        for (index, entry) in entries.iter().enumerate() {
+            if let Some(reason) = origin_reason(entry) {
+                return Err(OriginError {
+                    list,
+                    index,
+                    reason,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The error of [`Engine::new`] for `cause`.
+fn config_error<E>(cause: E) -> RivqenError
+where
+    E: HasErrorCode + Error + Send + Sync + 'static,
+{
+    RivqenError::new(cause.code(), Context::new(CONFIG_OP)).with_source(cause)
+}
+
+/// A limit that does not fit `usize` on this target.
+const fn target_size(limit: Limit) -> ConfigError {
+    ConfigError::new(limit, Violation::TargetSize)
+}
+
+/// The configuration of the RQP engine (DL-234): the navigation settings of
+/// [`ProtocolConfig`], the patch limits, the document limit, the session
+/// bound and the deadlines of the checked limits.
+fn rqp_config(config: &EngineConfig) -> Result<RqpEngineConfig, ConfigError> {
+    let limits = &config.limits;
+    let protocols = &config.protocols;
+    let navigation = RqpConfig {
+        allowlist: protocols.rqp_allowlist.clone(),
+        build: protocols.build.unwrap_or(Build::Release),
+        allow_http: protocols.allow_http,
+        public_enabled: protocols.public_enabled,
+        public_origins: protocols.public_origins.clone(),
+        authenticated_cache: protocols.authenticated_cache,
+        // The patch limits of `rivqen-diff` (not a dependency of this
+        // crate: the type comes from the field). After the range check only
+        // a value over `usize` fails.
+        limits: match limits.try_into() {
+            Ok(patch) => patch,
+            Err(error) => return Err(target_size(error.limit())),
+        },
+    };
+    Ok(RqpEngineConfig {
+        navigation,
+        max_document_bytes: usize::try_from(limits.max_document_bytes)
+            .map_err(|_| target_size(Limit::MaxDocumentBytes))?,
+        max_sessions: usize::try_from(limits.max_active_sessions)
+            .map_err(|_| target_size(Limit::MaxActiveSessions))?,
+        deadlines: Deadlines::from_limits(limits),
+    })
+}
+
+/// The core engine (core API section 1, H-161): the checked configuration,
+/// the RQP engine, the legacy engine (feature `legacy`) and the handles of
+/// the open sessions. The session calls are in [`crate::session`].
 pub struct Engine {
-    config: EngineConfig,
+    pub(crate) config: EngineConfig,
+    pub(crate) rqp: RqpEngine,
+    /// The legacy engine. [`Engine::new`] does not build it yet (see
+    /// `Engine::with_legacy_session_config`): without it, a URL of a legacy
+    /// origin loads normally (fail closed).
+    #[cfg(feature = "legacy")]
+    pub(crate) legacy: Option<LegacyEngine>,
+    pub(crate) sessions: Sessions,
+}
+
+impl fmt::Debug for Engine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("Engine");
+        s.field("config", &self.config);
+        #[cfg(feature = "legacy")]
+        s.field("legacy", &self.legacy.is_some());
+        s.field("sessions", &self.sessions.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Engine {
@@ -150,23 +385,45 @@ impl Engine {
     /// # Errors
     ///
     /// `CONFIG_INVALID` in operation [`CONFIG_OP`] when a limit is outside its
-    /// safe range; the cause is a [`ConfigError`] (see [`ConfigError::of`]).
+    /// safe range or does not fit this target (the cause is a
+    /// [`ConfigError`], see [`ConfigError::of`]), or when an origin entry is
+    /// not its own serialized origin (the cause is an [`OriginError`], see
+    /// [`OriginError::of`]).
     #[expect(
         clippy::result_large_err,
         reason = "core API section 1 returns RivqenError; one call per engine"
     )]
     pub fn new(config: EngineConfig) -> Result<Self, RivqenError> {
-        match config.check() {
-            Ok(()) => Ok(Self { config }),
-            Err(cause) => {
-                Err(RivqenError::new(cause.code(), Context::new(CONFIG_OP)).with_source(cause))
-            }
-        }
+        config.check().map_err(config_error)?;
+        check_origins(&config.protocols).map_err(config_error)?;
+        let rqp = RqpEngine::new(rqp_config(&config).map_err(config_error)?);
+        Ok(Self {
+            config,
+            rqp,
+            #[cfg(feature = "legacy")]
+            legacy: None,
+            sessions: Sessions::new(),
+        })
     }
 
     /// The configuration of this engine.
     #[must_use]
     pub const fn config(&self) -> &EngineConfig {
         &self.config
+    }
+
+    /// The engine with a legacy engine of `config` (feature `legacy`).
+    ///
+    /// Temporary (WP-08 S4, T-03): [`Engine::new`] cannot build the legacy
+    /// configuration yet, because its data body limits are a type of
+    /// `rivqen-proto-legacy`, which is not a dependency of this crate. The
+    /// tests give the configuration of the test kit. Not a public API: it
+    /// goes when [`Engine::new`] builds the legacy engine.
+    #[cfg(feature = "legacy")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_legacy_session_config(mut self, config: LegacyConfig) -> Self {
+        self.legacy = Some(LegacyEngine::new(config));
+        self
     }
 }

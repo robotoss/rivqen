@@ -142,7 +142,44 @@ The core is an event-driven state machine. The adapter sends **events**. The cor
 | `EmitMetric(metric)` | Record this metric locally. |
 | `ScheduleTimer(deadline)` | Send a `Tick` at this time. |
 
-<Badge type="tip" text="FACT" /> WP-07 defines these payloads in `rivqen-core`: `snapshot` is a stored entry, `level` is `Moderate` or `Critical`, `ref` is a key and an entry version, `txn` is a cache transaction, and `key` is a partition and a key hash. Their `Debug` shows no URL, host, field value or page byte. The other payloads are placeholders until WP-08 and WP-09.
+<Badge type="tip" text="FACT" /> WP-07 defines these payloads in `rivqen-core`: `snapshot` is a stored entry, `level` is `Moderate` or `Critical`, `ref` is a key and an entry version, `txn` is a cache transaction, and `key` is a partition and a key hash. Their `Debug` shows no URL, host, field value or page byte.
+
+### 5.1 The facade of WP-08
+
+<Badge type="tip" text="FACT" /> WP-08 S4 (T-03, H-161, DL-234) gives the payloads their fields and adds variants. The variants marked "legacy" exist only with the feature `legacy` (DL-234 (g)); WP-23 removes them. The [core API](/engineering/core/api#_1-shape-of-the-api) gives the rules of the facade.
+
+New events and changed payloads:
+
+| Event | Payload |
+|---|---|
+| `CacheResult(LookupResult)` | The request entry and the `public` entry (`Snapshot`, optional), `disabled` (legacy CL-08), the epochs of the request partition, of `public` and of the site clear at the read (DL-220). Replaces `CacheResult(snapshot?)` |
+| `HttpResponseHead(ResponseMeta)` | `request`, `status`, the field lines, the final URL, `redirected` (H-67), `fields_visible` (H-64), `credentials` (H-62). `new` fails closed: no redirect, fields not visible, credentials unknown |
+| `HttpBodyChunk(BodyChunk)` | `request` and the decoded bytes |
+| `HttpCompleted(RequestId)` | The request whose body ended (was a unit variant) |
+| `HttpFailed(HttpFailure)` | `request` and the kind: `Refused`, `Connection`, `Tls`, `Read` |
+| `Cookie(Option<Secret<String>>)` (legacy) | The answer to `ReadCookie` (CL-11) |
+| `Intercept(InterceptId)` (legacy) | The web view asks for the main document (CL-20 item 4) |
+| `PageMessageRequest` (legacy) | The page asks for its message (CL-23 item 2) |
+
+`WebViewReady` is the legacy `bind_client` and `client_ready`; `PageRendered` is the legacy `page_finished` (CL-36). `BridgeReady`, `MemoryPressure` and `Tick` give no session input except `Tick` (FSM-05). `NavigationCancelled` and `PartitionChanged` end the session as `cancel`.
+
+New actions and payloads:
+
+| Action | Payload |
+|---|---|
+| `SendHttpRequest(RequestSpec)` | `request` (the id of the answers), the protocol field lines, `fallback` (the one RQP fallback load). The request goes to the URL of the session |
+| `CacheLookup(LookupSpec)` | The key of the request partition and, for RQP with the setting on, the `public` key (DL-039) |
+| `LoadDocument(Document)` | `status`, the page fields (legacy CL-21; empty for RQP), the document bytes as `PageBytes`; the adapter gives them as `text/html`, `utf-8` (H-66) |
+| `LoadNormally(LoadUrl)` | `url`: the URL of the navigation as the adapter gave it |
+| `EmitMetric(Metric)` | `code`: the catalog code for the per-origin kill switch |
+| `Result(NavigationResult)` | `outcome`, `error`, `legacy` (the source and final codes) |
+| `SessionClosed` | No payload: no later action names the session |
+| `ReadCookie` (legacy) | Read the cookie of the session URL (CL-11 item 1) |
+| `StoreCookies(Vec<Secret<String>>)` (legacy) | The `Set-Cookie` values in order (CL-11 item 2) |
+| `Intercept(InterceptAnswer)` (legacy) | `Null(id)`, `Head { intercept, status, fields }`, `Chunk { intercept, bytes }`, `End { intercept, complete }` (CL-20) |
+| `PageMessage(PageMessage)` (legacy) | The message text for the page callback (CL-23, CL-24) |
+
+`Outcome::Fallback(FallbackReason)` has `code`: the catalog code, or `None` for a normal page. `ShowCachedDocument`, `StreamDocument`, `ApplyDataPatch` and `InvalidateCache` have no source in WP-08; `StreamToken` (WP-09) and `ValidatedPatch` (the bridge patch) stay placeholders. Every `Debug` writes ids, codes, counts and lengths only: no URL, field value, nonce, cookie, key or page byte (tests `core_event_*`, `core_action_*`, `core_session_*`).
 
 ## 6. Serialization
 

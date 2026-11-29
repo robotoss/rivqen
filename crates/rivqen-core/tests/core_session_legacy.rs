@@ -1,0 +1,661 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: The Rivqen Authors
+
+//! The facade with the legacy session (WP-08 S4, T-03; H-161, DL-234 (g);
+//! legacy client section 9), with the fake store and the fake transport of
+//! the test kit and the stored exchanges of the canonical client fixtures.
+//!
+//! The legacy configuration comes from `rivqen_testkit::legacy_client`
+//! (feature `rivqen-testkit/legacy`, as `tools/fulltest.sh` runs the
+//! workspace tests): `Engine::new` does not build the legacy engine yet
+//! (T-03 shared-file request), so the tests give it with
+//! `Engine::with_legacy_session_config`.
+//!
+//! The deadlines of lane L2 add `ScheduleTimer` actions; the tests compare
+//! the actions without them.
+#![cfg(feature = "legacy")]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::too_many_lines
+)]
+
+use std::collections::VecDeque;
+
+use rivqen_cache::driver::StorageDriver;
+use rivqen_cache::key::Partition;
+use rivqen_cache::txn::{TxnOp, TxnOutcome};
+use rivqen_core::action::{Action, InterceptAnswer, LoadUrl, NavigationResult, Outcome};
+use rivqen_core::config::{Engine, EngineConfig};
+use rivqen_core::event::{
+    BodyChunk, Event, HttpFailure, HttpFailureKind, InterceptId, LookupResult, ResponseMeta,
+    Snapshot,
+};
+use rivqen_core::session::{Now, OpenRequest, SessionHandle};
+use rivqen_model::http::FieldLine;
+use rivqen_model::ids::{PartitionId, RequestId};
+use rivqen_model::safe::Secret;
+use rivqen_model::time::{Instant, UnixTime};
+use rivqen_testkit::exchange::Response;
+use rivqen_testkit::legacy_client::{self, ClientFixture, PLATFORM_FIELD};
+use rivqen_testkit::store::FakeStore;
+use rivqen_testkit::transport::FakeTransport;
+
+const PARTITION: PartitionId = PartitionId::from_bytes([7; 32]);
+const OTHER: PartitionId = PartitionId::from_bytes([8; 32]);
+const URL: &str = "https://shop.example.com/catalog";
+const WALL: u64 = 1_800_000_000;
+/// At most this many events per pump (the test loop is bounded).
+const MAX_EVENTS: usize = 1024;
+
+fn fixture(id: &str) -> ClientFixture {
+    let fixture = legacy_client::load(id).unwrap();
+    assert_eq!(fixture.case.url, URL);
+    fixture
+}
+
+fn platform() -> FieldLine {
+    FieldLine::new(PLATFORM_FIELD.0, PLATFORM_FIELD.1)
+}
+
+/// The actions without the timers of FSM-05.
+fn without_timers(actions: &[Action]) -> Vec<Action> {
+    actions
+        .iter()
+        .filter(|action| !matches!(action, Action::ScheduleTimer(_)))
+        .cloned()
+        .collect()
+}
+
+/// The actions as text, without the timers: a normal load with its URL,
+/// every other action as its `Debug` form.
+fn shape(actions: &[Action]) -> Vec<String> {
+    without_timers(actions)
+        .iter()
+        .map(|action| match action {
+            Action::LoadNormally(LoadUrl { url, .. }) => format!("LoadNormally({url})"),
+            other => format!("{other:?}"),
+        })
+        .collect()
+}
+
+fn results(actions: &[Action]) -> Vec<NavigationResult> {
+    actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Result(result) => Some(*result),
+            _ => None,
+        })
+        .collect()
+}
+
+fn documents(actions: &[Action]) -> Vec<Vec<u8>> {
+    actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::LoadDocument(doc) => Some(doc.body.as_slice().to_vec()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// An adapter with a fake store and a fake transport: it executes the I/O
+/// actions and queues their answers as events.
+struct Adapter {
+    engine: Engine,
+    store: FakeStore,
+    transport: FakeTransport<Vec<FieldLine>, Response>,
+    mono: u64,
+    queue: VecDeque<(SessionHandle, Event)>,
+    /// Every action of every call, in order.
+    log: Vec<(SessionHandle, Action)>,
+    /// The outcomes of the executed cache transactions.
+    commits: Vec<TxnOutcome>,
+}
+
+impl Adapter {
+    fn new(fixture: &ClientFixture) -> Self {
+        let mut config = EngineConfig::default();
+        config.protocols.legacy_origins = vec!["https://shop.example.com".to_owned()];
+        let engine = Engine::new(config)
+            .unwrap()
+            .with_legacy_session_config(legacy_client::legacy_config(&fixture.case));
+        let mut store = FakeStore::new();
+        store.recover(UnixTime(WALL)).unwrap();
+        let script = fixture
+            .exchanges
+            .exchanges
+            .iter()
+            .filter_map(|exchange| exchange.response.clone());
+        Self {
+            engine,
+            store,
+            transport: FakeTransport::new(script),
+            mono: 0,
+            queue: VecDeque::new(),
+            log: Vec::new(),
+            commits: Vec::new(),
+        }
+    }
+
+    fn now(&self) -> Now {
+        Now {
+            mono: Instant(self.mono),
+            wall: UnixTime(WALL + self.mono / 1000),
+        }
+    }
+
+    fn open_in(&mut self, partition: PartitionId) -> (SessionHandle, Vec<Action>) {
+        let mut request = OpenRequest::new(URL.to_owned(), partition, Secret::new([1; 32]));
+        request.platform_fields = vec![platform()];
+        let (handle, actions) = self.engine.open(self.now(), request);
+        self.execute(handle, &actions);
+        (handle, actions)
+    }
+
+    fn open(&mut self) -> (SessionHandle, Vec<Action>) {
+        self.open_in(PARTITION)
+    }
+
+    /// One event now; the I/O actions are executed and their answers
+    /// queued.
+    fn event(&mut self, handle: SessionHandle, event: Event) -> Vec<Action> {
+        self.mono += 1;
+        let actions = self.engine.handle(self.now(), handle, event);
+        self.execute(handle, &actions);
+        actions
+    }
+
+    /// Deliver the queued answers until none is left.
+    fn pump(&mut self) {
+        for _ in 0..MAX_EVENTS {
+            let Some((handle, event)) = self.queue.pop_front() else {
+                return;
+            };
+            self.event(handle, event);
+        }
+        panic!("more than {MAX_EVENTS} events");
+    }
+
+    fn cancel(&mut self, handle: SessionHandle) -> Vec<Action> {
+        let actions = self.engine.cancel(self.now(), handle);
+        self.execute(handle, &actions);
+        actions
+    }
+
+    fn execute(&mut self, handle: SessionHandle, actions: &[Action]) {
+        let wall = self.now().wall;
+        for action in actions {
+            self.log.push((handle, action.clone()));
+            match action {
+                Action::CacheLookup(lookup) => {
+                    let key = lookup.request;
+                    let entry = self.store.read(key.partition, &key.key, wall).unwrap();
+                    let mut answer = LookupResult::new(
+                        entry.map(Snapshot::new),
+                        self.store.partition_epoch(key.partition).unwrap(),
+                        self.store.site_epoch().unwrap(),
+                    );
+                    answer.disabled = self
+                        .store
+                        .key_disabled(key.partition, &key.key, wall)
+                        .unwrap();
+                    self.queue.push_back((handle, Event::CacheResult(answer)));
+                }
+                Action::ReadCookie => self.queue.push_back((handle, Event::Cookie(None))),
+                Action::SendHttpRequest(spec) => {
+                    let mut sent = spec.fields.clone();
+                    sent.push(platform());
+                    let response = self.transport.send(sent).unwrap();
+                    self.respond(handle, spec.request, response);
+                }
+                Action::CommitCache(txn) => {
+                    let outcome = self.store.apply(txn.clone().into_transaction()).unwrap();
+                    self.commits.push(outcome);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn respond(&mut self, handle: SessionHandle, request: RequestId, response: Response) {
+        let head = ResponseMeta::new(request, response.status, response.fields, URL.to_owned());
+        self.queue
+            .push_back((handle, Event::HttpResponseHead(head)));
+        if let Some(body) = response.body {
+            // Two chunks: the session buffers them in order.
+            let (first, rest) = body.bytes().split_at(body.len() / 2);
+            for part in [first, rest] {
+                self.queue.push_back((
+                    handle,
+                    Event::HttpBodyChunk(BodyChunk::new(request, part.to_vec())),
+                ));
+            }
+        }
+        self.queue
+            .push_back((handle, Event::HttpCompleted(request)));
+    }
+
+    /// No action of the log writes the URL, a cookie or page bytes.
+    fn assert_clean_log(&self) {
+        for (_, action) in &self.log {
+            let text = format!("{action:?}");
+            for marker in ["shop.example.com", "sid=", "<html", "<!--", "catalog"] {
+                assert!(!text.contains(marker), "{text}");
+            }
+        }
+    }
+}
+
+fn page(fixture: &ClientFixture, exchange: usize) -> Vec<u8> {
+    fixture.exchanges.exchanges[exchange]
+        .response
+        .as_ref()
+        .unwrap()
+        .body
+        .as_ref()
+        .unwrap()
+        .bytes()
+        .to_vec()
+}
+
+#[test]
+fn core_session_flow_legacy_first_load_then_not_modified() {
+    // CS-03: a first load, then a cache hit with a `304` (Quick).
+    let fixture = fixture("FX-LEG-CL-CS03-Q");
+    let page = page(&fixture, 0);
+    let mut adapter = Adapter::new(&fixture);
+
+    let (first, actions) = adapter.open();
+    let url = rivqen_url::parse(URL).unwrap();
+    let key = rivqen_session::legacy::record::entry_key(PARTITION, &url);
+    let [Action::CacheLookup(lookup)] = actions.as_slice() else {
+        panic!("{actions:?}");
+    };
+    assert_eq!(lookup.request.partition, Partition::Scoped(PARTITION));
+    assert_eq!(lookup.request.key, key);
+    assert_eq!(lookup.public, None);
+    adapter.pump();
+    let ready = adapter.event(first, Event::WebViewReady);
+    assert_eq!(documents(&ready), vec![page.clone()], "the network bytes");
+    let closed = adapter.cancel(first);
+    assert_eq!(closed.last(), Some(&Action::SessionClosed));
+    let result = *results(&closed).last().unwrap();
+    assert_eq!(result.outcome, Outcome::FirstLoad);
+    assert_eq!(result.legacy.unwrap().src, 1000);
+    assert_ne!(adapter.commits.len(), 0);
+    assert!(
+        adapter
+            .commits
+            .iter()
+            .all(|outcome| matches!(outcome, TxnOutcome::Applied { .. })),
+        "{:?}",
+        adapter.commits
+    );
+    assert_eq!(adapter.store.list().unwrap().len(), 1);
+
+    let (second, _) = adapter.open();
+    adapter.pump();
+    let ready = adapter.event(second, Event::WebViewReady);
+    assert_eq!(documents(&ready), vec![page], "the cached page");
+    let closed = adapter.cancel(second);
+    let result = *results(&closed).last().unwrap();
+    assert_eq!(result.outcome, Outcome::CacheHitNotModified);
+    assert_eq!(result.legacy.unwrap().src, 304);
+
+    // The requests are those of the fixture: the legacy fields of the
+    // session, then the platform field of the adapter.
+    let want: Vec<Vec<FieldLine>> = fixture
+        .exchanges
+        .exchanges
+        .iter()
+        .map(|exchange| exchange.request.fields.clone())
+        .collect();
+    assert_eq!(adapter.transport.requests(), want.as_slice());
+    assert_eq!(adapter.transport.remaining(), 0);
+    adapter.assert_clean_log();
+}
+
+#[test]
+fn core_session_handle_legacy_events_map_to_inputs_in_order() {
+    let fixture = fixture("FX-LEG-CL-CS01-Q");
+    let mut adapter = Adapter::new(&fixture);
+    let (handle, _) = adapter.open();
+    let lookup = adapter.queue.pop_front().unwrap().1;
+    assert_eq!(shape(&adapter.event(handle, lookup)), ["ReadCookie"]);
+    let cookie = Event::Cookie(Some(Secret::new("sid=1".to_owned())));
+    let actions = without_timers(&adapter.engine.handle(adapter.now(), handle, cookie));
+    let [Action::SendHttpRequest(spec)] = actions.as_slice() else {
+        panic!("{actions:?}");
+    };
+    assert!(!spec.fallback);
+    // CL-09, CL-11: `accept-diff`, then the cookie of the answer.
+    assert_eq!(
+        spec.fields,
+        [
+            FieldLine::new("accept-diff", "true"),
+            FieldLine::new("cookie", "sid=1")
+        ]
+    );
+    let request = spec.request;
+    let response = fixture.exchanges.exchanges[0].response.clone().unwrap();
+    let mut fields = response.fields.clone();
+    fields.push(FieldLine::new("set-cookie", "sid=2"));
+    let head = ResponseMeta::new(request, 200, fields, URL.to_owned());
+    let actions = without_timers(&adapter.event(handle, Event::HttpResponseHead(head)));
+    let [Action::StoreCookies(values)] = actions.as_slice() else {
+        panic!("{actions:?}");
+    };
+    assert_eq!(values.len(), 1);
+    assert_eq!(values[0].expose(), "sid=2");
+    let body = response.body.unwrap();
+    let chunk = BodyChunk::new(request, body.bytes().to_vec());
+    assert_eq!(
+        shape(&adapter.event(handle, Event::HttpBodyChunk(chunk))),
+        Vec::<String>::new()
+    );
+    // The end of a complete page sets the result (CL-22). The request sent
+    // a cookie, so the exchange is credentialed and does not commit
+    // (CL-25: `authenticated_cache` is off).
+    let end = adapter.event(handle, Event::HttpCompleted(request));
+    assert_eq!(results(&end).len(), 1, "{end:?}");
+    assert_eq!(results(&end)[0].outcome, Outcome::FirstLoad);
+    assert!(
+        !end.iter().any(|a| matches!(a, Action::CommitCache(_))),
+        "{end:?}"
+    );
+    // No web view action before the web view is ready (CL-20 item 7).
+    assert_eq!(documents(&end).len(), 0);
+    let ready = without_timers(&adapter.event(handle, Event::WebViewReady));
+    assert_eq!(documents(&ready), vec![body.bytes().to_vec()]);
+    let [Action::LoadDocument(doc)] = ready.as_slice() else {
+        panic!("{ready:?}");
+    };
+    assert_eq!(doc.status, 200);
+    assert!(doc.fields.iter().any(|f| f.is("content-type")));
+    // CL-23: the message of the page callback.
+    let message = without_timers(&adapter.event(handle, Event::PageMessageRequest));
+    let [Action::PageMessage(text)] = message.as_slice() else {
+        panic!("{message:?}");
+    };
+    assert!(text.text.contains("\"srcCode\":1000"), "{}", text.text);
+    for event in [
+        Event::PageRendered,
+        Event::BridgeReady,
+        Event::Tick(Instant(1)),
+    ] {
+        assert_eq!(shape(&adapter.event(handle, event)), Vec::<String>::new());
+    }
+    adapter.assert_clean_log();
+}
+
+#[test]
+fn core_session_handle_legacy_standard_answers_the_intercept() {
+    // CS-01 Standard: the web view loads the URL; the session answers its
+    // main-frame request with the complete document (CL-20 items 3, 4).
+    let fixture = fixture("FX-LEG-CL-CS01-S");
+    let page = page(&fixture, 0);
+    let mut adapter = Adapter::new(&fixture);
+    let (handle, _) = adapter.open();
+    adapter.pump();
+    let ready = adapter.event(handle, Event::WebViewReady);
+    assert_eq!(shape(&ready), [format!("LoadNormally({URL})")]);
+    let answer = adapter.event(handle, Event::Intercept(InterceptId(9)));
+    let answer = without_timers(&answer);
+    let Some((
+        Action::Intercept(InterceptAnswer::Head {
+            intercept, status, ..
+        }),
+        rest,
+    )) = answer.split_first()
+    else {
+        panic!("{answer:?}");
+    };
+    assert_eq!((*intercept, *status), (InterceptId(9), 200));
+    let mut bytes = Vec::new();
+    let mut ended = false;
+    for action in rest {
+        match action {
+            Action::Intercept(InterceptAnswer::Chunk {
+                intercept,
+                bytes: part,
+            }) => {
+                assert_eq!(*intercept, InterceptId(9));
+                assert!(!ended);
+                bytes.extend_from_slice(part.as_slice());
+            }
+            Action::Intercept(InterceptAnswer::End {
+                intercept,
+                complete,
+            }) => {
+                assert_eq!(*intercept, InterceptId(9));
+                assert!(*complete);
+                ended = true;
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(ended);
+    assert_eq!(bytes, page, "the network bytes");
+    // CL-20 item 5: a second intercept gets no document.
+    let again = adapter.event(handle, Event::Intercept(InterceptId(10)));
+    assert_eq!(
+        without_timers(&again),
+        [Action::Intercept(InterceptAnswer::Null(InterceptId(10)))]
+    );
+    adapter.assert_clean_log();
+}
+
+#[test]
+fn core_session_handle_legacy_transport_failure_is_a_normal_load() {
+    // CL-18: a failure before the head is a normal load.
+    let fixture = fixture("FX-LEG-CL-CS01-Q");
+    let mut adapter = Adapter::new(&fixture);
+    let (handle, _) = adapter.open();
+    let lookup = adapter.queue.pop_front().unwrap().1;
+    adapter.event(handle, lookup);
+    let actions = adapter
+        .engine
+        .handle(adapter.now(), handle, Event::Cookie(None));
+    let Some(Action::SendHttpRequest(spec)) = actions.first() else {
+        panic!("{actions:?}");
+    };
+    let failure = HttpFailure::new(spec.request, HttpFailureKind::Connection);
+    adapter.event(handle, Event::HttpFailed(failure));
+    let ready = adapter.event(handle, Event::WebViewReady);
+    assert_eq!(shape(&ready), [format!("LoadNormally({URL})")]);
+    let closed = adapter.cancel(handle);
+    let result = *results(&closed).last().unwrap();
+    assert!(matches!(result.outcome, Outcome::Fallback(_)), "{result:?}");
+    assert_eq!(result.legacy.unwrap().src, -1);
+}
+
+#[test]
+fn core_session_generation_cancel_is_idempotent_and_ends_every_event() {
+    let fixture = fixture("FX-LEG-CL-CS01-Q");
+    let mut adapter = Adapter::new(&fixture);
+    let (handle, _) = adapter.open();
+    adapter.pump();
+    let closed = adapter.cancel(handle);
+    // FSM-04: the result and the close; no normal load after a cancel.
+    assert_eq!(closed.last(), Some(&Action::SessionClosed));
+    assert_eq!(results(&closed).len(), 1);
+    assert!(!closed.iter().any(|a| matches!(a, Action::LoadNormally(_))));
+    assert_eq!(adapter.cancel(handle), Vec::new());
+    let request = RequestId::new(0);
+    for event in [
+        Event::WebViewReady,
+        Event::Cookie(None),
+        Event::HttpCompleted(request),
+        Event::Intercept(InterceptId(1)),
+        Event::PageMessageRequest,
+        Event::Tick(Instant(1)),
+        Event::NavigationCancelled,
+    ] {
+        assert_eq!(adapter.event(handle, event), Vec::new());
+    }
+}
+
+#[test]
+fn core_session_generation_navigation_cancelled_is_cancel() {
+    let fixture = fixture("FX-LEG-CL-CS01-Q");
+    let mut adapter = Adapter::new(&fixture);
+    let (one, _) = adapter.open();
+    let by_event = adapter.event(one, Event::NavigationCancelled);
+    let (two, _) = adapter.open();
+    let by_call = adapter.cancel(two);
+    assert_eq!(shape(&by_event), shape(&by_call));
+    assert_eq!(by_event.last(), Some(&Action::SessionClosed));
+    let (three, _) = adapter.open();
+    let by_partition_event = adapter.event(three, Event::PartitionChanged);
+    assert_eq!(shape(&by_partition_event), shape(&by_call));
+}
+
+#[test]
+fn core_session_generation_second_session_for_a_key_does_not_open() {
+    // CL-07: a key with an open session gets no second session; after the
+    // cancel of the first, it opens.
+    let fixture = fixture("FX-LEG-CL-CS01-Q");
+    let mut adapter = Adapter::new(&fixture);
+    let (first, _) = adapter.open();
+    let (second, actions) = adapter.open();
+    assert_eq!(
+        shape(&actions),
+        [format!("LoadNormally({URL})"), "SessionClosed".to_owned()]
+    );
+    assert_eq!(adapter.event(second, Event::WebViewReady), Vec::new());
+    // The facade keeps no handle of a session that did not open (the bound
+    // of the handles counts only sessions).
+    assert!(format!("{:?}", adapter.engine).contains("sessions: 1"));
+    adapter.cancel(first);
+    assert!(format!("{:?}", adapter.engine).contains("sessions: 0"));
+    let (_, actions) = adapter.open();
+    assert!(
+        matches!(actions.as_slice(), [Action::CacheLookup(_)]),
+        "{actions:?}"
+    );
+}
+
+#[test]
+fn core_session_partition_stops_the_sessions_of_the_partition() {
+    let fixture = fixture("FX-LEG-CL-CS01-Q");
+    let mut adapter = Adapter::new(&fixture);
+    let (mine, _) = adapter.open();
+    let lookup = adapter.queue.pop_front().unwrap().1;
+    adapter.event(mine, lookup);
+    adapter.queue.clear(); // the cookie is not answered: the request waits
+    let (other, _) = adapter.open_in(OTHER);
+    adapter.queue.clear();
+
+    let stopped = adapter
+        .engine
+        .on_partition_changed(adapter.now(), PARTITION);
+    assert_eq!(stopped.len(), 2, "{stopped:?}");
+    let (engine_handle, revoke) = &stopped[0];
+    assert_eq!(engine_handle.id(), 0);
+    let [Action::CommitCache(txn)] = revoke.as_slice() else {
+        panic!("{revoke:?}");
+    };
+    assert_eq!(
+        txn.transaction().op,
+        TxnOp::RevokePartition {
+            partition: Partition::Scoped(PARTITION)
+        }
+    );
+    let (handle, actions) = &stopped[1];
+    assert_eq!(*handle, mine);
+    // The stop: the result, the normal load of FSM-06 (nothing was
+    // delivered), the close. The one revoke is the one of the engine entry.
+    let texts = shape(actions);
+    assert_eq!(texts.last().map(String::as_str), Some("SessionClosed"));
+    assert!(texts.contains(&format!("LoadNormally({URL})")), "{texts:?}");
+    assert_eq!(results(actions).len(), 1);
+    assert!(
+        !actions.iter().any(|a| matches!(a, Action::CommitCache(_))),
+        "{actions:?}"
+    );
+    // The stopped session gives no action; its key stays taken until the
+    // cancel (CL-07), which gives no action either.
+    assert_eq!(adapter.event(mine, Event::Cookie(None)), Vec::new());
+    let (_, again) = adapter.open();
+    assert_eq!(again.last(), Some(&Action::SessionClosed));
+    assert_eq!(adapter.cancel(mine), Vec::new());
+    let (_, again) = adapter.open();
+    assert!(
+        matches!(again.as_slice(), [Action::CacheLookup(_)]),
+        "{again:?}"
+    );
+    // The session of the other partition goes on.
+    let answer = LookupResult::new(
+        None,
+        rivqen_cache::txn::Epoch(0),
+        rivqen_cache::txn::Epoch(0),
+    );
+    let goes_on = adapter.event(other, Event::CacheResult(answer));
+    assert_eq!(shape(&goes_on), ["ReadCookie"]);
+}
+
+#[test]
+fn core_session_partition_disabled_key_closes_with_a_normal_load() {
+    // CL-08: a disabled key closes the session at the lookup answer; the
+    // facade gives the normal load of FSM-06.
+    let fixture = fixture("FX-LEG-CL-CS01-Q");
+    let mut adapter = Adapter::new(&fixture);
+    let (handle, _) = adapter.open();
+    adapter.queue.clear();
+    let mut answer = LookupResult::new(
+        None,
+        rivqen_cache::txn::Epoch(0),
+        rivqen_cache::txn::Epoch(0),
+    );
+    answer.disabled = true;
+    let actions = adapter.event(handle, Event::CacheResult(answer));
+    assert_eq!(
+        shape(&actions),
+        [format!("LoadNormally({URL})"), "SessionClosed".to_owned()]
+    );
+    assert_eq!(adapter.event(handle, Event::WebViewReady), Vec::new());
+    assert_eq!(adapter.cancel(handle), Vec::new());
+}
+
+#[test]
+fn core_session_partition_memory_pressure_keeps_the_session() {
+    let fixture = fixture("FX-LEG-CL-CS03-Q");
+    let page = page(&fixture, 0);
+    let mut adapter = Adapter::new(&fixture);
+    let (handle, _) = adapter.open();
+    adapter.pump();
+    let now = adapter.now();
+    for level in [
+        rivqen_core::event::PressureLevel::Moderate,
+        rivqen_core::event::PressureLevel::Critical,
+    ] {
+        assert_eq!(adapter.engine.on_memory_pressure(now, level), Vec::new());
+    }
+    let ready = adapter.event(handle, Event::WebViewReady);
+    assert_eq!(documents(&ready), vec![page]);
+}
+
+#[test]
+fn core_session_partition_after_a_delivery_gives_no_second_load() {
+    // FSM-06 only adds a normal load when the web view got nothing.
+    let fixture = fixture("FX-LEG-CL-CS01-Q");
+    let mut adapter = Adapter::new(&fixture);
+    let (handle, _) = adapter.open();
+    adapter.pump();
+    let ready = adapter.event(handle, Event::WebViewReady);
+    assert_eq!(documents(&ready).len(), 1);
+    let stopped = adapter
+        .engine
+        .on_partition_changed(adapter.now(), PARTITION);
+    let (stopped_handle, actions) = &stopped[1];
+    assert_eq!(*stopped_handle, handle);
+    assert!(
+        !actions.iter().any(|a| matches!(a, Action::LoadNormally(_))),
+        "{actions:?}"
+    );
+    assert_eq!(actions.last(), Some(&Action::SessionClosed));
+}

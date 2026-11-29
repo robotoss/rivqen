@@ -67,19 +67,22 @@ pub(super) struct Opening {
     pub(super) public_version: Option<EntryVersion>,
     /// S and the stored entry that it came from (DL-039: the request
     /// partition first). The page of S is kept once (DL-238 L-3): in
-    /// `StoredRqp::original`; the page of the stored entry is empty until
-    /// [`Opening::restore_base`] puts a copy back for the write of a
-    /// decision that needs the base entry.
+    /// `StoredRqp::original` while the session waits; the page of the
+    /// stored entry is empty until [`Opening::page_to_base`] moves it there
+    /// for the refresh after a `304`.
     pub(super) snapshot: Option<(StoredRqp, StoredEntry)>,
 }
 
 impl Opening {
-    /// The stored entry of S with its page again (the base of
-    /// `Freshness::Patched` and `Freshness::NotModified`, whose checks
-    /// compare the page). Called once, when the decision is final.
-    fn restore_base(&mut self) {
+    /// Move the page of S from `StoredRqp::original` into the stored entry
+    /// (no copy): the base of `Freshness::NotModified`, whose checks compare
+    /// the page. After it, `StoredRqp::original` is empty: the refresh and
+    /// the delivery of S read the page of the entry. Called once, for a
+    /// final `304` decision; no other write reads the page of the base
+    /// (`Freshness::Patched` reads its metadata only).
+    fn page_to_base(&mut self) {
         if let Some((s, entry)) = self.snapshot.as_mut() {
-            entry.body.page = PageBytes::new(s.original.clone());
+            entry.body.page = PageBytes::new(core::mem::take(&mut s.original));
         }
     }
 }
@@ -282,7 +285,7 @@ impl Session {
         let limits = config.navigation.limits.template();
         let values = self.values();
         // DL-238 L-3: the page of S stays once, in `StoredRqp::original`;
-        // the kept entry has no page (`Opening::restore_base`).
+        // the kept entry has no page (`Opening::page_to_base`).
         let read = |entry: &StoredEntry, partition: Partition| {
             record::stored_snapshot(entry, partition, &self.url, &values, &self.vary_key, limits)
                 .map(|s| (s, without_page(entry)))
@@ -491,13 +494,10 @@ impl Session {
             );
             return self.send(config, now, opening, plan, out);
         }
-        // The decision is final: the base entry of a write that needs it
-        // gets its page again (DL-238 L-3).
-        if matches!(
-            decision.outcome,
-            RqpOutcome::Patched | RqpOutcome::NotModified
-        ) {
-            opening.restore_base();
+        // The decision is final: the base entry of the refresh after a
+        // `304` gets the page of S (DL-238 L-3).
+        if decision.outcome == RqpOutcome::NotModified {
+            opening.page_to_base();
         }
         let response = write::Response {
             head: &head,
@@ -510,9 +510,10 @@ impl Session {
         let document = match (decision.outcome, decision.next) {
             (RqpOutcome::Stored, Next::Show) if self.shows_full(&head, &plan) => Some(body),
             (RqpOutcome::Patched, Next::Show) => decision.snapshot.take().map(|p| p.original),
-            (RqpOutcome::NotModified, Next::Keep) => {
-                opening.snapshot.take().map(|(s, _)| s.original)
-            }
+            (RqpOutcome::NotModified, Next::Keep) => opening
+                .snapshot
+                .take()
+                .map(|(_, entry)| entry.body.page.into_vec()),
             _ => None,
         };
         self.deliver(document, out);

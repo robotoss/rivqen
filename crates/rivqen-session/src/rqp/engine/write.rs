@@ -174,10 +174,12 @@ fn refresh(
         }
         StoreDecision::Skip(_) => return None,
     }
+    // The page of S is the page of its entry (`Opening::page_to_base`,
+    // DL-238 L-3).
     let snapshot = NewSnapshot {
         partition: s.partition,
         url: s.url.clone(),
-        original: s.original.clone(),
+        original: base.body.page.as_slice().to_vec(),
         analysis: s.analysis.clone(),
         meta: s.meta.clone(),
         from_delta: false,

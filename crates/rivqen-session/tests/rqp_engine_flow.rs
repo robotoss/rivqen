@@ -32,8 +32,8 @@ use rivqen_session::rqp::record::{RequestValues, entry_key, stored_snapshot};
 use rivqen_session::rqp::types::{Build, RqpOutcome};
 use rqp_engine_support::{
     HEAD_MS, PUBLIC_EPOCH, REQUEST_EPOCH, SITE_EPOCH, TOTAL_MS, VERSION, WALL, apply,
-    assert_request_writer, at, chunk, end, engine_config, entry_of, head, lookup, open_in,
-    open_with, respond, results, sends, sent, shown, vary_key, writes,
+    assert_lookup_opened, assert_request_writer, at, chunk, end, engine_config, entry_of, head,
+    lookup, open_in, open_with, respond, results, sends, sent, shown, vary_key, writes,
 };
 use rqp_navigation_support::{
     ORIGIN, P, Q, URL, body, config, fields, lines, nonce, nonce_of, public_config, snapshot, url,
@@ -115,7 +115,10 @@ fn rqp_engine_open_http_only_in_a_debug_build_with_the_flag() {
         let mut engine = RqpEngine::new(engine_config(navigation(build, allow)));
         let (_, effects) = engine.open(at(0), open_with(http, None));
         assert_eq!(
-            matches!(effects.as_slice(), [RqpEffect::Lookup { .. }]),
+            matches!(
+                effects.as_slice(),
+                [RqpEffect::Lookup { .. }, RqpEffect::ScheduleTimer(_)]
+            ),
             opens,
             "{build:?} {allow}: {effects:?}"
         );
@@ -129,10 +132,13 @@ fn rqp_engine_open_gives_the_lookup_of_the_request_key() {
     let request = Partition::Scoped(P);
     assert_eq!(
         effects,
-        [RqpEffect::Lookup {
-            request: (request, entry_key(request, &url(URL))),
-            public: None,
-        }]
+        [
+            RqpEffect::Lookup {
+                request: (request, entry_key(request, &url(URL))),
+                public: None,
+            },
+            RqpEffect::ScheduleTimer(Instant(HEAD_MS)),
+        ]
     );
 }
 
@@ -143,10 +149,13 @@ fn rqp_engine_open_with_public_enabled_also_asks_for_the_public_key() {
     let request = Partition::Scoped(P);
     assert_eq!(
         effects,
-        [RqpEffect::Lookup {
-            request: (request, entry_key(request, &url(URL))),
-            public: Some((Partition::Public, entry_key(Partition::Public, &url(URL)))),
-        }]
+        [
+            RqpEffect::Lookup {
+                request: (request, entry_key(request, &url(URL))),
+                public: Some((Partition::Public, entry_key(Partition::Public, &url(URL)))),
+            },
+            RqpEffect::ScheduleTimer(Instant(HEAD_MS)),
+        ]
     );
 }
 
@@ -157,7 +166,7 @@ fn rqp_engine_open_over_max_sessions_loads_normally() {
     let mut ids = Vec::new();
     for _ in 0..max {
         let (id, effects) = engine.open(at(0), open_with(URL, None));
-        assert!(matches!(effects.as_slice(), [RqpEffect::Lookup { .. }]));
+        assert_lookup_opened(&effects, at(0));
         ids.push(id);
     }
     let (over, effects) = engine.open(at(0), open_with(URL, None));
@@ -168,7 +177,7 @@ fn rqp_engine_open_over_max_sessions_loads_normally() {
     let closed = engine.handle(at(0), ids[0], RqpInput::Destroy);
     assert_eq!(closed.last(), Some(&RqpEffect::Closed));
     let (_, effects) = engine.open(at(0), open_with(URL, None));
-    assert!(matches!(effects.as_slice(), [RqpEffect::Lookup { .. }]));
+    assert_lookup_opened(&effects, at(0));
 }
 
 #[test]
@@ -374,6 +383,85 @@ fn rqp_engine_response_full_document_shows_f() {
     closed_with(&effects, RqpOutcome::Stored, None);
     assert!(!effects.contains(&RqpEffect::LoadUrl));
     assert_eq!(sends(&effects).len(), 0);
+}
+
+/// F of [`STORED`] with a manifest for `final_url` (its origin and path),
+/// so that `decide` stores it from that URL.
+fn document_for(final_url: &str) -> Vec<u8> {
+    let text = String::from_utf8(body(STORED)).unwrap();
+    let Ok(target) = rivqen_url::parse(final_url) else {
+        return text.into_bytes();
+    };
+    let from = format!(r#""origin":"{ORIGIN}","path":"/catalog""#);
+    assert!(text.contains(&from), "the manifest of {STORED}");
+    let to = format!(
+        r#""origin":"{}","path":"{}""#,
+        target.origin(),
+        target.path()
+    );
+    text.replace(&from, &to).into_bytes()
+}
+
+/// The effects of a full document from `final_url` with the redirect flag
+/// `redirected` (its manifest names `final_url`), for a session to [`URL`]
+/// with an allowlist of two origins.
+fn full_document_from(final_url: &str, redirected: bool) -> Vec<RqpEffect> {
+    let navigation = rivqen_session::rqp::types::RqpConfig {
+        allowlist: vec![ORIGIN.to_owned(), OTHER_ORIGIN.to_owned()],
+        ..config()
+    };
+    let (mut engine, id, _) = sent(navigation, Some(nonce()), lookup(None, None));
+    let input = RqpInput::ResponseHead(Box::new(RqpResponseHead {
+        exchange: ExchangeId(0),
+        status: 200,
+        fields: fields(STORED),
+        final_url: final_url.to_owned(),
+        redirected,
+        fields_visible: true,
+        credentials: Credentials::Absent,
+    }));
+    let mut effects = engine.handle(at(1), id, input);
+    effects.extend(engine.handle(at(1), id, chunk(0, &document_for(final_url))));
+    effects.extend(engine.handle(at(2), id, end(0)));
+    effects
+}
+
+/// Another allowlisted origin.
+const OTHER_ORIGIN: &str = "https://other.example.com";
+
+#[test]
+fn rqp_engine_response_redirected_full_document_is_not_shown() {
+    // DL-238 M-1: F is shown with the URL of the session as its base URL,
+    // so only F of that URL without a redirect is shown. Else the web view
+    // loads the URL itself and follows the redirect with the real origin;
+    // the result of the decision stays.
+    for (final_url, redirected) in [
+        (URL.to_owned(), true),                    // same URL, through a redirect
+        (format!("{ORIGIN}/other"), true),         // same origin
+        (format!("{OTHER_ORIGIN}/catalog"), true), // cross origin
+        (format!("{ORIGIN}/other"), false),        // another final U, no flag
+        ("not a url".to_owned(), false),           // a final URL that does not parse
+    ] {
+        let effects = full_document_from(&final_url, redirected);
+        assert!(
+            shown(&effects).is_none(),
+            "{final_url} {redirected}: {effects:?}"
+        );
+        assert!(effects.contains(&RqpEffect::LoadUrl), "{effects:?}");
+        assert_eq!(effects.last(), Some(&RqpEffect::Closed));
+        let parses = rivqen_url::parse(&final_url).is_ok();
+        let want = if parses {
+            (RqpOutcome::Stored, None)
+        } else {
+            (RqpOutcome::Normal, None)
+        };
+        assert_eq!(results(&effects), [want], "{final_url} {redirected}");
+    }
+    // The same document of the URL of the session without a redirect is
+    // shown.
+    let effects = full_document_from(URL, false);
+    assert_eq!(shown(&effects), Some(body(STORED).as_slice()));
+    assert!(!effects.contains(&RqpEffect::LoadUrl));
 }
 
 #[test]
@@ -929,11 +1017,70 @@ fn rqp_engine_deadline_counts_from_the_send_of_the_fallback_load() {
     );
 }
 
+// DL-238 L-2: the lookup deadline.
+
 #[test]
-fn rqp_engine_deadline_none_while_the_lookup_is_open() {
+fn rqp_engine_deadline_lookup_is_scheduled_at_the_open() {
+    let mut engine = RqpEngine::new(engine_config(config()));
+    let (_, effects) = engine.open(at(250), open_with(URL, None));
+    assert_eq!(effects[1], RqpEffect::ScheduleTimer(Instant(250 + HEAD_MS)));
+    // The end of the clock saturates.
+    let end = rivqen_session::common::Now {
+        mono: Instant(u64::MAX - 1),
+        wall: WALL,
+    };
+    let (_, effects) = engine.open(end, open_with(URL, None));
+    assert_eq!(effects[1], RqpEffect::ScheduleTimer(Instant(u64::MAX)));
+}
+
+#[test]
+fn rqp_engine_deadline_lookup_tick_before_it_gives_nothing() {
+    let mut engine = RqpEngine::new(engine_config(config()));
+    let (id, _) = engine.open(at(100), open_with(URL, None));
+    assert_eq!(engine.handle(at(100), id, RqpInput::Tick), []);
+    assert_eq!(engine.handle(at(100 + HEAD_MS - 1), id, RqpInput::Tick), []);
+    // The session still waits for its lookup.
+    let effects = engine.handle(at(100 + HEAD_MS - 1), id, lookup(None, None));
+    assert_eq!(sends(&effects).len(), 1, "{effects:?}");
+}
+
+#[test]
+fn rqp_engine_deadline_lookup_tick_at_or_after_it_loads_normally() {
+    for late in [0, 1, 60_000] {
+        let mut engine = RqpEngine::new(engine_config(config()));
+        let (id, _) = engine.open(at(100), open_with(URL, Some(nonce())));
+        let effects = engine.handle(at(100 + HEAD_MS + late), id, RqpInput::Tick);
+        assert_eq!(
+            effects,
+            [
+                RqpEffect::LoadUrl,
+                RqpEffect::Result {
+                    outcome: RqpOutcome::Rejected,
+                    error: Some(ErrorCode::StorageUnavailable),
+                },
+                RqpEffect::Closed,
+            ],
+            "{late}"
+        );
+        // The session is closed: a late answer and every other input
+        // give no effect.
+        assert_eq!(engine.handle(at(200 + HEAD_MS), id, lookup(None, None)), []);
+        assert_eq!(engine.handle(at(200 + HEAD_MS), id, RqpInput::Tick), []);
+    }
+}
+
+#[test]
+fn rqp_engine_deadline_lookup_no_longer_counts_after_the_answer() {
+    // The answer replaces the lookup deadline with the head deadline of
+    // the send.
     let mut engine = RqpEngine::new(engine_config(config()));
     let (id, _) = engine.open(at(0), open_with(URL, None));
-    assert_eq!(engine.handle(at(u64::MAX), id, RqpInput::Tick), []);
+    let effects = engine.handle(at(HEAD_MS / 2), id, lookup(None, None));
+    assert_eq!(
+        effects[1],
+        RqpEffect::ScheduleTimer(Instant(HEAD_MS / 2 + HEAD_MS))
+    );
+    assert_eq!(engine.handle(at(HEAD_MS), id, RqpInput::Tick), []);
 }
 
 #[test]

@@ -13,6 +13,17 @@
 //! `next: fallback-load`; `LoadUrl` for every other `next` (`show` of a
 //! normal page or of a rejected full document, `webview-load`).
 //!
+//! DL-238 M-1: the engine shows a full document only when the response did
+//! not come through a redirect (`redirected` of the context is false) and
+//! the final URL parses to U of the request. For a fixture with the outcome
+//! `stored`, `next: show` and a redirect or another final U, the expected
+//! delivery is therefore `LoadUrl` (the web view loads the URL itself and
+//! follows the redirect); the outcome, the code, the metric and the write
+//! are compared with `expected.json` as for every other fixture. The rule
+//! applies to exactly the fixtures of [`M1_LOAD_URL`]; the run checks that
+//! list, so a new fixture of this kind shows up in a review. No fixture
+//! changes.
+//!
 //! A fixture with `navigation: fallback` describes the fallback load: the
 //! run first answers the request with a delta that fails check 1 or the
 //! validation (`PATCH_INVALID` or another code), so that the engine sends
@@ -61,6 +72,17 @@ use serde_json::Value;
 const IDN_EXCEPTION: &str = "FX-RQ-C25-IDN-HOST";
 const USERINFO: &str = "FX-RQ-C25-USERINFO-REQUEST";
 const CLIENT_FIXTURES: usize = 153;
+/// The fixtures whose stored full document came through a redirect or from
+/// another final U: the engine gives `LoadUrl` where `expected.json` says
+/// `next: show` (DL-238 M-1, module documentation).
+const M1_LOAD_URL: [&str; 6] = [
+    "FX-RQ-C23-HTTP-FINAL-DEBUG-FLAG",
+    "FX-RQ-C24-PUBLIC-REDIRECT",
+    "FX-RQ-C24-PUBLIC-REDIRECT-SAME-URL",
+    "FX-RQ-C25-FINAL-BACKSLASH-ALLOWED-HOST",
+    "FX-RQ-C25-FINAL-DEFAULT-PORT",
+    "FX-RQ-C25-FINAL-HOST-CASE",
+];
 const PUBLIC_ORIGIN: &str = "https://shop.example.com";
 /// The buffer limit of the run: larger than every fixture body, so that the
 /// checks of `decide` (the template and patch limits) decide.
@@ -117,16 +139,6 @@ fn credentials_of(value: Option<bool>) -> Credentials {
     }
 }
 
-/// The host of the origin of `url` (no scheme, no port).
-fn host_of(url: &ParsedUrl) -> String {
-    let authority = url.origin().split_once("://").unwrap().1;
-    if authority.starts_with('[') {
-        authority[..=authority.find(']').unwrap()].to_owned()
-    } else {
-        authority.split(':').next().unwrap().to_owned()
-    }
-}
-
 /// S of the fixture as the stored entry that a commit of its full
 /// document writes, or the reason why no such entry exists.
 fn stored_s(inputs: &ClientInputs, url: &ParsedUrl) -> Result<Option<StoredEntry>, String> {
@@ -169,7 +181,7 @@ fn stored_s(inputs: &ClientInputs, url: &ParsedUrl) -> Result<Option<StoredEntry
     let txn = record::commit(
         &basis,
         &snapshot,
-        &host_of(url),
+        url.host(),
         &[],
         freshness,
         &values,
@@ -372,8 +384,28 @@ fn lines(fields: &[FieldLine]) -> Vec<String> {
         .collect()
 }
 
+/// DL-238 M-1: the response came through a redirect, or its final URL is
+/// not U of the request (it does not parse, or it parses to another U).
+fn redirect_or_other_u(inputs: &ClientInputs) -> bool {
+    let request = rivqen_url::parse(&inputs.url).ok();
+    let last = rivqen_url::parse(&inputs.final_url).ok();
+    inputs.redirected
+        || match (request, last) {
+            (Some(request), Some(last)) => request.binding_url() != last.binding_url(),
+            _ => true,
+        }
+}
+
 /// Every difference between the run and `expected.json` of `fixture`.
-fn compare(fixture: &Fixture, inputs: &ClientInputs, got: &Run, diffs: &mut Vec<String>) {
+/// `m1` collects the ids of the fixtures that the rule of DL-238 M-1
+/// changes.
+fn compare(
+    fixture: &Fixture,
+    inputs: &ClientInputs,
+    got: &Run,
+    diffs: &mut Vec<String>,
+    m1: &mut Vec<String>,
+) {
     let id = &fixture.id;
     let want = fixture.client_result().unwrap();
     let mut diff = |member: &str, want: String, got: String| {
@@ -393,6 +425,10 @@ fn compare(fixture: &Fixture, inputs: &ClientInputs, got: &Run, diffs: &mut Vec<
         format!("{error:?}"),
     );
     let delivery = match (want.outcome.as_str(), want.next.as_deref()) {
+        ("stored", Some("show")) if redirect_or_other_u(inputs) => {
+            m1.push(id.clone());
+            "load-url"
+        }
         ("stored" | "patched", Some("show")) => "show",
         (_, Some("keep")) => "keep",
         (_, Some("fallback-load")) => "fallback-load",
@@ -478,6 +514,7 @@ fn compare(fixture: &Fixture, inputs: &ClientInputs, got: &Run, diffs: &mut Vec<
 fn rqp_engine_fixtures_pass() {
     let ledger = rqp_client::ledger().unwrap_or_else(|e| panic!("{e}"));
     let mut diffs = Vec::new();
+    let mut m1 = Vec::new();
     let (mut compared, mut not_parsed, mut writes) = (0, Vec::new(), 0);
     let mut deliveries = std::collections::BTreeMap::new();
     for entry in ledger.entries() {
@@ -491,13 +528,14 @@ fn rqp_engine_fixtures_pass() {
             Ok(got) => {
                 writes += usize::from(got.replace.is_some());
                 *deliveries.entry(got.delivery).or_insert(0) += 1;
-                compare(fixture, &inputs, &got, &mut diffs);
+                compare(fixture, &inputs, &got, &mut diffs, &mut m1);
             }
             Err(e) => diffs.push(format!("{}: {e}", fixture.id)),
         }
         compared += 1;
     }
     assert_eq!(not_parsed, [IDN_EXCEPTION, USERINFO]);
+    assert_eq!(m1, M1_LOAD_URL, "the fixtures of DL-238 M-1");
     assert_eq!(compared, CLIENT_FIXTURES - 2, "every fixture with a URL");
     assert!(writes > 0, "the run checks cache writes");
     // Every kind of delivery is in the run.

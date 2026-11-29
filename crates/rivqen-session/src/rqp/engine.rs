@@ -66,9 +66,11 @@
 //! that the store gives) and the metadata of its stored entry (the page of
 //! S once, DL-238 L-3), the head of its current exchange and its body, at
 //! most `max_document_bytes` (the check is before the copy, with checked
-//! arithmetic). At most two exchanges per session. The body moves into
-//! `Show` (no copy); at the decision, a write that needs the stored entry
-//! of S gets one copy of its page.
+//! arithmetic). At most two exchanges per session. The document of `Show`
+//! moves out of the session (the body of F, P of the decision, the page of
+//! S): no copy. The refresh after a `304` copies the page of S once into
+//! its `NewSnapshot` (`record::commit` copies it once more into the
+//! transaction).
 //! Every walk is over a `BTreeMap` in id order, so the effects are
 //! deterministic.
 

@@ -316,6 +316,7 @@ mod tests {
         assert_eq!(engine.next_id, u64::MAX);
         // The refused id names no session; the open session goes on.
         assert_eq!(engine.handle(NOW, SessionId(u64::MAX), Input::Destroy), []);
-        assert!(!engine.handle(NOW, first, Input::Destroy).is_empty());
+        let effects = engine.handle(NOW, first, Input::Destroy);
+        assert_eq!(effects.last(), Some(&Effect::Closed), "{effects:?}");
     }
 }

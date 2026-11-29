@@ -117,8 +117,8 @@ The inputs of the checks that belong to the session (WP-08) come from the contex
 
 | Test | Run |
 |---|---|
-| `rqp_fixtures_load_all` | Every fixture loads; the count is 153; only two request URLs fail `rivqen_url::parse`; only `FX-RQ-C25-IDN-HOST` expects RQP fields. |
-| `rqp_fixtures_requests` | 149 requests with RQP fields: `plan_request` gives the request lines of `expected.json`, byte for byte and in order (with `accept`). 2 requests without RQP fields (`FX-RQ-C14-HTTP-*`): the comparison of the harness `compareClient`, see below. |
+| `rqp_fixtures_load_all` | Every fixture loads; the count is 153; two request URLs fail `rivqen_url::parse` (`FX-RQ-C25-IDN-HOST` and `FX-RQ-C25-USERINFO-REQUEST`); of these two, only `FX-RQ-C25-IDN-HOST` expects RQP fields. |
+| `rqp_fixtures_requests` | 149 requests with RQP fields: `plan_request` gives the request lines of `expected.json`, byte for byte and in order (with `accept`). 2 requests without RQP fields (`FX-RQ-C14-HTTP-DEBUG-NO-FLAG` and `FX-RQ-C14-HTTP-RELEASE`): the comparison of the harness `compareClient`, see below. |
 | `rqp_fixtures_pass` | `decide` gives `outcome`, `error`, `next`, `metric` and the snapshot (`url`, `partition`, revisions, blocks, `document_sha256`) for 152 fixtures; the test lists every difference with the fixture id and the member. The snapshot is the protocol result (`Decision::snapshot`); the store decision (`Decision::stored`, DL-231 (a)) is not a member of a fixture. |
 | `rqp_fixtures_idn_host_opens_no_rqp` | The core result for the exception below. |
 

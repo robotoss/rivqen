@@ -32,7 +32,6 @@ use rivqen_cache::txn::{CacheTransaction, Expect};
 use rivqen_model::http::FieldLine;
 use rivqen_model::time::UnixTime;
 use rivqen_proto::types::Mode;
-use rivqen_url::ParsedUrl;
 
 use super::super::record::{self, Freshness, WriteBasis, entry_key};
 use super::super::types::{Decision, NewSnapshot, RequestPlan, RqpOutcome, StoredRqp};
@@ -63,7 +62,8 @@ pub(super) fn transaction(
     response: &Response<'_>,
     decision: &Decision,
 ) -> Option<CacheTransaction> {
-    let host = host_of(&session.url)?;
+    // CR-4 (DL-238): the host of the record is `ParsedUrl::host`.
+    let host = session.url.host();
     let values = session.values();
     let key = &session.vary_key;
     match decision.outcome {
@@ -81,7 +81,7 @@ pub(super) fn transaction(
                 request_time: response.sent,
                 response_time: response.at,
             };
-            record::commit(&basis, snapshot, &host, &[], freshness, &values, key)
+            record::commit(&basis, snapshot, host, &[], freshness, &values, key)
         }
         RqpOutcome::Patched if decision.stored => {
             let snapshot = decision.snapshot.as_ref()?;
@@ -99,9 +99,9 @@ pub(super) fn transaction(
                 request_time: response.sent,
                 response_time: response.at,
             };
-            record::commit(&basis, snapshot, &host, &[], freshness, &values, key)
+            record::commit(&basis, snapshot, host, &[], freshness, &values, key)
         }
-        RqpOutcome::NotModified => refresh(config, session, opening, response, &host),
+        RqpOutcome::NotModified => refresh(config, session, opening, response, host),
         _ => None,
     }
 }
@@ -174,10 +174,12 @@ fn refresh(
         }
         StoreDecision::Skip(_) => return None,
     }
+    // The page of S is the page of its entry (`Opening::page_to_base`,
+    // DL-238 L-3).
     let snapshot = NewSnapshot {
         partition: s.partition,
         url: s.url.clone(),
-        original: s.original.clone(),
+        original: base.body.page.as_slice().to_vec(),
         analysis: s.analysis.clone(),
         meta: s.meta.clone(),
         from_delta: false,
@@ -275,23 +277,4 @@ fn refresh_decision(
         protocol: Protocol::Rqp,
     };
     store_decision(&input)
-}
-
-/// The host of `url`: its serialized origin without the scheme and the
-/// port (an IPv6 literal keeps its brackets). The origin is in ASCII lower
-/// case. `None` for an origin without a known scheme (not a `ParsedUrl`).
-fn host_of(url: &ParsedUrl) -> Option<String> {
-    let origin = url.origin();
-    let authority = origin
-        .strip_prefix("https://")
-        .or_else(|| origin.strip_prefix("http://"))?;
-    let host = if authority.starts_with('[') {
-        authority
-            .find(']')
-            .and_then(|end| authority.get(..=end))
-            .unwrap_or(authority)
-    } else {
-        authority.split(':').next().unwrap_or(authority)
-    };
-    Some(host.to_ascii_lowercase())
 }

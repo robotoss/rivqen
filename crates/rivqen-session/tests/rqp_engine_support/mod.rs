@@ -189,6 +189,19 @@ pub const fn end(exchange: u64) -> RqpInput {
     }
 }
 
+/// The effects of an open that opened a session at `now`: the lookup, then
+/// the timer of the lookup deadline (DL-238 L-2).
+pub fn assert_lookup_opened(effects: &[RqpEffect], now: Now) {
+    assert!(
+        matches!(
+            effects,
+            [RqpEffect::Lookup { .. }, RqpEffect::ScheduleTimer(deadline)]
+                if *deadline == Instant(now.mono.0 + HEAD_MS)
+        ),
+        "{effects:?}"
+    );
+}
+
 /// An engine with `navigation`, one session to [`URL`] in [`P`] with
 /// `nonce`, and the effects of its lookup answer `answer` at time 0.
 pub fn sent(
@@ -198,10 +211,7 @@ pub fn sent(
 ) -> (RqpEngine, SessionId, Vec<RqpEffect>) {
     let mut engine = RqpEngine::new(engine_config(navigation));
     let (id, effects) = engine.open(at(0), open_with(URL, nonce));
-    assert!(
-        matches!(effects.as_slice(), [RqpEffect::Lookup { .. }]),
-        "{effects:?}"
-    );
+    assert_lookup_opened(&effects, at(0));
     let effects = engine.handle(at(0), id, answer);
     (engine, id, effects)
 }

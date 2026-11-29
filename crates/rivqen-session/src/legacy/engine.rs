@@ -132,11 +132,17 @@ impl LegacyEngine {
 
     /// The step `create_session`: a new session for the navigation of
     /// `context`. The id is new even when the session does not open; then
-    /// the effects end with [`Effect::Closed`] (CL-07, CL-08).
+    /// the effects end with [`Effect::Closed`] (CL-07, CL-08). When the ids
+    /// are used up, no session opens (only [`Effect::Closed`]).
     pub fn open(&mut self, now: Now, context: OpenContext) -> (SessionId, Vec<Effect>) {
         let _ = now; // the open reads nothing; the lookup answer carries the store state
         let id = SessionId(self.next_id);
-        self.next_id = self.next_id.saturating_add(1);
+        // DL-238 I-1: ids are never used again. The last id opens no
+        // session, so no open can replace a session under a used id.
+        let Some(next) = self.next_id.checked_add(1) else {
+            return (id, vec![Effect::Closed]);
+        };
+        self.next_id = next;
         let bound = self.config.max_sessions.min(MAX_SESSIONS);
         if self.sessions.len() >= bound || self.held.len() >= MAX_HELD_KEYS {
             return (id, vec![Effect::Closed]);
@@ -239,5 +245,78 @@ const fn revoke(partition: PartitionId) -> CacheTransaction {
             partition_epoch: Epoch(0),
             site_epoch: Epoch(0),
         },
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use rivqen_model::ids::PartitionId;
+    use rivqen_model::limits::ResourceLimits;
+    use rivqen_model::safe::Secret;
+    use rivqen_model::time::{Instant, UnixTime};
+    use rivqen_proto_legacy::body::{BodyLimits, DATA_BODY_DEPTH};
+    use rivqen_template::limits::TemplateLimits;
+
+    use super::{LegacyEngine, MAX_SESSIONS};
+    use crate::legacy::types::{
+        DEFAULT_UNAVAILABLE_TIME_MS, Deadlines, Effect, Input, LegacyConfig, Now, OpenContext,
+        Presentation, SessionId, VaryKey,
+    };
+
+    const NOW: Now = Now {
+        mono: Instant(0),
+        wall: UnixTime(1_800_000_000),
+    };
+
+    fn config() -> LegacyConfig {
+        LegacyConfig {
+            presentation: Presentation::Quick,
+            accept_diff: true,
+            authenticated_cache: false,
+            unavailable_time_ms: DEFAULT_UNAVAILABLE_TIME_MS,
+            template: TemplateLimits::default(),
+            body: BodyLimits::new(1 << 20, DATA_BODY_DEPTH),
+            deadlines: Deadlines::from_limits(&ResourceLimits::default()),
+            max_sessions: MAX_SESSIONS,
+            support_local_server: false,
+        }
+    }
+
+    fn context(path: &str) -> OpenContext {
+        OpenContext {
+            url: rivqen_url::parse(&format!("https://shop.example.com/{path}")).unwrap(),
+            partition: PartitionId::from_bytes([7; 32]),
+            anonymous: false,
+            network_valid: true,
+            platform_fields: Vec::new(),
+            vary_key: VaryKey(Secret::new([9; 32])),
+        }
+    }
+
+    #[test]
+    fn legacy_engine_open_refuses_when_the_ids_run_out() {
+        // DL-238 I-1: with a saturating id, the last id would open a
+        // second session under the id of the first one and replace it.
+        let mut engine = LegacyEngine::new(config());
+        engine.next_id = u64::MAX - 1;
+        let (first, effects) = engine.open(NOW, context("a"));
+        assert_eq!(first, SessionId(u64::MAX - 1));
+        assert!(
+            matches!(effects[..], [Effect::Lookup { .. }]),
+            "{effects:?}"
+        );
+        for path in ["b", "c"] {
+            let (id, effects) = engine.open(NOW, context(path));
+            assert_eq!(id, SessionId(u64::MAX));
+            assert_eq!(effects, [Effect::Closed], "no session opens");
+        }
+        assert_eq!(engine.sessions.len(), 1);
+        assert!(engine.sessions.contains_key(&first));
+        assert_eq!(engine.next_id, u64::MAX);
+        // The refused id names no session; the open session goes on.
+        assert_eq!(engine.handle(NOW, SessionId(u64::MAX), Input::Destroy), []);
+        let effects = engine.handle(NOW, first, Input::Destroy);
+        assert_eq!(effects.last(), Some(&Effect::Closed), "{effects:?}");
     }
 }

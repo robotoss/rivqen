@@ -253,7 +253,12 @@ fn run(config: &RqpEngineConfig, world: &World, ops: &[Op]) -> Result<Trace, Tes
                 if effects == [RqpEffect::LoadUrl, RqpEffect::Closed] {
                     entry.result = true; // a session that never opened
                 } else {
-                    let lookup = matches!(effects.as_slice(), [RqpEffect::Lookup { .. }]);
+                    // The lookup and its deadline (DL-238 L-2).
+                    let deadline = Instant(now.mono.0 + engine.config().deadlines.head_ms);
+                    let lookup = matches!(
+                        effects.as_slice(),
+                        [RqpEffect::Lookup { .. }, RqpEffect::ScheduleTimer(at)] if *at == deadline
+                    );
                     prop_assert!(lookup, "the open: {:?}", effects);
                 }
                 ids.push(id);

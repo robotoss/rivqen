@@ -16,6 +16,8 @@ use rivqen_model::context::{Context, RivqenError};
 use rivqen_model::error::{ErrorCode, HasErrorCode};
 use rivqen_model::limits::{Limit, ResourceLimits};
 
+use crate::session::ProtocolConfig;
+
 /// The operation name in the [`Context`] of a configuration error.
 pub const CONFIG_OP: &str = "engine_new";
 
@@ -26,13 +28,18 @@ pub const CONFIG_OP: &str = "engine_new";
 pub struct EngineConfig {
     /// The resource limits (resource-limits section 1).
     pub limits: ResourceLimits,
+    /// The protocol settings of the app (WP-08 S4).
+    pub protocols: ProtocolConfig,
 }
 
 impl EngineConfig {
     /// A configuration with these limits.
     #[must_use]
-    pub const fn new(limits: ResourceLimits) -> Self {
-        Self { limits }
+    pub fn new(limits: ResourceLimits) -> Self {
+        Self {
+            limits,
+            protocols: ProtocolConfig::default(),
+        }
     }
 
     /// Checks every limit against its safe range, in the order of

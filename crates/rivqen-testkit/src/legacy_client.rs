@@ -31,7 +31,7 @@ use std::path::Path;
 
 use rivqen_proto_legacy::body::{BodyLimits, DATA_BODY_DEPTH};
 use rivqen_session::legacy::engine::LegacyEngine;
-use rivqen_session::legacy::types::{LegacyConfig, Presentation};
+use rivqen_session::legacy::types::{Deadlines, LegacyConfig, Presentation};
 use rivqen_template::limits::TemplateLimits;
 use serde_json::Value;
 
@@ -219,6 +219,7 @@ pub fn legacy_config(case: &CaseSpec) -> LegacyConfig {
         unavailable_time_ms: case.config.unavailable_time_ms,
         template: TemplateLimits::default(),
         body: BodyLimits::new(MAX_BODY_BYTES, DATA_BODY_DEPTH),
+        deadlines: Deadlines::from_limits(&rivqen_model::limits::ResourceLimits::default()),
     }
 }
 

@@ -389,7 +389,10 @@ dependencies = [
  "proptest",
  "rivqen-cache",
  "rivqen-model",
+ "rivqen-proto",
+ "rivqen-session",
  "rivqen-testkit",
+ "rivqen-url",
 ]
 
 [[package]]

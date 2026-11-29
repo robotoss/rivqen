@@ -41,7 +41,7 @@ use super::port::RecordPort;
 use crate::legacy::engine::LegacyEngine;
 use crate::legacy::record::{LegacyRecord, NewRecord, NotVisible, RequestValues, WriteBasis};
 use crate::legacy::types::{
-    DEFAULT_UNAVAILABLE_TIME_MS, Effect, ExchangeId, Input, InterceptId, LegacyConfig,
+    DEFAULT_UNAVAILABLE_TIME_MS, Deadlines, Effect, ExchangeId, Input, InterceptId, LegacyConfig,
     LookupResult, Now, OpenContext, Presentation, SessionId, TransportError, VaryKey,
 };
 
@@ -275,6 +275,7 @@ fn config(presentation: Presentation) -> LegacyConfig {
         unavailable_time_ms: DEFAULT_UNAVAILABLE_TIME_MS,
         template: TemplateLimits::default(),
         body: BodyLimits::new(1 << 20, DATA_BODY_DEPTH),
+        deadlines: Deadlines::from_limits(&rivqen_model::limits::ResourceLimits::default()),
     }
 }
 

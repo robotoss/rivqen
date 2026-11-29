@@ -21,11 +21,13 @@ use rivqen_cache::key::Partition;
 use rivqen_cache::txn::{CacheTransaction, Epoch, StoredEntry, TxnOp};
 use rivqen_model::http::FieldLine;
 use rivqen_model::ids::{CacheKey, PartitionId};
-use rivqen_model::time::{Instant, UnixTime};
+use rivqen_model::time::Instant;
 use rivqen_proto_legacy::body::BodyLimits;
 use rivqen_proto_legacy::message::ResultCode;
 use rivqen_template::limits::TemplateLimits;
 use rivqen_url::ParsedUrl;
+
+pub use crate::common::{Deadlines, ExchangeId, Now, SessionId, TransportError};
 
 /// The diff age of CL-28: a message with a diff older than this at its
 /// delivery is not sent.
@@ -33,17 +35,6 @@ pub const DIFF_MAX_AGE_MS: u64 = 30_000;
 
 /// The default `http` period of CL-19 (6 hours).
 pub const DEFAULT_UNAVAILABLE_TIME_MS: u64 = 6 * 60 * 60 * 1000;
-
-/// The time of one call: the monotonic time for the timers and the diff
-/// age (CL-04, CL-28), the wall time for the cache (store time, response
-/// time, the end of a disabled period).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Now {
-    /// Milliseconds on the monotonic clock of the adapter.
-    pub mono: Instant,
-    /// Seconds since the Unix epoch.
-    pub wall: UnixTime,
-}
 
 /// How the session gives the document to the web view (session FSM
 /// section 3; legacy client CL-20).
@@ -72,6 +63,8 @@ pub struct LegacyConfig {
     pub template: TemplateLimits,
     /// The limits of a data body.
     pub body: BodyLimits,
+    /// The deadlines of the network waits (FSM-05, WP-08 S4).
+    pub deadlines: Deadlines,
 }
 
 /// The key of the keyed digests of the `Vary` values (identity section 1,
@@ -114,33 +107,10 @@ impl fmt::Debug for OpenContext {
     }
 }
 
-/// The id of a session of one engine. Ids are never used again.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SessionId(pub u64);
-
-/// The id of one request of a session (one per `Send`). A refresh sends a
-/// new exchange; the answers of an older exchange are ignored (CL-35).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ExchangeId(pub u64);
-
 /// The id of one intercepted main-frame request of the web view (CL-20
 /// item 4). The adapter makes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct InterceptId(pub u64);
-
-/// Why a request failed (CL-13 item 1, CL-18, CL-33).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum TransportError {
-    /// The connection was refused.
-    Refused,
-    /// A connection error other than TLS.
-    Connection,
-    /// A TLS error.
-    Tls,
-    /// A read error (before the head: CL-18; after it: CL-33).
-    Read,
-}
 
 /// The answer of the adapter to [`Effect::Lookup`].
 #[derive(Clone, PartialEq, Eq)]

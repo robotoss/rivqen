@@ -15,11 +15,15 @@
 //! - [`rqp`]: the RQP navigation: the request fields, the decision for a
 //!   response and the cache record of a snapshot (WP-08 S3).
 //!
+//! - [`common`]: the time of a call (H-162) and the ids that both sessions
+//!   use.
+//!
 //! The facade of `rivqen-core` maps its public events and actions to these
-//! types (WP-08 S4).
+//! types (WP-08 S4, H-161).
 
 #![forbid(unsafe_code)]
 
+pub mod common;
 #[cfg(feature = "legacy")]
 pub mod legacy;
 pub mod rqp;

@@ -29,7 +29,7 @@ use rivqen_model::time::{Instant, UnixTime};
 use rivqen_proto_legacy::body::{BodyLimits, DATA_BODY_DEPTH};
 use rivqen_session::legacy::engine::LegacyEngine;
 use rivqen_session::legacy::types::{
-    DEFAULT_UNAVAILABLE_TIME_MS, Effect, ExchangeId, Input, InterceptId, LegacyConfig,
+    DEFAULT_UNAVAILABLE_TIME_MS, Deadlines, Effect, ExchangeId, Input, InterceptId, LegacyConfig,
     LookupResult, Now, OpenContext, Presentation, SessionId, TransportError, VaryKey,
 };
 use rivqen_template::legacy::{SplitOutcome, etag_v1, split_v1, template_tag_v1};
@@ -154,6 +154,7 @@ fn config(quick: bool) -> LegacyConfig {
         unavailable_time_ms: DEFAULT_UNAVAILABLE_TIME_MS,
         template: TemplateLimits::default(),
         body: BodyLimits::new(4096, DATA_BODY_DEPTH),
+        deadlines: Deadlines::from_limits(&rivqen_model::limits::ResourceLimits::default()),
     }
 }
 

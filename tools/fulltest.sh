@@ -97,7 +97,7 @@ group_core() {
   step core-clippy 'cargo clippy --workspace --all-targets --all-features -q -- -D warnings'
   step core-test 'RUST_TEST_THREADS=4 cargo test --workspace --features rivqen-testkit/legacy -q'
   # The core without the legacy feature (WP-23 goal; DL-164).
-  step core-no-legacy 'cargo clippy -p rivqen-integrity -p rivqen-template -p rivqen-cache -p rivqen-diff -p rivqen-url -p rivqen-session --all-targets --no-default-features -q -- -D warnings && RUST_TEST_THREADS=4 cargo test -p rivqen-integrity -p rivqen-template -p rivqen-cache -p rivqen-diff -p rivqen-url -p rivqen-session --no-default-features -q'
+  step core-no-legacy 'cargo clippy -p rivqen-integrity -p rivqen-template -p rivqen-cache -p rivqen-diff -p rivqen-url -p rivqen-session -p rivqen-core --all-targets --no-default-features -q -- -D warnings && RUST_TEST_THREADS=4 cargo test -p rivqen-integrity -p rivqen-template -p rivqen-cache -p rivqen-diff -p rivqen-url -p rivqen-session -p rivqen-core --no-default-features -q'
   # The storage driver without its test API (H-154): the library must build
   # and pass the lints when the feature `test-support` is off.
   step store-no-test-api 'cargo clippy -p rivqen-store --lib -q -- -D warnings && RUSTDOCFLAGS="-D warnings" cargo doc -p rivqen-store --no-deps -q'

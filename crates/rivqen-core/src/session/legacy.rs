@@ -69,11 +69,15 @@ pub(super) fn inputs(event: Event) -> Vec<Input> {
     }
 }
 
-/// The outcome of a final result code (core API section 3; legacy client
-/// section 4): `1000` first load, `2000` template change, `200` data update,
-/// `304` not modified, else (`-1`) a fallback with no error.
-const fn outcome(final_code: i32) -> Outcome {
-    match final_code {
+/// The outcome of a source result code (core API section 3; legacy client
+/// section 4, CL-22): `1000` first load, `2000` template change, `200` data
+/// update, `304` not modified, else (`-1`) a fallback with no error.
+///
+/// The source code says what the response was; the final code says what
+/// the page got (`304` when the web view already has the current document
+/// complete, so a first load is `1000 / 304`). The outcome is the source.
+const fn outcome(src: i32) -> Outcome {
+    match src {
         1000 => Outcome::FirstLoad,
         2000 => Outcome::TemplateChanged,
         200 => Outcome::DataUpdated,
@@ -85,7 +89,7 @@ const fn outcome(final_code: i32) -> Outcome {
 /// The public result of the codes `src` and `final_code`.
 pub(super) const fn result(src: i32, final_code: i32) -> NavigationResult {
     NavigationResult {
-        outcome: outcome(final_code),
+        outcome: outcome(src),
         error: None,
         legacy: Some(LegacyCodes { src, final_code }),
     }

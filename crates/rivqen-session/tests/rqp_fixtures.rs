@@ -122,7 +122,9 @@ fn all_cases() -> Vec<Case> {
 }
 
 /// The plan of a request that carries no RQP field: the adapter makes it
-/// when the core cannot parse the URL (IDN host, user information).
+/// when the core cannot parse the URL (IDN host, user information). Such a
+/// URL has no U, so `url` is empty: `decide` reads no response of a plan
+/// without RQP fields.
 fn plain_plan() -> RequestPlan {
     RequestPlan {
         fields: Vec::new(),
@@ -131,6 +133,7 @@ fn plain_plan() -> RequestPlan {
         nonce: None,
         if_none_match: None,
         fallback: false,
+        url: String::new(),
     }
 }
 
@@ -402,18 +405,65 @@ fn combined(fields: &[FieldLine], name: &str) -> Option<String> {
 
 /// The `Accept` lines list the delta media type (the harness question
 /// "does `Accept` list the delta media type"). The test reads the media
-/// ranges of the combined value and ignores their parameters: it is used
-/// only for the requests without RQP fields, whose expected `Accept` is
-/// `text/html`.
+/// ranges of the combined value: a range of the delta media type counts
+/// unless a parameter `q` has the weight 0 (`q=0`, `q=0.0`, `q=0.00`,
+/// `q=0.000`, ASCII case-insensitive name; RFC 9110 section 12.4.2: "not
+/// acceptable"). It is used only for the requests without RQP fields,
+/// whose expected `Accept` is `text/html`.
 fn accepts_delta(fields: &[FieldLine]) -> bool {
     combined(fields, "accept").is_some_and(|value| {
         value.split(',').any(|range| {
-            range
-                .split(';')
+            let mut parts = range.split(';');
+            parts
                 .next()
                 .is_some_and(|t| t.trim().eq_ignore_ascii_case(DELTA_MEDIA_TYPE))
+                && !parts.any(is_zero_weight)
         })
     })
+}
+
+/// A media range parameter `q` with the weight 0 (RFC 9110 section
+/// 12.4.2: `"0" [ "." 0*3("0") ]`).
+fn is_zero_weight(parameter: &str) -> bool {
+    let Some((name, value)) = parameter.split_once('=') else {
+        return false;
+    };
+    let value = value.trim();
+    name.trim().eq_ignore_ascii_case("q")
+        && value.strip_prefix('0').is_some_and(|rest| {
+            rest.is_empty()
+                || rest
+                    .strip_prefix('.')
+                    .is_some_and(|zeros| zeros.len() <= 3 && zeros.bytes().all(|b| b == b'0'))
+        })
+}
+
+#[test]
+fn rqp_fixtures_accept_with_weight_0_is_not_acceptable() {
+    let accept = |value: &str| [FieldLine::new("Accept", value)];
+    for value in [
+        "application/vnd.rivqen.delta+json",
+        "text/html, application/vnd.rivqen.delta+json",
+        "Application/Vnd.Rivqen.Delta+Json;q=0.5",
+        "application/vnd.rivqen.delta+json;q=0.001",
+        "application/vnd.rivqen.delta+json; q=1",
+        "application/vnd.rivqen.delta+json;q=0.0000",
+        "application/vnd.rivqen.delta+json;x=0",
+    ] {
+        assert!(accepts_delta(&accept(value)), "{value}");
+    }
+    for value in [
+        "text/html",
+        "application/vnd.rivqen.delta+json;q=0",
+        "application/vnd.rivqen.delta+json;q=0.",
+        "application/vnd.rivqen.delta+json;q=0.0",
+        "application/vnd.rivqen.delta+json;q=0.00",
+        "application/vnd.rivqen.delta+json; Q=0.000",
+        "text/html, application/vnd.rivqen.delta+json;level=1;q=0",
+    ] {
+        assert!(!accepts_delta(&accept(value)), "{value}");
+    }
+    assert!(!accepts_delta(&[]));
 }
 
 /// Every difference between the request of `plan` and the expected

@@ -39,17 +39,21 @@ pub(super) struct Exchange<'a> {
 impl<'a> Exchange<'a> {
     /// The facts of `response`. The caller has checked the head
     /// (`ResponseHead::check`), so every read below is bounded.
+    /// `redirected` is the redirect fact of H-67 that `decide` derives
+    /// (DL-233 L-4): the flag of the adapter or a final U that is not the U
+    /// of the request.
     pub(super) fn new(
         config: &'a RqpConfig,
         request_partition: PartitionId,
         response: &ResponseView<'a>,
+        redirected: bool,
     ) -> Self {
         let fields = response.fields;
         Self {
             config,
             request_partition,
             fields,
-            redirected: response.redirected,
+            redirected,
             fields_visible: response.fields_visible,
             credentials: response.credentials,
             set_cookie: fields

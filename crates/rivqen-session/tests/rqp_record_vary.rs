@@ -83,6 +83,15 @@ fn snapshot() -> NewSnapshot {
         original: PAGE.as_bytes().to_vec(),
         analysis,
         meta,
+        from_delta: false,
+    }
+}
+
+/// The snapshot as the result of a delta (DL-233 L-5).
+fn patched_snapshot() -> NewSnapshot {
+    NewSnapshot {
+        from_delta: true,
+        ..snapshot()
     }
 }
 
@@ -106,15 +115,21 @@ fn full(fields: &[FieldLine]) -> Freshness<'_> {
     }
 }
 
-fn replaced(txn: CacheTransaction) -> (EntryMeta, SnapshotBody) {
-    match txn.op {
+fn replaced(txn: Option<CacheTransaction>) -> (EntryMeta, SnapshotBody) {
+    match txn.expect("a transaction").op {
         TxnOp::Replace { meta, body } => (*meta, *body),
         other => panic!("not a replace: {other:?}"),
     }
 }
 
-fn is_removal(txn: &CacheTransaction) -> bool {
-    matches!(txn.op, TxnOp::Remove { .. })
+fn is_removal(txn: &Option<CacheTransaction>) -> bool {
+    matches!(
+        txn,
+        Some(CacheTransaction {
+            op: TxnOp::Remove { .. },
+            ..
+        })
+    )
 }
 
 /// The entry that a commit of a full document with `response` writes for
@@ -317,8 +332,9 @@ fn rqp_record_vary_patched_snapshot_keeps_the_entries_of_s() {
     let platform = [line("accept-language", "de")];
     let v = values(&[], &platform);
     let base = stored_for(&response, &v);
-    // The `Vary` of the delta is about the delta (`Rq-Nonce`): not an input.
-    let delta_fields = [line("vary", "rq-nonce, x-other, *")];
+    // The `Vary` of the delta is about the delta (`Rq-Nonce`, RQP-01): the
+    // entries of S stay.
+    let delta_fields = [line("vary", "Rq-Nonce")];
     let patched = Freshness::Patched {
         base: &base,
         fields: &delta_fields,
@@ -327,7 +343,7 @@ fn rqp_record_vary_patched_snapshot_keeps_the_entries_of_s() {
     };
     let (meta, _) = replaced(commit(
         &basis(),
-        &snapshot(),
+        &patched_snapshot(),
         HOST,
         &[],
         patched,
@@ -340,7 +356,7 @@ fn rqp_record_vary_patched_snapshot_keeps_the_entries_of_s() {
     let other = [line("accept-language", "fr")];
     let txn = commit(
         &basis(),
-        &snapshot(),
+        &patched_snapshot(),
         HOST,
         &[],
         patched,
@@ -352,7 +368,7 @@ fn rqp_record_vary_patched_snapshot_keeps_the_entries_of_s() {
     damaged.meta.vary[0].name = "Accept-Language".to_owned();
     let txn = commit(
         &basis(),
-        &snapshot(),
+        &patched_snapshot(),
         HOST,
         &[],
         Freshness::Patched {
@@ -365,6 +381,78 @@ fn rqp_record_vary_patched_snapshot_keeps_the_entries_of_s() {
         &vary_key(),
     );
     assert!(is_removal(&txn));
+}
+
+/// The commit of a patched snapshot on `base` with the delta response
+/// `fields`, for a request with `v`.
+fn commit_delta(
+    base: &StoredEntry,
+    fields: &[FieldLine],
+    v: &RequestValues<'_>,
+) -> Option<CacheTransaction> {
+    commit(
+        &basis(),
+        &patched_snapshot(),
+        HOST,
+        &[],
+        Freshness::Patched {
+            base,
+            fields,
+            request_time: NOW.plus(10),
+            response_time: NOW.plus(11),
+        },
+        v,
+        &vary_key(),
+    )
+}
+
+/// DL-233 L-1: the `Vary` of a delta D. `*` (or a member that is not a
+/// field name), or a name that S has no entry for and that is not an RQP
+/// name of DL-232 (b), gives the removal; the RQP names and the names of
+/// the entries of S keep the entries of S.
+#[test]
+fn rqp_record_vary_delta_vary_needs_an_entry_of_s() {
+    let response = [line("vary", "accept-language")];
+    let platform = [line("accept-language", "de")];
+    let v = values(&[], &platform);
+    let base = stored_for(&response, &v);
+    for value in [
+        "*",
+        "rq-nonce, *",
+        "a b",
+        "cookie",
+        "rq-nonce, x-other",
+        "Accept-Language, Cookie",
+        "accept-diff",
+    ] {
+        let fields = [line("vary", value)];
+        assert!(is_removal(&commit_delta(&base, &fields, &v)), "{value}");
+    }
+    // Two lines: one of them names a field without an entry of S.
+    let two = [line("vary", "rq-nonce"), line("Vary", "x-other")];
+    assert!(is_removal(&commit_delta(&base, &two, &v)));
+    for value in [
+        "rq-nonce",
+        "Rq-Nonce, RQ-HAVE",
+        "accept, if-none-match",
+        "accept-language",
+        "ACCEPT-LANGUAGE, rq-nonce",
+        "",
+    ] {
+        let fields = [line("vary", value)];
+        let (meta, _) = replaced(commit_delta(&base, &fields, &v));
+        assert_eq!(meta.vary, base.meta.vary, "{value}");
+    }
+    // No `Vary` line at all.
+    let (meta, _) = replaced(commit_delta(&base, &[], &v));
+    assert_eq!(meta.vary, base.meta.vary);
+    // S without entries: only the RQP names keep it.
+    let plain = stored_for(&[], &v);
+    assert!(plain.meta.vary.is_empty());
+    let rq = [line("vary", "rq-nonce, accept")];
+    assert!(!is_removal(&commit_delta(&plain, &rq, &v)));
+    let other = [line("vary", "accept-language")];
+    assert!(is_removal(&commit_delta(&plain, &other, &v)));
 }
 
 #[cfg(feature = "legacy")]

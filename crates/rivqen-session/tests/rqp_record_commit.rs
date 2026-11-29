@@ -31,9 +31,7 @@ use rivqen_model::ids::{CacheKey, PartitionId};
 use rivqen_model::safe::{PageBytes, Secret};
 use rivqen_model::time::UnixTime;
 use rivqen_proto::types::{Limits, Mode, Policy, SnapshotMeta};
-use rivqen_session::rqp::record::{
-    self, Freshness, RequestValues, VaryKey, WriteBasis, entry_key, remove,
-};
+use rivqen_session::rqp::record::{self, Freshness, RequestValues, VaryKey, WriteBasis, entry_key};
 use rivqen_session::rqp::types::NewSnapshot;
 use rivqen_template::limits::TemplateLimits;
 use rivqen_template::rqp::split_rqp;
@@ -59,7 +57,9 @@ fn vary_key() -> VaryKey {
 }
 
 /// [`record::commit`] with no request values (the tests of the `Vary`
-/// entries call it with values).
+/// entries call it with values), for a basis whose target the navigation
+/// may write (DL-233 L-2: else no transaction, see
+/// `rqp_record_commit_gives_no_transaction_for_another_scoped_target`).
 fn commit(
     basis: &WriteBasis,
     snapshot: &NewSnapshot,
@@ -76,6 +76,20 @@ fn commit(
         &NO_VALUES,
         &vary_key(),
     )
+    .expect("a target that the navigation may write")
+}
+
+/// [`record::remove`] for a basis whose target the navigation may write.
+fn remove(basis: &WriteBasis) -> CacheTransaction {
+    record::remove(basis).expect("a target that the navigation may write")
+}
+
+/// The snapshot as the result of a delta (DL-233 L-5).
+fn from_delta(snapshot: NewSnapshot) -> NewSnapshot {
+    NewSnapshot {
+        from_delta: true,
+        ..snapshot
+    }
 }
 
 fn line(name: &str, value: &str) -> FieldLine {
@@ -114,6 +128,7 @@ fn snapshot_with(
         original: PAGE.as_bytes().to_vec(),
         analysis,
         meta,
+        from_delta: false,
     }
 }
 
@@ -169,11 +184,18 @@ fn replaced(txn: CacheTransaction) -> (EntryMeta, SnapshotBody) {
     }
 }
 
+/// The policy of a commit of `snapshot` with `freshness`. The kind of the
+/// snapshot follows the kind of the freshness (DL-233 L-5): a patched
+/// snapshot for `Freshness::Patched`.
 fn policy_of(snapshot: &NewSnapshot, freshness: Freshness<'_>) -> EntryPolicy {
     let target = snapshot.partition;
+    let snapshot = NewSnapshot {
+        from_delta: matches!(freshness, Freshness::Patched { .. }),
+        ..snapshot.clone()
+    };
     let (meta, _) = replaced(commit(
         &basis_for(target, Expect::Any),
-        snapshot,
+        &snapshot,
         HOST,
         &[],
         freshness,
@@ -543,7 +565,7 @@ fn rqp_record_freshness_patched_keeps_the_directives_and_expires_of_s() {
     ];
     let txn = commit(
         &basis(Expect::Version(base.version)),
-        &snapshot,
+        &from_delta(snapshot),
         HOST,
         &page_fields(),
         patched(&base, &fields, NOW.plus(100), NOW.plus(101)),
@@ -848,7 +870,13 @@ fn rqp_record_writes_name_the_request_partition() {
         let base = base_entry(base_policy());
         for txn in [
             commit(&basis, &snapshot, HOST, &[], response(&[])),
-            commit(&basis, &snapshot, HOST, &[], patched(&base, &[], NOW, NOW)),
+            commit(
+                &basis,
+                &from_delta(snapshot.clone()),
+                HOST,
+                &[],
+                patched(&base, &[], NOW, NOW),
+            ),
             commit(
                 &basis,
                 &snapshot_with(target, None, None),

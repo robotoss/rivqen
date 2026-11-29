@@ -125,6 +125,10 @@ pub struct RequestPlan {
     pub if_none_match: Option<PageRevision>,
     /// This is the fallback load (section 6.3, item 5).
     pub fallback: bool,
+    /// U of the request URL (`ParsedUrl::binding_url`), also for a request
+    /// without RQP fields. `decide` counts a response whose final U is not
+    /// this U as redirected (H-67, DL-233 L-4). `Debug` does not write it.
+    pub url: String,
 }
 
 impl fmt::Debug for RequestPlan {
@@ -136,7 +140,7 @@ impl fmt::Debug for RequestPlan {
             .field("nonce", &self.nonce.is_some())
             .field("if_none_match", &self.if_none_match.is_some())
             .field("fallback", &self.fallback)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -223,12 +227,18 @@ pub struct NewSnapshot {
     pub analysis: RqpDocument,
     /// The snapshot values.
     pub meta: SnapshotMeta,
+    /// The snapshot is the result of a delta (a patched snapshot); false
+    /// for a full document. `record::commit` accepts `Freshness::Patched`
+    /// only for a patched snapshot and `Freshness::Response` only for a
+    /// full document (DL-233 L-5).
+    pub from_delta: bool,
 }
 
 impl fmt::Debug for NewSnapshot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NewSnapshot")
             .field("partition", &self.partition)
+            .field("from_delta", &self.from_delta)
             .field("original_len", &self.original.len())
             .field("blocks", &self.meta.blocks.len())
             .finish_non_exhaustive()

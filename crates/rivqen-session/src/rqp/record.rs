@@ -17,7 +17,8 @@
 //! a name, the HMAC input, the stored form). It is S only for a request
 //! with the same values. A patched snapshot keeps the entries of S: the
 //! `Vary` of a delta is about the delta (`Rq-Nonce`, RQP-01). `Vary: *`
-//! stores nothing.
+//! stores nothing, also on a delta; a delta whose `Vary` names another
+//! field that S has no entry for stores nothing (DL-233 L-1).
 //!
 //! The names `accept`, `if-none-match` and every `rq-*` name never count:
 //! `plan_request` sets these request fields, they change with the snapshot
@@ -59,14 +60,29 @@
 //!
 //! # Fail closed
 //!
-//! A commit writes nothing that a read would not accept for its key: when
-//! the snapshot is in another partition than the target, when the target is
-//! `public` and the manifest mode is not `public` (H-61), when U of the
-//! snapshot does not give the key of the basis, when the full document has
-//! `Vary: *`, or when the `Vary` entries of the base entry of a patched
-//! snapshot do not have the stored form or are not the entries of the
-//! request values, [`commit`] gives the removal of the entry of the basis
-//! in place of the replace.
+//! [`commit`] and [`remove`] give no transaction (`None`) when the target
+//! of the [`WriteBasis`] is neither the request partition nor `public`
+//! (DL-233 L-2). Else a commit writes nothing that a read would not accept
+//! for its key: [`commit`] gives the removal of the entry of the basis in
+//! place of the replace when one of these holds:
+//!
+//! - the snapshot is in another partition than the target, or the target
+//!   is `public` and the manifest mode is not `public` (H-61);
+//! - U of the snapshot does not parse or does not give the key of the
+//!   basis;
+//! - `host` is not the host of U (DL-233 L-3; the site clear reads it);
+//! - the kind of the snapshot and the freshness differ (DL-233 L-5):
+//!   [`Freshness::Response`] for a patched snapshot
+//!   (`NewSnapshot::from_delta`), or [`Freshness::Patched`] for a full
+//!   document;
+//! - for [`Freshness::Patched`], the base entry S is not an RQP entry, its
+//!   key is not [`entry_key`] of its partition and U, or its partition is
+//!   neither the target nor `public` (DL-233 L-5);
+//! - the full document has `Vary: *`;
+//! - for [`Freshness::Patched`], the `Vary` of the delta is `*` or names a
+//!   field, other than the RQP names below, that S has no entry for
+//!   (DL-233 L-1), or the `Vary` entries of S do not have the stored form
+//!   or are not the entries of the request values.
 //!
 //! # Resource limits
 //!
@@ -80,6 +96,7 @@
 //! `Debug` of the types of this module writes no URL, field value, digest
 //! or page byte: only versions, counts and lengths.
 
+use rivqen_cache::header::{Vary, parse_vary};
 use rivqen_cache::key::{KeyParts, Partition, Protocol, VaryEntry, cache_key};
 use rivqen_cache::policy::{EntryPolicy, from_response_fields};
 use rivqen_cache::txn::{
@@ -249,12 +266,12 @@ impl core::fmt::Debug for Freshness<'_> {
 /// `key` ([`Freshness::Response`]), or of the base entry S
 /// ([`Freshness::Patched`]).
 ///
-/// [`remove`] of `basis` in place of the replace (fail closed) when the
-/// partition of `snapshot` is not the target of `basis`, when the target is
-/// `public` and the manifest mode is not `public`, when U of `snapshot`
-/// does not parse or does not give the key of `basis` ([`entry_key`]), when
-/// the full document has `Vary: *`, or when the `Vary` entries of S do not
-/// have the stored form or are not the entries of `values`.
+/// `None` (no transaction) when the target of `basis` is neither the
+/// request partition nor `public` (DL-233 L-2): the navigation never writes
+/// into another scoped partition, so not even its removal is given.
+///
+/// Else [`remove`] of `basis` in place of the replace (fail closed) when
+/// the checks of the module documentation ("Fail closed") do not all hold.
 #[must_use]
 pub fn commit(
     basis: &WriteBasis,
@@ -264,8 +281,11 @@ pub fn commit(
     freshness: Freshness<'_>,
     values: &RequestValues<'_>,
     key: &VaryKey,
-) -> CacheTransaction {
-    if !writable(basis, snapshot) {
+) -> Option<CacheTransaction> {
+    if !target_allowed(basis) {
+        return None;
+    }
+    if !writable(basis, snapshot, host, freshness) {
         return remove(basis);
     }
     let Some(vary) = vary_of(freshness, values, key) else {
@@ -293,25 +313,33 @@ pub fn commit(
         data: Vec::new(),
         fields: page_fields.to_vec(),
     };
-    CacheTransaction {
+    Some(CacheTransaction {
         op: TxnOp::Replace {
             meta: Box::new(meta),
             body: Box::new(body),
         },
         pre: basis.preconditions(),
-    }
+    })
 }
 
-/// The transaction that removes the entry of `basis`.
+/// The transaction that removes the entry of `basis`, or `None` when the
+/// target of `basis` is neither the request partition nor `public`
+/// (DL-233 L-2).
 #[must_use]
-pub fn remove(basis: &WriteBasis) -> CacheTransaction {
-    CacheTransaction {
+pub fn remove(basis: &WriteBasis) -> Option<CacheTransaction> {
+    target_allowed(basis).then(|| CacheTransaction {
         op: TxnOp::Remove {
             partition: basis.target,
             key: basis.key,
         },
         pre: basis.preconditions(),
-    }
+    })
+}
+
+/// DL-233 L-2: the navigation writes only into its own partition or into
+/// `public`.
+fn target_allowed(basis: &WriteBasis) -> bool {
+    basis.target == Partition::Scoped(basis.request_partition) || basis.target == Partition::Public
 }
 
 /// `ttl_seconds` of a manifest without the member (manifest and patch
@@ -341,12 +369,72 @@ fn partition_allowed(partition: Partition, meta: &SnapshotMeta) -> bool {
 }
 
 /// The checks of [`commit`] before a replace (module documentation, "Fail
-/// closed").
-fn writable(basis: &WriteBasis, snapshot: &NewSnapshot) -> bool {
+/// closed"), except the `Vary` checks ([`vary_of`]). U of `snapshot` is
+/// parsed once.
+fn writable(
+    basis: &WriteBasis,
+    snapshot: &NewSnapshot,
+    host: &str,
+    freshness: Freshness<'_>,
+) -> bool {
+    let Ok(url) = rivqen_url::parse(&snapshot.url) else {
+        return false;
+    };
     snapshot.partition == basis.target
         && partition_allowed(basis.target, &snapshot.meta)
-        && rivqen_url::parse(&snapshot.url)
-            .is_ok_and(|url| entry_key(basis.target, &url) == basis.key)
+        && entry_key(basis.target, &url) == basis.key
+        && is_host_of(host, &url)
+        && kind_matches(basis, snapshot, freshness, &url)
+}
+
+/// DL-233 L-3: `host` is the host of `url`, byte for byte: the serialized
+/// origin without the scheme and the port, in ASCII lower case (an IPv6
+/// literal keeps its brackets). `rivqen_url::ParsedUrl` has no host
+/// accessor; its origin has no user information.
+fn is_host_of(host: &str, url: &ParsedUrl) -> bool {
+    let origin = url.origin();
+    let Some(authority) = origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let url_host = if authority.starts_with('[') {
+        authority
+            .find(']')
+            .and_then(|end| authority.get(..=end))
+            .unwrap_or(authority)
+    } else {
+        authority.split(':').next().unwrap_or(authority)
+    };
+    host.len() == url_host.len()
+        && host
+            .bytes()
+            .zip(url_host.bytes())
+            .all(|(a, b)| a == b.to_ascii_lowercase())
+}
+
+/// DL-233 L-5: [`Freshness::Response`] only for a full document;
+/// [`Freshness::Patched`] only for a patched snapshot whose base S is an
+/// RQP entry with the key of U (`url`) in its own partition, and that
+/// partition is the target or `public` (a delta on a scoped S never moves
+/// to `public`, `delta_partition`).
+fn kind_matches(
+    basis: &WriteBasis,
+    snapshot: &NewSnapshot,
+    freshness: Freshness<'_>,
+    url: &ParsedUrl,
+) -> bool {
+    match freshness {
+        Freshness::Response { .. } => !snapshot.from_delta,
+        Freshness::Patched { base, .. } => {
+            let stored = &base.meta;
+            snapshot.from_delta
+                && stored.protocol == Protocol::Rqp
+                && (stored.partition == basis.target || stored.partition == Partition::Public)
+                && stored.key == entry_key(stored.partition, url)
+        }
+    }
 }
 
 /// The `Vary` names that never count for RQP (module documentation):
@@ -356,8 +444,9 @@ fn is_rqp_request_name(name: &str) -> bool {
 }
 
 /// The `Vary` entries of a commit, or `None` (fail closed): `Vary: *` of a
-/// full document; entries of S that do not have the stored form or are not
-/// the entries of `values`.
+/// full document; for a patched snapshot, a `Vary` of the delta that
+/// [`delta_vary_allowed`] refuses, or entries of S that do not have the
+/// stored form or are not the entries of `values`.
 fn vary_of(
     freshness: Freshness<'_>,
     values: &RequestValues<'_>,
@@ -367,12 +456,37 @@ fn vary_of(
         Freshness::Response { fields, .. } => {
             vary::vary_entries(fields, values, &key.0, is_rqp_request_name)
         }
-        Freshness::Patched { base, .. } => {
+        Freshness::Patched { base, fields, .. } => {
             let stored = &base.meta.vary;
-            (vary::stored_form(stored, is_rqp_request_name)
+            (delta_vary_allowed(fields, stored)
+                && vary::stored_form(stored, is_rqp_request_name)
                 && vary::same_values(stored, values, &key.0))
             .then(|| stored.clone())
         }
+    }
+}
+
+/// DL-233 L-1: the `Vary` of the delta response `fields` allows the
+/// patched snapshot to keep the entries of S (`stored`). It does not for
+/// `Vary: *` (also a member that is not a field name, `parse_vary`), and
+/// not for a name that is not an RQP name of DL-232 (b)
+/// ([`is_rqp_request_name`]) and that S has no entry for: the patched page
+/// may depend on a request field that the entries of S do not check.
+/// `Vary: Rq-Nonce` (RQP-01) is the normal case: it allows.
+///
+/// `stored` is in the stored form (sorted names) when [`vary_of`] keeps
+/// it, so a binary search finds a name; for an entry list that is not
+/// sorted the search may miss, and the commit is a removal either way.
+fn delta_vary_allowed(fields: &[FieldLine], stored: &[VaryEntry]) -> bool {
+    match parse_vary(fields) {
+        Vary::Any => false,
+        Vary::None => true,
+        Vary::Names(names) => names.iter().all(|name| {
+            is_rqp_request_name(name)
+                || stored
+                    .binary_search_by(|entry| entry.name.as_str().cmp(name.as_str()))
+                    .is_ok()
+        }),
     }
 }
 

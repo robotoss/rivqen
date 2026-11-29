@@ -32,7 +32,9 @@
 //! 2. The head gate (DL-153): a head over the top of the safe range of
 //!    `maxHeaderBytes` is `DOCUMENT_TOO_LARGE` and a web view load.
 //! 3. The final URL is parsed once with `rivqen_url::parse` (DL-040); it
-//!    counts only when [`checks::rqp_allowed`] accepts it (H-62).
+//!    counts only when [`checks::rqp_allowed`] accepts it (H-62). The
+//!    response counts as redirected (H-67) when `ResponseView::redirected`
+//!    is true or when the final U is not [`RequestPlan::url`] (DL-233 L-4).
 //! 4. `304`: sub-items 1 to 3 of section 6.3 item 1, then sub-item 4 (the
 //!    partition).
 //! 5. `200` with the delta media type: checks 1 to 3 of the diff engine,
@@ -95,7 +97,7 @@ pub fn plan_request(
     fallback: bool,
 ) -> RequestPlan {
     if !rqp_allowed(config, url) {
-        return no_rqp(fallback);
+        return no_rqp(url, fallback);
     }
     // Section 6.3 item 5: the fallback load has no validators and no offer.
     let snapshot = if fallback {
@@ -117,7 +119,7 @@ pub fn plan_request(
     // An error is a snapshot that breaks its invariant (INTERNAL_ERROR):
     // the request is sent without RQP fields, as a normal load.
     let Ok(fields) = request_fields(basis) else {
-        return no_rqp(fallback);
+        return no_rqp(url, fallback);
     };
     RequestPlan {
         fields,
@@ -126,11 +128,12 @@ pub fn plan_request(
         nonce: offered,
         if_none_match: snapshot.map(|s| s.meta.page_revision),
         fallback,
+        url: url.binding_url().to_owned(),
     }
 }
 
-/// A request without RQP fields: a normal load (section 6.1).
-const fn no_rqp(fallback: bool) -> RequestPlan {
+/// A request to `url` without RQP fields: a normal load (section 6.1).
+fn no_rqp(url: &ParsedUrl, fallback: bool) -> RequestPlan {
     RequestPlan {
         fields: Vec::new(),
         rqp: false,
@@ -138,6 +141,7 @@ const fn no_rqp(fallback: bool) -> RequestPlan {
         nonce: None,
         if_none_match: None,
         fallback,
+        url: url.binding_url().to_owned(),
     }
 }
 
@@ -164,12 +168,19 @@ pub fn decide(
     let Ok(head) = ResponseHead::check(response.fields, max_line, max_total) else {
         return rejected(ErrorCode::DocumentTooLarge, Next::WebviewLoad);
     };
-    // DL-040: one parse of the final URL; H-62, H-68: it counts only when the
-    // final request could carry RQP fields.
-    let final_url = rivqen_url::parse(response.final_url)
-        .ok()
-        .filter(|url| rqp_allowed(config, url));
-    let exchange = Exchange::new(config, request_partition, response);
+    // DL-040: one parse of the final URL.
+    let parsed = rivqen_url::parse(response.final_url).ok();
+    // H-67 (DL-233 L-4): a redirect when the adapter says so, or when the
+    // final U is not the U of the request (byte for byte). The core does not
+    // depend on the adapter alone for this fact.
+    let redirected = response.redirected
+        || parsed
+            .as_ref()
+            .is_some_and(|url| url.binding_url() != plan.url);
+    // H-62, H-68: the final URL counts only when the final request could
+    // carry RQP fields.
+    let final_url = parsed.filter(|url| rqp_allowed(config, url));
+    let exchange = Exchange::new(config, request_partition, response, redirected);
     let usable = snapshot.filter(|s| usable(config, request_partition, s));
     if response.status == STATUS_NOT_MODIFIED {
         return not_modified(plan, usable, final_url.as_ref(), &head, response);
@@ -293,6 +304,7 @@ fn delta(
         original: patch.document().to_vec(),
         analysis: patch.analysis().clone(),
         meta: patch.snapshot_meta().clone(),
+        from_delta: true,
     };
     Decision {
         outcome: RqpOutcome::Patched,
@@ -353,6 +365,7 @@ fn full(
         original,
         analysis,
         meta,
+        from_delta: false,
     };
     Decision {
         outcome: RqpOutcome::Stored,

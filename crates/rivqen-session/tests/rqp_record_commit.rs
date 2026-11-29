@@ -28,10 +28,12 @@ use rivqen_cache::txn::{
 };
 use rivqen_model::http::FieldLine;
 use rivqen_model::ids::{CacheKey, PartitionId};
-use rivqen_model::safe::PageBytes;
+use rivqen_model::safe::{PageBytes, Secret};
 use rivqen_model::time::UnixTime;
 use rivqen_proto::types::{Limits, Mode, Policy, SnapshotMeta};
-use rivqen_session::rqp::record::{Freshness, WriteBasis, commit, entry_key, remove};
+use rivqen_session::rqp::record::{
+    self, Freshness, RequestValues, VaryKey, WriteBasis, entry_key, remove,
+};
 use rivqen_session::rqp::types::NewSnapshot;
 use rivqen_template::limits::TemplateLimits;
 use rivqen_template::rqp::split_rqp;
@@ -44,6 +46,37 @@ const URL: &str = "https://shop.example/catalog?id=7";
 const HOST: &str = "shop.example";
 const NOW: UnixTime = UnixTime(1_800_000_000);
 const DATE: &str = "Sun, 06 Nov 1994 08:49:37 GMT";
+
+/// Request values with no field: a response without `Vary` does not read
+/// them.
+const NO_VALUES: RequestValues<'static> = RequestValues {
+    session_fields: &[],
+    platform_fields: &[],
+};
+
+fn vary_key() -> VaryKey {
+    VaryKey(Secret::new([9; 32]))
+}
+
+/// [`record::commit`] with no request values (the tests of the `Vary`
+/// entries call it with values).
+fn commit(
+    basis: &WriteBasis,
+    snapshot: &NewSnapshot,
+    host: &str,
+    page_fields: &[FieldLine],
+    freshness: Freshness<'_>,
+) -> CacheTransaction {
+    record::commit(
+        basis,
+        snapshot,
+        host,
+        page_fields,
+        freshness,
+        &NO_VALUES,
+        &vary_key(),
+    )
+}
 
 fn line(name: &str, value: &str) -> FieldLine {
     FieldLine::new(name, value)

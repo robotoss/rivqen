@@ -21,11 +21,12 @@ use rivqen_cache::txn::{CacheTransaction, Expect, StoredEntry, TxnOp, TxnOutcome
 use rivqen_integrity::PageRevision;
 use rivqen_model::http::FieldLine;
 use rivqen_model::ids::{CacheKey, PartitionId};
-use rivqen_model::safe::PageBytes;
+use rivqen_model::safe::{PageBytes, Secret};
 use rivqen_model::time::UnixTime;
 use rivqen_proto::types::{Limits, Mode, Policy, SnapshotMeta};
-use rivqen_session::rqp::record::{Freshness, WriteBasis, commit, entry_key, stored_snapshot};
+use rivqen_session::rqp::record::{self, Freshness, RequestValues, VaryKey, WriteBasis, entry_key};
 use rivqen_session::rqp::types::NewSnapshot;
+use rivqen_session::rqp::types::StoredRqp;
 use rivqen_template::limits::TemplateLimits;
 use rivqen_template::rqp::split_rqp;
 use rivqen_testkit::store::FakeStore;
@@ -36,6 +37,47 @@ const PAGE: &str = "<!DOCTYPE html>\n<html>\n<head>\n  <title data-rq-block=\"ti
 const URL: &str = "https://shop.example/catalog?id=7";
 const HOST: &str = "shop.example";
 const NOW: UnixTime = UnixTime(1_800_000_000);
+
+/// Request values with no field: an entry without `Vary` entries does not
+/// read them.
+const NO_VALUES: RequestValues<'static> = RequestValues {
+    session_fields: &[],
+    platform_fields: &[],
+};
+
+fn vary_key() -> VaryKey {
+    VaryKey(Secret::new([9; 32]))
+}
+
+/// [`record::stored_snapshot`] with no request values (the tests of the
+/// `Vary` entries call it with values).
+fn stored_snapshot(
+    entry: &StoredEntry,
+    partition: Partition,
+    url: &rivqen_url::ParsedUrl,
+    limits: &TemplateLimits,
+) -> Option<StoredRqp> {
+    record::stored_snapshot(entry, partition, url, &NO_VALUES, &vary_key(), limits)
+}
+
+/// [`record::commit`] with no request values.
+fn commit(
+    basis: &WriteBasis,
+    snapshot: &NewSnapshot,
+    host: &str,
+    page_fields: &[FieldLine],
+    freshness: Freshness<'_>,
+) -> CacheTransaction {
+    record::commit(
+        basis,
+        snapshot,
+        host,
+        page_fields,
+        freshness,
+        &NO_VALUES,
+        &vary_key(),
+    )
+}
 
 fn me() -> PartitionId {
     PartitionId::from_bytes([1; 32])
@@ -288,9 +330,9 @@ fn rqp_record_read_is_none_for_another_form_of_the_entry() {
             );
         }),
         ("no snapshot values", |e| e.meta.validators.rqp = None),
-        ("a Vary entry", |e| {
+        ("a Vary entry of a name that never counts", |e| {
             e.meta.vary.push(VaryEntry {
-                name: "accept-language".to_owned(),
+                name: "accept".to_owned(),
                 value: None,
             });
         }),

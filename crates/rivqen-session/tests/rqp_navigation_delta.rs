@@ -193,13 +193,29 @@ fn rqp_navigation_delta_no_store_of_d_is_not_a_store_input() {
             .iter()
             .any(|f| f.is("cache-control") && f.value == "no-store")
     );
-    let vary = lines(&[
-        ("content-type", "application/vnd.rivqen.delta+json"),
-        ("cache-control", "no-store"),
-        ("vary", "*"),
-    ]);
-    let d = run(&config(), &c, |v| ResponseView { fields: &vary, ..v });
+    let d = run(&config(), &c, |v| v);
     assert!(d.snapshot.is_some() && d.stored);
+}
+
+/// DL-233 L-1: a `Vary: *` of D gives no store (the commit gives the
+/// removal for it); `Vary: Rq-Nonce` of D still stores.
+#[test]
+fn rqp_navigation_delta_vary_any_of_d_is_not_stored() {
+    let c = case(ACCEPTED);
+    for (value, stored) in [("*", false), ("rq-nonce, *", false), ("Rq-Nonce", true)] {
+        let fields = lines(&[
+            ("content-type", "application/vnd.rivqen.delta+json"),
+            ("cache-control", "no-store"),
+            ("vary", value),
+        ]);
+        let d = run(&config(), &c, |v| ResponseView {
+            fields: &fields,
+            ..v
+        });
+        assert_eq!(d.outcome, RqpOutcome::Patched, "{value}");
+        assert!(d.snapshot.is_some(), "{value}");
+        assert_eq!(d.stored, stored, "{value}");
+    }
 }
 
 /// Check 1 (H-58): the final URL has the cache key of S.

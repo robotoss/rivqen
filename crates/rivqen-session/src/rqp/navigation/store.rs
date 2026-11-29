@@ -102,10 +102,16 @@ impl<'a> Exchange<'a> {
     /// a message). The response directives are `stored`, the directives
     /// stored with S (`StoredRqp::stored_cache_control`), so a credentialed
     /// delta has the consent of the server (H-150) only when S had it. The
-    /// `Vary` of S is not `*` (an entry with `Vary: *` is never stored), so
-    /// the input is no `Vary`.
+    /// `Vary` of S is not `*` (an entry with `Vary: *` is never stored). A
+    /// `Vary: *` of D gives no store, as `record::commit` gives the removal
+    /// for it (DL-233 L-1); the other names of D are checked by the commit
+    /// against the entries of S.
     pub(super) fn store_delta(&self, stored: &CacheControl) -> bool {
-        self.store(DELTA_STATUS, stored, &Vary::None)
+        let vary = match parse_vary(self.fields) {
+            Vary::Any => Vary::Any,
+            Vary::None | Vary::Names(_) => Vary::None,
+        };
+        self.store(DELTA_STATUS, stored, &vary)
     }
 
     fn store(&self, status: u16, response: &CacheControl, vary: &Vary) -> bool {

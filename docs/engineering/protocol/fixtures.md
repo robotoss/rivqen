@@ -113,6 +113,17 @@ The inputs of the checks that belong to the session (WP-08) come from the contex
 
 <Badge type="tip" text="FACT" /> **WP-06 reasons (H-142, DL-176).** The reason names the step that decides. `markup` (74): the manifest position and the markup analysis of the full document (manifest and patch §1.7, §1.8 item 5) or of the patched document (§2.4 step 8); the 54 accepted cases are here, and the test compares their snapshot (template revision, page revision, blocks, `document_sha256`); so are the six C-10 deltas that step 8 rejects with `PATCH_CONTENT_REJECTED`. `content` (28): step 9, the patch content rule of the patched `html` blocks (§4); the test requires that step 9 is the step that rejects. `locator` (2): the manifest text that the locator finds fails the JSON rules or the schema (§1.8 items 1 and 2). WP-06 runs all 104 in `crates/rivqen-template/tests/rqp_ledger_fixtures.rs` (WP-06 S2); partition, URL canonicalization, allowlist, build flags and `next` are the end-to-end test of WP-08.
 
+<Badge type="tip" text="FACT" /> **What the session runs (WP-08 S3, `crates/rivqen-session/tests/rqp_fixtures.rs`).** The test runs all 153 client fixtures of the ledger (no list of ids) through `rqp::navigation::plan_request` and `decide`. `rivqen_testkit::rqp_client::client_inputs` converts a fixture to the inputs: the allowlist, the build, `allow_http`, `public_enabled`, the public origin `https://shop.example.com` when `public_origin` is true, the nonce, the snapshot values, the snapshot partition, the expected request lines and the response. The test adds one fixed request partition, `authenticated_cache` false, the client limits (`maxPatchBytes` 256 KiB, `maxBlockBytes` 1 MiB), the stored snapshot (the page, its `split_rqp` analysis, U of the request URL) and `partition_changed` false (no fixture sets it).
+
+| Test | Run |
+|---|---|
+| `rqp_fixtures_load_all` | Every fixture loads; the count is 153; only two request URLs fail `rivqen_url::parse`; only `FX-RQ-C25-IDN-HOST` expects RQP fields. |
+| `rqp_fixtures_requests` | `plan_request` gives the request lines of `expected.json`, byte for byte. |
+| `rqp_fixtures_pass` | `decide` gives `outcome`, `error`, `next`, `metric` and the snapshot (`url`, `partition`, revisions, blocks, `document_sha256`); the test lists every difference with the fixture id and the member. |
+| `rqp_fixtures_idn_host_opens_no_rqp` | The core result for the exception below. |
+
+<Badge type="tip" text="FACT" /> **The one exception (H-159).** `FX-RQ-C25-IDN-HOST` expects an RQP snapshot, but the core rejects an IDN host, so it opens no RQP and the page is a normal page. `FX-RQ-C25-USERINFO-REQUEST` also has a URL that the core rejects (H-68), but its expected result (a normal page, `show`) is the core result, so it is not an exception. `rqp_fixtures_requests` and `rqp_fixtures_pass` are `#[ignore]` until the fixture run of WP-08 S3 T-04.
+
 ## 2. Rules
 
 1. Files use UTF-8 and LF line ends, except where the fixture tests CRLF or encodings.

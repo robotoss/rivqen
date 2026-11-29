@@ -277,3 +277,164 @@ pub fn origin_and_path(url: &str) -> Result<(String, String), ClientFixtureError
     let parsed = rivqen_url::parse(url).map_err(ClientFixtureError::Url)?;
     Ok((parsed.origin().to_owned(), parsed.path().to_owned()))
 }
+
+/// The navigation step of a client fixture (the member `navigation`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NavigationStep {
+    /// No snapshot, no delta offer.
+    FirstVisit,
+    /// The client holds a snapshot and offers a delta.
+    Delta,
+    /// The one fallback load after a rejected delta.
+    Fallback,
+}
+
+/// The snapshot of a client context as core values, before the session adds
+/// the markup analysis and the cache version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientSnapshotInput {
+    /// The snapshot values (template revision, page revision, blocks, policy,
+    /// limits).
+    pub meta: SnapshotMeta,
+    /// The snapshot is in the `public` partition (else the request one).
+    pub public: bool,
+    /// The bytes of the page of the snapshot (`pages/<id>.html`).
+    pub page: Vec<u8>,
+}
+
+/// What the session needs from one client fixture: the whole `context`, the
+/// expected request header lines and the response, converted (WP-08 S3,
+/// T-03). The conversion to the types of the session stays in the test of
+/// the session, because the testkit does not depend on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+// The members mirror the booleans of the fixture `context` one to one.
+#[allow(clippy::struct_excessive_bools)]
+pub struct ClientInputs {
+    /// The fixture id.
+    pub id: String,
+    /// The request URL, as the fixture writes it.
+    pub url: String,
+    /// The final URL, as the fixture writes it.
+    pub final_url: String,
+    /// The response came through a redirect.
+    pub redirected: bool,
+    /// The build is a debug build (else release).
+    pub debug_build: bool,
+    /// The app flag for `http` origins.
+    pub allow_http: bool,
+    /// The allowlist, serialized origins.
+    pub allowlist: Vec<String>,
+    /// `true`, `false` or unknown (`None`).
+    pub credentials: Option<bool>,
+    /// The native client sees every response field.
+    pub fields_visible: bool,
+    /// The app setting of the `public` partition.
+    pub public_enabled: bool,
+    /// The origin of the request is a declared public origin.
+    pub public_origin: bool,
+    /// The navigation step.
+    pub step: NavigationStep,
+    /// The nonce of the request.
+    pub nonce: Nonce,
+    /// The snapshot that the client holds, if any.
+    pub snapshot: Option<ClientSnapshotInput>,
+    /// The expected request field lines.
+    pub request_fields: Vec<rivqen_model::http::FieldLine>,
+    /// The response status.
+    pub status: u16,
+    /// The response field lines.
+    pub response_fields: Vec<rivqen_model::http::FieldLine>,
+    /// The response body (empty when the case has none).
+    pub body: Vec<u8>,
+}
+
+fn ctx_str(ctx: &serde_json::Value, key: &'static str) -> Result<String, ClientFixtureError> {
+    ctx.get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| value(key, "missing or not a string"))
+}
+
+fn ctx_bool(ctx: &serde_json::Value, key: &'static str) -> Result<bool, ClientFixtureError> {
+    ctx.get(key)
+        .and_then(serde_json::Value::as_bool)
+        .ok_or_else(|| value(key, "missing or not a boolean"))
+}
+
+/// The inputs of the navigation for one client fixture.
+///
+/// # Errors
+/// [`ClientFixtureError`] for a member that is missing or has a form that
+/// the core type does not accept.
+pub fn client_inputs(fixture: &Fixture) -> Result<ClientInputs, ClientFixtureError> {
+    let shape = |e: crate::fixtures::FixtureError| ClientFixtureError::Load(e.to_string());
+    let ctx = fixture.client_context().map_err(shape)?;
+    let data = fixture.client_context_data().map_err(shape)?;
+    let request = fixture.expected_request().map_err(shape)?;
+    let response = fixture.client_response().map_err(shape)?;
+    let allowlist = ctx
+        .get("allowlist")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| value("allowlist", "missing or not a list"))?
+        .iter()
+        .map(|o| {
+            o.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| value("allowlist", "an entry is not a string"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let credentials = match ctx.get("credentials") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Bool(b)) => Some(*b),
+        Some(_) => return Err(value("credentials", "not true, false or null")),
+    };
+    let debug_build = match ctx_str(ctx, "build")?.as_str() {
+        "release" => false,
+        "debug" => true,
+        other => return Err(value("build", format!("{other:?}"))),
+    };
+    let step = match data.navigation.as_str() {
+        "first-visit" => NavigationStep::FirstVisit,
+        "delta" => NavigationStep::Delta,
+        "fallback" => NavigationStep::Fallback,
+        other => return Err(value("navigation", format!("{other:?}"))),
+    };
+    let nonce_text = data
+        .nonce
+        .as_deref()
+        .ok_or_else(|| value("nonce", "missing"))?;
+    let snapshot = match (&data.snapshot, &fixture.page) {
+        (None, _) => None,
+        (Some(_), None) => return Err(value("snapshot", "the page of the snapshot is missing")),
+        (Some(snap), Some(page)) => Some(ClientSnapshotInput {
+            meta: snapshot_meta(snap)?,
+            public: match snap.partition.as_deref() {
+                None | Some("request") => false,
+                Some("public") => true,
+                Some(other) => return Err(value("snapshot.partition", format!("{other:?}"))),
+            },
+            page: page.clone(),
+        }),
+    };
+    Ok(ClientInputs {
+        id: fixture.id.clone(),
+        url: data.url,
+        final_url: data.final_url,
+        redirected: ctx_bool(ctx, "redirected")?,
+        debug_build,
+        allow_http: ctx_bool(ctx, "allow_http")?,
+        allowlist,
+        credentials,
+        fields_visible: ctx_bool(ctx, "response_fields_visible")?,
+        public_enabled: data.public_enabled,
+        public_origin: ctx_bool(ctx, "public_origin")?,
+        step,
+        nonce: nonce(nonce_text)?,
+        snapshot,
+        request_fields: request.headers,
+        status: response.status,
+        response_fields: response.headers,
+        body: fixture.response_body.clone().unwrap_or_default(),
+    })
+}

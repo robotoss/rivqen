@@ -390,7 +390,9 @@ dependencies = [
  "rivqen-cache",
  "rivqen-model",
  "rivqen-proto",
+ "rivqen-proto-legacy",
  "rivqen-session",
+ "rivqen-template",
  "rivqen-testkit",
  "rivqen-url",
 ]

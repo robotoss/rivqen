@@ -354,15 +354,48 @@ fn rqp_config(config: &EngineConfig) -> Result<RqpEngineConfig, ConfigError> {
     })
 }
 
+/// The legacy engine of `config`, or `None` when no origin is in legacy
+/// mode (feature `legacy`).
+#[cfg(feature = "legacy")]
+fn legacy_engine(config: &EngineConfig) -> Result<Option<LegacyEngine>, ConfigError> {
+    let protocols = &config.protocols;
+    if protocols.legacy_origins.is_empty() {
+        return Ok(None);
+    }
+    let limits = &config.limits;
+    let options = protocols.legacy;
+    let template = match rivqen_template::limits::TemplateLimits::try_from(limits) {
+        Ok(template) => template,
+        Err(error) => return Err(target_size(error.limit())),
+    };
+    let max_body = usize::try_from(limits.max_document_bytes)
+        .map_err(|_| target_size(Limit::MaxDocumentBytes))?;
+    let max_sessions = usize::try_from(limits.max_active_sessions)
+        .map_err(|_| target_size(Limit::MaxActiveSessions))?;
+    Ok(Some(LegacyEngine::new(LegacyConfig {
+        presentation: options.presentation,
+        accept_diff: options.accept_diff,
+        authenticated_cache: protocols.authenticated_cache,
+        unavailable_time_ms: options.unavailable_time_ms,
+        template,
+        body: rivqen_proto_legacy::body::BodyLimits::new(
+            max_body,
+            rivqen_proto_legacy::body::DATA_BODY_DEPTH,
+        ),
+        deadlines: Deadlines::from_limits(limits),
+        max_sessions,
+        support_local_server: options.support_local_server,
+    })))
+}
+
 /// The core engine (core API section 1, H-161): the checked configuration,
 /// the RQP engine, the legacy engine (feature `legacy`) and the handles of
 /// the open sessions. The session calls are in [`crate::session`].
 pub struct Engine {
     pub(crate) config: EngineConfig,
     pub(crate) rqp: RqpEngine,
-    /// The legacy engine. [`Engine::new`] does not build it yet (see
-    /// `Engine::with_legacy_session_config`): without it, a URL of a legacy
-    /// origin loads normally (fail closed).
+    /// The legacy engine (feature `legacy`); `None` when the configuration
+    /// names no legacy origin.
     #[cfg(feature = "legacy")]
     pub(crate) legacy: Option<LegacyEngine>,
     pub(crate) sessions: Sessions,
@@ -397,11 +430,13 @@ impl Engine {
         config.check().map_err(config_error)?;
         check_origins(&config.protocols).map_err(config_error)?;
         let rqp = RqpEngine::new(rqp_config(&config).map_err(config_error)?);
+        #[cfg(feature = "legacy")]
+        let legacy = legacy_engine(&config).map_err(config_error)?;
         Ok(Self {
             config,
             rqp,
             #[cfg(feature = "legacy")]
-            legacy: None,
+            legacy,
             sessions: Sessions::new(),
         })
     }
@@ -410,20 +445,5 @@ impl Engine {
     #[must_use]
     pub const fn config(&self) -> &EngineConfig {
         &self.config
-    }
-
-    /// The engine with a legacy engine of `config` (feature `legacy`).
-    ///
-    /// Temporary (WP-08 S4, T-03): [`Engine::new`] cannot build the legacy
-    /// configuration yet, because its data body limits are a type of
-    /// `rivqen-proto-legacy`, which is not a dependency of this crate. The
-    /// tests give the configuration of the test kit. Not a public API: it
-    /// goes when [`Engine::new`] builds the legacy engine.
-    #[cfg(feature = "legacy")]
-    #[doc(hidden)]
-    #[must_use]
-    pub fn with_legacy_session_config(mut self, config: LegacyConfig) -> Self {
-        self.legacy = Some(LegacyEngine::new(config));
-        self
     }
 }

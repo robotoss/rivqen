@@ -7,9 +7,8 @@
 //!
 //! The legacy configuration comes from `rivqen_testkit::legacy_client`
 //! (feature `rivqen-testkit/legacy`, as `tools/fulltest.sh` runs the
-//! workspace tests): `Engine::new` does not build the legacy engine yet
-//! (T-03 shared-file request), so the tests give it with
-//! `Engine::with_legacy_session_config`.
+//! workspace tests); the test sets the legacy settings of the case in
+//! `ProtocolConfig::legacy` and builds the engine with `Engine::new`.
 //!
 //! The deadlines of lane L2 add `ScheduleTimer` actions; the tests compare
 //! the actions without them.
@@ -118,11 +117,15 @@ struct Adapter {
 
 impl Adapter {
     fn new(fixture: &ClientFixture) -> Self {
+        let case = legacy_client::legacy_config(&fixture.case);
         let mut config = EngineConfig::default();
         config.protocols.legacy_origins = vec!["https://shop.example.com".to_owned()];
-        let engine = Engine::new(config)
-            .unwrap()
-            .with_legacy_session_config(legacy_client::legacy_config(&fixture.case));
+        config.protocols.authenticated_cache = case.authenticated_cache;
+        config.protocols.legacy.presentation = case.presentation;
+        config.protocols.legacy.accept_diff = case.accept_diff;
+        config.protocols.legacy.unavailable_time_ms = case.unavailable_time_ms;
+        config.protocols.legacy.support_local_server = case.support_local_server;
+        let engine = Engine::new(config).unwrap();
         let mut store = FakeStore::new();
         store.recover(UnixTime(WALL)).unwrap();
         let script = fixture

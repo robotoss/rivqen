@@ -414,7 +414,7 @@ The client handles the response in this order:
 
 ### 6.5 The Rust core (WP-08 S3)
 
-<Badge type="tip" text="FACT" /> The module `rivqen_session::rqp::navigation` has two pure functions. The event loop around them is WP-08 S4.
+<Badge type="tip" text="FACT" /> The module `rivqen_session::rqp::navigation` has two pure functions. The event loop around them is `rivqen_session::rqp::engine` ([session state machine §6](/engineering/core/session-fsm#_6-the-rqp-session-wp-08-s4)); `rqp_engine_fixtures_pass` runs the 151 client fixtures with a parsed URL through it (WP-08 S4).
 
 | Function | What it does |
 |---|---|

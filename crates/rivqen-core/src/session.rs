@@ -63,6 +63,8 @@ use rivqen_proto::types::Nonce;
 pub use rivqen_session::common::Now;
 use rivqen_session::common::SessionId;
 #[cfg(feature = "legacy")]
+pub use rivqen_session::legacy::types::Presentation;
+#[cfg(feature = "legacy")]
 use rivqen_session::legacy::types::{Input as LegacyInput, OpenContext};
 use rivqen_session::rqp::engine::{RqpInput, RqpOpen};
 use rivqen_session::rqp::record::VaryKey;
@@ -305,6 +307,37 @@ pub struct ProtocolConfig {
     /// session. An origin in both lists is RQP.
     #[cfg(feature = "legacy")]
     pub legacy_origins: Vec<String>,
+    /// The settings of the legacy session (CL-03, CL-37).
+    #[cfg(feature = "legacy")]
+    pub legacy: LegacyOptions,
+}
+
+/// The settings of the legacy session of an app (legacy client section 9,
+/// CL-03, CL-37; feature `legacy`).
+#[cfg(feature = "legacy")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LegacyOptions {
+    /// Quick or Standard (default Quick).
+    pub presentation: Presentation,
+    /// The request sends `accept-diff: true` (default true).
+    pub accept_diff: bool,
+    /// The `http` period of CL-19 in milliseconds (default 6 h).
+    pub unavailable_time_ms: u64,
+    /// The CL-37 switch (default off; no rule reads it, DL-235 (b)).
+    pub support_local_server: bool,
+}
+
+#[cfg(feature = "legacy")]
+impl Default for LegacyOptions {
+    fn default() -> Self {
+        Self {
+            presentation: Presentation::Quick,
+            accept_diff: true,
+            unavailable_time_ms: rivqen_session::legacy::types::DEFAULT_UNAVAILABLE_TIME_MS,
+            support_local_server: false,
+        }
+    }
 }
 
 impl fmt::Debug for ProtocolConfig {
@@ -317,7 +350,8 @@ impl fmt::Debug for ProtocolConfig {
             .field("public_origins", &self.public_origins.len())
             .field("authenticated_cache", &self.authenticated_cache);
         #[cfg(feature = "legacy")]
-        s.field("legacy_origins", &self.legacy_origins.len());
+        s.field("legacy_origins", &self.legacy_origins.len())
+            .field("legacy", &self.legacy);
         s.finish()
     }
 }

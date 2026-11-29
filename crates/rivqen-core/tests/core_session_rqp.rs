@@ -70,8 +70,6 @@ fn load(url: &str) -> String {
     format!("LoadNormally({url})")
 }
 
-const CLOSED: &str = "SessionClosed";
-
 /// One event of every kind that RQP and no session can get.
 fn every_event() -> Vec<Event> {
     let request = RequestId::new(0);
@@ -142,12 +140,11 @@ fn core_session_open_url_over_the_size_limit_loads_normally() {
 
 #[test]
 fn core_session_open_allowlisted_origin_goes_to_the_rqp_session() {
-    // The stub opens no session: LoadUrl, Closed become a normal load and
-    // the close. A URL with no session has no SessionClosed.
+    // The RQP session opens with the lookup of S (DL-039).
     let mut engine = rqp_engine();
-    let (handle, actions) = engine.open(now(0), request(URL));
-    assert_eq!(shape(&actions), vec![load(URL), CLOSED.to_owned()]);
-    assert_no_action(&mut engine, handle);
+    let (_, actions) = engine.open(now(0), request(URL));
+    assert_eq!(actions.len(), 1);
+    assert!(matches!(actions.first(), Some(Action::CacheLookup(_))));
 }
 
 #[test]
@@ -158,7 +155,10 @@ fn core_session_open_origin_match_is_exact() {
         "https://shop.example.com/",
     ] {
         let (_, actions) = engine.open(now(0), request(url));
-        assert_eq!(shape(&actions), vec![load(url), CLOSED.to_owned()], "{url}");
+        assert!(
+            matches!(actions.as_slice(), [Action::CacheLookup(_)]),
+            "{url}"
+        );
     }
     for url in [
         "http://shop.example.com/catalog",
@@ -179,18 +179,31 @@ fn core_session_open_origin_in_both_lists_is_rqp() {
     config.protocols.legacy_origins = vec!["https://shop.example.com".to_owned()];
     let mut engine = Engine::new(config).unwrap();
     let (_, actions) = engine.open(now(0), request(URL));
-    assert_eq!(shape(&actions), vec![load(URL), CLOSED.to_owned()]);
+    // The lookup of the RQP key: the same as an engine with RQP only.
+    let (_, rqp_only) = rqp_engine().open(now(0), request(URL));
+    assert_eq!(actions, rqp_only);
 }
 
 #[cfg(feature = "legacy")]
 #[test]
-fn core_session_open_legacy_origin_without_a_legacy_engine_loads_normally() {
+fn core_session_open_legacy_origin_goes_to_the_legacy_session() {
     let mut config = EngineConfig::default();
     config.protocols.legacy_origins = vec!["https://shop.example.com".to_owned()];
     let mut engine = Engine::new(config).unwrap();
-    let (handle, actions) = engine.open(now(0), request(URL));
-    assert_eq!(shape(&actions), vec![load(URL)]);
-    assert_no_action(&mut engine, handle);
+    let (_, actions) = engine.open(now(0), request(URL));
+    assert!(matches!(actions.first(), Some(Action::CacheLookup(_))));
+    // Another key than the RQP key (the protocol is in the key).
+    let (_, rqp_only) = rqp_engine().open(now(0), request(URL));
+    assert_ne!(actions, rqp_only);
+}
+
+#[cfg(feature = "legacy")]
+#[test]
+fn core_session_open_without_legacy_origins_has_no_legacy_engine() {
+    let mut config = EngineConfig::default();
+    config.protocols.rqp_allowlist = vec!["https://other.example.com".to_owned()];
+    let engine = Engine::new(config).unwrap();
+    assert!(format!("{engine:?}").contains("legacy: false"));
 }
 
 #[test]
@@ -257,9 +270,8 @@ fn core_session_partition_memory_pressure_gives_no_action() {
 /// cache write and the result; then a second navigation finds the stored
 /// entry.
 #[test]
-#[ignore = "needs lane L1"]
 fn core_session_flow_rqp_first_visit_then_stored_snapshot() {
-    let fixture = client_fixture("FX-RQ-C05-TYPE-UPPERCASE").unwrap();
+    let fixture = client_fixture("FX-RQ-C24-PUBLIC-NO-CREDENTIALS").unwrap();
     let inputs = client_inputs(fixture).unwrap();
     let mut config = EngineConfig::default();
     config.protocols.rqp_allowlist = inputs.allowlist.clone();

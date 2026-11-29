@@ -249,7 +249,7 @@ fn core_session_bounds_a_closed_rqp_session_keeps_no_handle() {
     let mut config = EngineConfig::default();
     config.protocols.rqp_allowlist = vec!["https://shop.example.com".to_owned()];
     let mut engine = Engine::new(config).unwrap();
-    let (_, actions) = engine.open(
+    let (handle, actions) = engine.open(
         now(),
         OpenRequest::new(
             "https://shop.example.com/".to_owned(),
@@ -257,8 +257,12 @@ fn core_session_bounds_a_closed_rqp_session_keeps_no_handle() {
             Secret::new([1; 32]),
         ),
     );
+    assert!(matches!(actions.first(), Some(Action::CacheLookup(_))));
+    assert_eq!(engine.sessions.len(), 1);
+    let actions = engine.cancel(now(), handle);
     assert_eq!(actions.last(), Some(&Action::SessionClosed));
     assert_eq!(engine.sessions.len(), 0);
+    assert_eq!(engine.cancel(now(), handle), Vec::new());
 }
 
 #[test]

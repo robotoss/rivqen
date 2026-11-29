@@ -80,6 +80,24 @@ The manifest policy of an RQP page ([manifest and patch §1.4](/engineering/prot
 
 <Badge type="info" text="DESIGN" /> **Rule 1 and an RQP delta ([DL-199](/engineering/plan/decision-log)).** A delta D always has `Cache-Control: no-store` (RQP-01). That directive applies to D as a message: the client never stores D and never uses it again. The patched snapshot is stored ([negotiation §6.3](/engineering/protocol/negotiation#_6-3-response-handling), item 2.6). Its store decision uses the request directives of this request, the response directives and the `Vary` that are stored with the base snapshot S, and the credentials and `Set-Cookie` of the delta exchange (a credentialed delta is stored only when the app allows authenticated caching); the partition follows RQP-25. Freshness of a patched snapshot (human decision H-157, [WP-08 S1](/engineering/plan/sprints/WP-08-S1); Q-26 closed): the patched snapshot keeps the response directives of S, and the time of the delta is its response time, as for a `304` (RFC 9111 §4.3.4). The session code of this rule is WP-08 work.
 
+<Badge type="tip" text="FACT" /> **The policy of an RQP snapshot (WP-08 S3 T-02).** `rivqen_session::rqp::record::commit` writes the policy of the entry from its `Freshness`:
+
+| Member of `EntryPolicy` | Full document (`Freshness::Response`) | Patched snapshot (`Freshness::Patched`, H-157) |
+|---|---|---|
+| `cache_control`, `expires`, `date`, `age` | `from_response_fields` of the response fields | Kept: the stored values of the base entry S |
+| `request_time`, `response_time` | The times of the full document | Replaced: the times of the delta |
+| `ttl_seconds`, `offline` | The manifest members of the snapshot; an absent member has its default of [manifest and patch §1.4](/engineering/protocol/manifest-patch#_1-4-policy): `ttl_seconds` 0, `offline` false | The same rule (the delta does not change the manifest members) |
+
+The store time and the last use of the entry are the response time of the row above.
+
+Reasons:
+
+- The delta D has only `no-store` (RQP-01), and that directive applies to D as a message (DL-199). So the directives, `Expires`, `Date` and `Age` come from S.
+- H-157 does not name `Date` and `Age`. The stored values are kept: they do not move and they do not reset. This reading is the strictest one. The apparent age still counts from the `Date` of S, so with a `Date` of S that is not after the request of S and no `Age`, the patched snapshot is never fresher than S at the same time, and its lifetime is the lifetime of S (property `rqp_record_freshness_prop_patched_is_no_fresher_than_s_with_a_date`). Without a `Date` of S, the corrected age starts again at the delta: the `Age` of S plus the delay of the delta request (`rqp_record_freshness_patched_age_restarts_without_a_date`). An `Expires` of S is an absolute time, so it does not move.
+- `ttl_seconds` and `offline` come from the snapshot values (`Validators::rqp`), not from the policy of S: the page revision binds them (the policy line, manifest and patch §1.3).
+
+Tests: `crates/rivqen-session/tests/rqp_record_commit.rs` (`rqp_record_commit_policy_*`, `rqp_record_freshness_*`).
+
 <Badge type="info" text="DESIGN" /> **Arithmetic of rules 4 to 6 ([DL-182](/engineering/plan/decision-log), [DL-198](/engineering/plan/decision-log)).** Where RFC 9111 and RFC 5861 leave a choice, the cache takes the result that asks the server:
 
 | Case | Result |
@@ -105,6 +123,9 @@ The manifest policy of an RQP page ([manifest and patch §1.4](/engineering/prot
 | `serve_on_failure` | Rule 6 and §3 rule 2 |
 | `store_decision` | Rule 1 for a full document, in this order: `no-store` (request or response), `Vary: *`, credentials without consent (R-CACHE-03): `authenticated_cache`, and for an RQP response also `valid_private` or `public` (H-150, DL-207, DL-213); legacy mode needs `authenticated_cache` only (CL-25), a status other than `200`. `private` and `no-cache` store |
 | `legacy::legacy_cache_outcome` | Rule 7 (feature `legacy`), see below |
+| `from_response_fields` | The freshness inputs of a stored response (WP-08 S3 T-02), see below |
+
+<Badge type="tip" text="FACT" /> `from_response_fields(fields, request_time, response_time)` gives the `EntryPolicy` of a response with the parsers of §1.1: `Cache-Control` and `Age` of every line. For `Expires` and `Date` with several lines, every line of the name must give the same valid date (DL-228 item 8). Else `Expires` is not valid (already expired, RFC 9111 §5.3) and there is no `Date` (RFC 9111 §4.2.1). The times are the inputs. It sets no manifest member: `ttl_seconds` is `None` and `offline` is `false`. The legacy record (`rivqen_session::legacy::record::commit`) and the RQP record use it, so the two protocols have one rule. Tests: `crates/rivqen-cache/tests/policy_response.rs` (`policy_response_*`, with two property tests).
 
 <Badge type="tip" text="FACT" /> A `5xx`, `408` or `429` gives the skip reason `TransientStatus`: the entry of the key stays (legacy client CL-18 item 1). Another status gives `Status`: the entry is removed.
 

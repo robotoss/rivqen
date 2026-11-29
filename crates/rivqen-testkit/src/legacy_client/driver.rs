@@ -302,9 +302,6 @@ impl<'f, E: SessionEngine> Runner<'f, E> {
 
     /// Run the case: seed the store, run every step, give the projection.
     pub(crate) fn run(mut self) -> Projection {
-        if self.fixture.case.config.support_local_server {
-            self.problem("config.support_local_server: CL-37 has no switch in LegacyConfig");
-        }
         if let Err(error) = self.store.recover(self.now().wall) {
             self.problem(&format!("the fake store does not start: {error:?}"));
         }
@@ -446,7 +443,12 @@ impl<'f, E: SessionEngine> Runner<'f, E> {
             Step::ClientReady(s) => self.simple(*s, "client_ready", Input::ClientReady),
             Step::PageFinished(s) => self.simple(*s, "page_finished", Input::PageFinished),
             Step::GetDiff(s) => self.simple(*s, "get_diff", Input::GetDiff),
-            Step::Refresh(s) => self.simple(*s, "refresh", Input::Refresh),
+            // CL-35 with the network state of the refresh (CL-10), as the
+            // model reads it at its `refresh`.
+            Step::Refresh(s) => {
+                let network_valid = self.runtime.network;
+                self.simple(*s, "refresh", Input::Refresh { network_valid });
+            }
             Step::RequestResource(s) => self.request_resource(*s),
             Step::Destroy(s) => self.destroy(*s),
             Step::SetAccount(account) => self.set_account(account.clone()),

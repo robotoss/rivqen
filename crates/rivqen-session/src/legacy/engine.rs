@@ -25,7 +25,10 @@
 //!
 //! # Bounds
 //!
-//! At most [`MAX_SESSIONS`] open sessions. A stopped session does not count
+//! At most `LegacyConfig::max_sessions` open sessions (`maxActiveSessions`
+//! of the resource limits), and never more than [`MAX_SESSIONS`]; over the
+//! bound a new session does not open (`Closed`, fail closed). A stopped
+//! session does not count
 //! in that bound (DL-229 (h)): the engine drops its state and keeps only
 //! its key (partition and canonical URL) in a separate set until its
 //! `Destroy`. When that set holds [`MAX_HELD_KEYS`] keys, a new session
@@ -48,8 +51,9 @@ use crate::legacy::fsm::session::{Env, Fate, Session};
 use crate::legacy::record;
 use crate::legacy::types::{Effect, Input, LegacyConfig, Now, OpenContext, SessionId};
 
-/// The most open sessions of one engine. A web view has one main frame, so
-/// a real app has few; the limit bounds the memory when an adapter never
+/// The most open sessions of one engine, whatever
+/// `LegacyConfig::max_sessions` says. A web view has one main frame, so a
+/// real app has few; the limit bounds the memory when an adapter never
 /// destroys its sessions.
 const MAX_SESSIONS: usize = 256;
 
@@ -133,7 +137,8 @@ impl LegacyEngine {
         let _ = now; // the open reads nothing; the lookup answer carries the store state
         let id = SessionId(self.next_id);
         self.next_id = self.next_id.saturating_add(1);
-        if self.sessions.len() >= MAX_SESSIONS || self.held.len() >= MAX_HELD_KEYS {
+        let bound = self.config.max_sessions.min(MAX_SESSIONS);
+        if self.sessions.len() >= bound || self.held.len() >= MAX_HELD_KEYS {
             return (id, vec![Effect::Closed]);
         }
         let url_id = context.url.cache_url(&[]);

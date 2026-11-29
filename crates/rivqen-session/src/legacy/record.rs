@@ -43,6 +43,7 @@ use rivqen_cache::txn::{
     CacheTransaction, EntryMeta, EntryVersion, Epoch, Expect, Preconditions, SnapshotBody,
     StoredEntry, TxnOp, Validators, Writer,
 };
+use rivqen_diff::legacy::Rebuilt;
 use rivqen_integrity::legacy::{Sha1Hex, sha1_hex};
 use rivqen_model::http::FieldLine;
 use rivqen_model::ids::{CacheKey, PartitionId};
@@ -311,6 +312,41 @@ pub struct NewRecord<'a> {
     pub response_time: UnixTime,
 }
 
+impl<'a> NewRecord<'a> {
+    /// The record of a checked data update (CL-27; DL-226 I-5): the page,
+    /// the data blocks and the etag come from `rebuilt` itself, the
+    /// template and the template tag from `base`, the visible record that
+    /// `rebuilt` was built from (`Rebuilt::new` compared the response
+    /// `template-tag` with the tag of `base`). The other values are the
+    /// ones of the response, as for every commit.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)] // one per value of the record that the rebuild does not give
+    pub fn from_rebuilt(
+        base: &'a LegacyRecord,
+        rebuilt: &'a Rebuilt,
+        host: &'a str,
+        vary: &'a [VaryEntry],
+        fields: &'a [FieldLine],
+        response_fields: &'a [FieldLine],
+        request_time: UnixTime,
+        response_time: UnixTime,
+    ) -> Self {
+        Self {
+            host,
+            vary,
+            page: rebuilt.page(),
+            template: &base.template,
+            data: rebuilt.data(),
+            fields,
+            etag: rebuilt.etag(),
+            template_tag: base.template_tag,
+            response_fields,
+            request_time,
+            response_time,
+        }
+    }
+}
+
 impl fmt::Debug for NewRecord<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NewRecord")
@@ -371,6 +407,22 @@ pub fn commit(basis: &WriteBasis, record: &NewRecord<'_>) -> CacheTransaction {
         },
         pre: basis.preconditions(),
     }
+}
+
+/// [`commit`] for the session URL `url` (DL-233 L-3): [`remove`] of
+/// `basis` in place of the replace (fail closed) when `record.host` is not
+/// [`ParsedUrl::host`] of `url`, byte for byte, or when the key of `basis`
+/// is not [`entry_key`] of `url` in the partition of `basis`. A site clear
+/// reads the host of an entry (CL-45, cache identity rule 5), so an entry
+/// with another host could escape the clear of its site. The session
+/// commits only through this function; [`commit`] stays for a caller that
+/// seeds a store (the fixture runner).
+#[must_use]
+pub fn commit_for(basis: &WriteBasis, url: &ParsedUrl, record: &NewRecord<'_>) -> CacheTransaction {
+    if record.host != url.host() || entry_key(basis.partition, url) != basis.key {
+        return remove(basis);
+    }
+    commit(basis, record)
 }
 
 /// The transaction that removes the entry of `basis` (CL-14, CL-17, CL-18,

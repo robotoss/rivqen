@@ -198,7 +198,7 @@ impl Session {
         };
         let merged = merge_page_fields(&entry.fields, fields);
         let record = NewRecord {
-            host: &self.host,
+            host: self.url.host(),
             vary: &vary,
             page: &entry.page,
             template: &entry.template,
@@ -210,7 +210,10 @@ impl Session {
             request_time: self.request_time,
             response_time,
         };
-        Some(((env.port.commit)(&self.basis(self.seen), &record), merged))
+        Some((
+            (env.port.commit)(&self.basis(self.seen), &self.url, &record),
+            merged,
+        ))
     }
 
     /// CL-25, CL-31: the commit of a complete legacy page (first load or
@@ -247,7 +250,7 @@ impl Session {
         let vary = (env.port.vary_entries)(fields, &self.request_values(), &self.vary_key)?;
         let page_fields = page_fields(fields);
         let record = NewRecord {
-            host: &self.host,
+            host: self.url.host(),
             vary: &vary,
             page,
             template: &split.template,
@@ -259,7 +262,11 @@ impl Session {
             request_time: self.request_time,
             response_time: head.time,
         };
-        Some((env.port.commit)(&self.basis(self.seen), &record))
+        Some((env.port.commit)(
+            &self.basis(self.seen),
+            &self.url,
+            &record,
+        ))
     }
 
     /// CL-25, CL-26: the end of a complete first load.
@@ -399,20 +406,21 @@ impl Session {
         }
         let vary = (env.port.vary_entries)(fields, &self.request_values(), &self.vary_key)?;
         let page_fields = page_fields(fields);
-        let record = NewRecord {
-            host: &self.host,
-            vary: &vary,
-            page: rebuilt.page(),
-            template: &entry.template,
-            data: rebuilt.data(),
-            fields: &page_fields,
-            etag: rebuilt.etag(),
-            template_tag: entry.template_tag,
-            response_fields: fields,
-            request_time: self.request_time,
+        let record = NewRecord::from_rebuilt(
+            entry,
+            rebuilt,
+            self.url.host(),
+            &vary,
+            &page_fields,
+            fields,
+            self.request_time,
             response_time,
-        };
-        Some((env.port.commit)(&self.basis(self.seen), &record))
+        );
+        Some((env.port.commit)(
+            &self.basis(self.seen),
+            &self.url,
+            &record,
+        ))
     }
 
     /// CL-33: the body of an outcome that needs it ended with an error (or

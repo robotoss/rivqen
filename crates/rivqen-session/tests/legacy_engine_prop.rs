@@ -4,10 +4,13 @@
 //! Properties of the legacy session engine (WP-08 S2, T-01): for random
 //! sequences of opens, inputs and partition changes over several sessions,
 //! the engine never panics, gives no effect for a session after its
-//! `Closed`, never uses the timers of S3, names the request partition and
-//! the epochs of the opening lookup in every session write (DL-220,
-//! DL-229 (a): a later lookup with other epochs never heals a write), and
-//! gives the same effects for the same inputs.
+//! `Closed`, names the request partition and the epochs of the opening
+//! lookup in every session write (DL-220, DL-229 (a): a later lookup with
+//! other epochs never heals a write), and gives the same effects for the
+//! same inputs. The deadlines (FSM-05, WP-08 S4): a timer is the last
+//! effect of a call and never comes with `Closed`; a `Tick` never writes
+//! to the cache, gives no effect before the scheduled deadline, and leaves
+//! no wait whose deadline passed.
 #![cfg(feature = "legacy")]
 #![allow(
     clippy::unwrap_used,
@@ -126,7 +129,8 @@ fn input() -> impl Strategy<Value = Input> {
         (0_u64..3).prop_map(|id| Input::Intercept(InterceptId(id))),
         Just(Input::GetDiff),
         Just(Input::PageFinished),
-        Just(Input::Refresh),
+        any::<bool>().prop_map(|network_valid| Input::Refresh { network_valid }),
+        Just(Input::Tick),
         Just(Input::Tick),
         Just(Input::Destroy),
     ]
@@ -154,12 +158,57 @@ fn config(quick: bool) -> LegacyConfig {
         unavailable_time_ms: DEFAULT_UNAVAILABLE_TIME_MS,
         template: TemplateLimits::default(),
         body: BodyLimits::new(4096, DATA_BODY_DEPTH),
-        deadlines: Deadlines::from_limits(&rivqen_model::limits::ResourceLimits::default()),
+        // Short deadlines, so that random sequences reach them.
+        deadlines: Deadlines {
+            head_ms: 5_000,
+            total_ms: 12_000,
+        },
+        max_sessions: 8,
+        support_local_server: false,
     }
 }
 
 /// The epochs of the opening lookup of each session.
 type Opening = BTreeMap<SessionId, (Epoch, Epoch)>;
+
+/// The time of the last `ScheduleTimer` of each session.
+type Scheduled = BTreeMap<SessionId, Instant>;
+
+/// The timer rules of FSM-05 for the effects of `input` of `session` at
+/// `now` (`None`: an open or a partition change).
+fn check_timers(
+    session: SessionId,
+    input: Option<&Input>,
+    now: Instant,
+    effects: &[Effect],
+    scheduled: &mut Scheduled,
+) {
+    let timers: Vec<Instant> = effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::ScheduleTimer(at) => Some(*at),
+            _ => None,
+        })
+        .collect();
+    assert!(timers.len() <= 1, "{effects:?}");
+    if let Some(at) = timers.first() {
+        assert!(input.is_some(), "an open or a stop gives no timer");
+        assert_eq!(effects.last(), Some(&Effect::ScheduleTimer(*at)));
+        assert!(!effects.contains(&Effect::Closed));
+    }
+    if input == Some(&Input::Tick) {
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Cache(_))));
+        if scheduled.get(&session).is_none_or(|at| now < *at) {
+            assert_eq!(effects, &[] as &[Effect], "a Tick before the deadline");
+        }
+        if let Some(at) = timers.first() {
+            assert!(*at > now, "a wait whose deadline passed is left");
+        }
+    }
+    if let Some(at) = timers.first() {
+        scheduled.insert(session, *at);
+    }
+}
 
 /// Checks of one list of effects of `session` (of `partition`).
 fn check(
@@ -173,7 +222,6 @@ fn check(
         assert_eq!(effects, &[] as &[Effect], "an effect after Closed");
     }
     for (index, effect) in effects.iter().enumerate() {
-        assert!(!matches!(effect, Effect::ScheduleTimer(_)));
         if *effect == Effect::Closed {
             assert_eq!(index + 1, effects.len(), "Closed is the last effect");
             closed.insert(session);
@@ -207,6 +255,7 @@ fn run(quick: bool, steps: &[Step]) -> Vec<(Option<SessionId>, Effect)> {
     let mut partitions: Vec<(SessionId, PartitionId)> = Vec::new();
     let mut closed = BTreeSet::new();
     let mut opening = Opening::new();
+    let mut scheduled = Scheduled::new();
     let mut all = Vec::new();
     for (index, step) in steps.iter().enumerate() {
         let now = Now {
@@ -228,6 +277,7 @@ fn run(quick: bool, steps: &[Step]) -> Vec<(Option<SessionId>, Effect)> {
                     vary_key: VaryKey(Secret::new([3; 32])),
                 };
                 let (id, effects) = engine.open(now, context);
+                check_timers(id, None, now.mono, &effects, &mut scheduled);
                 assert!(!closed.contains(&id) && partitions.iter().all(|(s, _)| *s != id));
                 partitions.push((id, PARTITIONS[*partition]));
                 check(
@@ -249,6 +299,7 @@ fn run(quick: bool, steps: &[Step]) -> Vec<(Option<SessionId>, Effect)> {
                         .or_insert((result.partition_epoch, result.site_epoch));
                 }
                 let effects = engine.handle(now, id, input.clone());
+                check_timers(id, Some(input), now.mono, &effects, &mut scheduled);
                 if partition.is_none() {
                     assert_eq!(effects, Vec::new(), "an unknown session");
                 }
@@ -283,6 +334,7 @@ fn run(quick: bool, steps: &[Step]) -> Vec<(Option<SessionId>, Effect)> {
                     let partition = partitions.iter().find(|(s, _)| *s == id).map(|(_, p)| *p);
                     assert_eq!(partition, Some(old));
                     assert_eq!(mine.last(), Some(&Effect::Closed));
+                    check_timers(id, None, now.mono, &mine, &mut scheduled);
                     check(id, partition, &mine, &mut closed, &opening);
                 }
                 all.extend(effects);

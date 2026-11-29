@@ -77,6 +77,10 @@ fn config(presentation: Presentation) -> LegacyConfig {
         template: TemplateLimits::default(),
         body: BodyLimits::new(1 << 20, DATA_BODY_DEPTH),
         deadlines: Deadlines::from_limits(&rivqen_model::limits::ResourceLimits::default()),
+        // Over the hard bound of the engine (256 sessions), so the tests of
+        // the bounds reach it.
+        max_sessions: usize::MAX,
+        support_local_server: false,
     }
 }
 
@@ -163,8 +167,12 @@ struct Run {
 
 impl Run {
     fn new(presentation: Presentation) -> Self {
+        Self::with_config(config(presentation))
+    }
+
+    fn with_config(config: LegacyConfig) -> Self {
         Self {
-            engine: LegacyEngine::new(config(presentation)),
+            engine: LegacyEngine::new(config),
             mono: 0,
             partitions: Vec::new(),
         }
@@ -185,14 +193,18 @@ impl Run {
         (id, effects)
     }
 
+    /// One input; the effects without `ScheduleTimer`. The deadlines of
+    /// FSM-05 have their own tests (`tests/legacy_engine_deadline.rs`); the
+    /// tests here check the other rules.
     fn step(&mut self, id: SessionId, input: Input) -> Vec<Effect> {
-        let effects = self.engine.handle(self.now(), id, input);
+        let mut effects = self.engine.handle(self.now(), id, input);
         let partition = self
             .partitions
             .iter()
             .find(|(session, _)| *session == id)
             .map_or(PARTITION, |(_, partition)| *partition);
         check_writes(partition, &effects);
+        effects.retain(|effect| !matches!(effect, Effect::ScheduleTimer(_)));
         effects
     }
 
@@ -265,7 +277,13 @@ impl Run {
     /// the new request.
     fn refresh(&mut self, id: SessionId) -> ExchangeId {
         assert!(matches!(
-            self.step(id, Input::Refresh).as_slice(),
+            self.step(
+                id,
+                Input::Refresh {
+                    network_valid: true
+                }
+            )
+            .as_slice(),
             [Effect::Lookup { .. }]
         ));
         assert_eq!(self.step(id, lookup(None, false)), vec![Effect::ReadCookie]);
@@ -384,7 +402,7 @@ fn legacy_engine_open_accept_diff_off_and_empty_cookie() {
     let (id, _) = engine.open(now, context(URL, PARTITION, true));
     let _ = engine.handle(now, id, lookup(None, false));
     let effects = engine.handle(now, id, Input::Cookie(Some(String::new())));
-    let [Effect::Send(spec)] = effects.as_slice() else {
+    let [Effect::Send(spec), Effect::ScheduleTimer(_)] = effects.as_slice() else {
         panic!("{effects:?}");
     };
     assert_eq!(spec.fields, vec![line("accept-diff", "false")]);
@@ -448,8 +466,13 @@ fn legacy_engine_open_without_network_sends_nothing_and_loads_normally() {
         assert_eq!(effects, vec![Effect::LoadUrl]);
         effects = run.step(id, Input::Intercept(InterceptId(1)));
         assert_eq!(effects, vec![Effect::AnswerNull(InterceptId(1))]);
-        // Refresh keeps the network state of the open (CL-10).
-        effects = run.step(id, Input::Refresh);
+        // A refresh without a network: CL-10 again (DL-228).
+        effects = run.step(
+            id,
+            Input::Refresh {
+                network_valid: false,
+            },
+        );
         assert!(matches!(effects.as_slice(), [Effect::Lookup { .. }]));
         effects = run.step(id, lookup(None, false));
         assert!(!effects.contains(&Effect::ReadCookie));
@@ -457,6 +480,81 @@ fn legacy_engine_open_without_network_sends_nothing_and_loads_normally() {
         effects = run.step(id, Input::Destroy);
         assert_eq!(results(&effects), vec![(-1, -1)]);
     }
+}
+
+#[test]
+fn legacy_engine_refresh_with_a_network_after_an_open_without_one_sends() {
+    // DL-228: the refresh gives its own network state (CL-10, CL-35); a
+    // refresh with a network after an open without one sends the request
+    // with a new cookie read.
+    let mut run = Run::new(Presentation::Standard);
+    let (id, _) = run.open(context(URL, PARTITION, false));
+    assert_eq!(run.step(id, lookup(None, false)), Vec::new());
+    let effects = run.step(
+        id,
+        Input::Refresh {
+            network_valid: true,
+        },
+    );
+    assert!(matches!(effects.as_slice(), [Effect::Lookup { .. }]));
+    assert_eq!(run.step(id, lookup(None, false)), vec![Effect::ReadCookie]);
+    let effects = run.step(id, Input::Cookie(None));
+    assert!(sent(&effects).is_some(), "{effects:?}");
+}
+
+#[test]
+fn legacy_engine_refresh_without_a_network_keeps_the_cached_page() {
+    // DL-228: a refresh without a network sends nothing and reads no cookie
+    // (CL-10); with a visible entry the cached page is the document of the
+    // new generation and the entry stays.
+    let mut run = Run::new(Presentation::Quick);
+    let (id, exchange, _) = run.start(Some(committed_entry()));
+    let effects = run.step(
+        id,
+        Input::ResponseHead {
+            exchange,
+            status: 304,
+            fields: Vec::new(),
+        },
+    );
+    assert_eq!(results(&effects), vec![(304, 304)]);
+    let effects = run.step(
+        id,
+        Input::Refresh {
+            network_valid: false,
+        },
+    );
+    assert!(matches!(effects.as_slice(), [Effect::Lookup { .. }]));
+    let effects = run.step(id, lookup(Some(committed_entry()), false));
+    assert_eq!(effects, Vec::new());
+    let effects = run.client(id);
+    assert!(
+        matches!(effects.as_slice(), [Effect::LoadData { head, body }]
+            if head.status == 200 && body == page().as_bytes()),
+        "{effects:?}"
+    );
+}
+
+#[test]
+fn legacy_engine_refresh_without_a_network_while_the_cookie_read_runs() {
+    // The refresh comes while the cookie read of the opening generation
+    // runs: the new generation has no network, so the cookie answer sends
+    // no request (CL-10, CL-35) and, without an entry, a normal load.
+    let mut run = Run::new(Presentation::Standard);
+    let (id, _) = run.open(context(URL, PARTITION, true));
+    assert_eq!(run.step(id, lookup(None, false)), vec![Effect::ReadCookie]);
+    assert_eq!(
+        run.step(
+            id,
+            Input::Refresh {
+                network_valid: false
+            }
+        ),
+        Vec::new()
+    );
+    let effects = run.step(id, Input::Cookie(None));
+    assert_eq!(sent(&effects), None, "{effects:?}");
+    assert_eq!(run.client(id), vec![Effect::LoadUrl]);
 }
 
 #[test]
@@ -644,7 +742,12 @@ fn legacy_engine_classify_cookies_of_an_older_generation_once() {
     // also after the session dropped that exchange (DL-229 (e)).
     let mut run = Run::new(Presentation::Quick);
     let (id, first, _) = run.start(None);
-    let _ = run.step(id, Input::Refresh);
+    let _ = run.step(
+        id,
+        Input::Refresh {
+            network_valid: true,
+        },
+    );
     let _ = run.step(id, lookup(None, false));
     let second = sent(&run.step(id, Input::Cookie(None))).unwrap();
     assert_ne!(first, second);
@@ -666,7 +769,12 @@ fn legacy_engine_classify_cookies_of_dropped_exchanges_are_bounded() {
     let (id, first, _) = run.start(None);
     let mut exchanges = vec![first];
     for _ in 0..17 {
-        let _ = run.step(id, Input::Refresh);
+        let _ = run.step(
+            id,
+            Input::Refresh {
+                network_valid: true,
+            },
+        );
         let _ = run.step(id, lookup(None, false));
         exchanges.push(sent(&run.step(id, Input::Cookie(None))).unwrap());
     }
@@ -908,7 +1016,12 @@ fn legacy_engine_classify_old_generation_end_runs_the_end_checks_standard() {
         answer(&effects, InterceptId(1)),
         Some(Answer::Open(b"<html>".to_vec()))
     );
-    effects = run.step(id, Input::Refresh);
+    effects = run.step(
+        id,
+        Input::Refresh {
+            network_valid: true,
+        },
+    );
     assert!(matches!(effects.as_slice(), [Effect::Lookup { .. }]));
     effects = run.step(id, Input::BodyEnd { exchange });
     assert_eq!(
@@ -952,7 +1065,12 @@ fn legacy_engine_classify_old_generation_end_runs_the_end_checks_quick() {
             ));
         }
         assert_eq!(effects, Vec::new());
-        let effects = run.step(id, Input::Refresh);
+        let effects = run.step(
+            id,
+            Input::Refresh {
+                network_valid: true,
+            },
+        );
         assert!(matches!(effects.as_slice(), [Effect::Lookup { .. }]));
         assert_eq!(run.step(id, Input::BodyEnd { exchange }), Vec::new());
         assert_eq!(
@@ -1243,7 +1361,9 @@ fn legacy_engine_stop_destroy_answers_the_waiting_intercept_and_closes() {
         },
         Input::Intercept(InterceptId(2)),
         Input::GetDiff,
-        Input::Refresh,
+        Input::Refresh {
+            network_valid: true,
+        },
         Input::Destroy,
     ] {
         assert_eq!(run.step(id, input), Vec::new());
@@ -1393,7 +1513,12 @@ fn legacy_engine_stop_refresh_lookup_with_other_epochs_stops_without_a_write() {
         let mut effects = run.client(id);
         effects.extend(run.respond(id, first, 200, legacy_head(&text), text.as_bytes()));
         assert_eq!(writes(&effects), 1, "the first load commits");
-        effects = run.step(id, Input::Refresh);
+        effects = run.step(
+            id,
+            Input::Refresh {
+                network_valid: true,
+            },
+        );
         assert!(matches!(effects.as_slice(), [Effect::Lookup { .. }]));
         effects = run.step(id, lookup_at(partition_epoch, site_epoch));
         assert_eq!(
@@ -1448,7 +1573,12 @@ fn legacy_engine_stop_refresh_with_other_epochs_ends_an_old_stream() {
         answer(&effects, InterceptId(1)),
         Some(Answer::Open(b"<html>".to_vec()))
     );
-    let _ = run.step(id, Input::Refresh);
+    let _ = run.step(
+        id,
+        Input::Refresh {
+            network_valid: true,
+        },
+    );
     let effects = run.step(id, lookup_at(Epoch(9), SITE_EPOCH));
     assert_eq!(
         effects,
@@ -1472,7 +1602,13 @@ fn legacy_engine_stop_refresh_lookup_with_the_same_epochs_goes_on() {
     let mut run = Run::new(Presentation::Quick);
     let (id, _, _) = run.start(None);
     assert!(matches!(
-        run.step(id, Input::Refresh).as_slice(),
+        run.step(
+            id,
+            Input::Refresh {
+                network_valid: true
+            }
+        )
+        .as_slice(),
         [Effect::Lookup { .. }]
     ));
     assert_eq!(
@@ -1543,6 +1679,97 @@ fn legacy_engine_stop_partition_changed_without_a_session() {
         &effects[0],
         (None, Effect::Cache(txn)) if txn.op == TxnOp::RevokePartition { partition: Partition::Scoped(PARTITION) }
     ));
+}
+
+#[test]
+fn legacy_engine_open_bound_is_max_sessions_of_the_config() {
+    // DL-228: the bound of open sessions is `LegacyConfig::max_sessions`
+    // (`maxActiveSessions`); over it `open` fails closed. A destroy frees a
+    // place; a stopped session does not count (DL-229 (h)).
+    let mut config = config(Presentation::Quick);
+    config.max_sessions = 2;
+    let mut run = Run::with_config(config);
+    let (first, _) = run.open(context(&format!("{URL}/0"), PARTITION, true));
+    let (_, effects) = run.open(context(&format!("{URL}/1"), PARTITION, true));
+    assert!(matches!(effects.as_slice(), [Effect::Lookup { .. }]));
+    let (_, effects) = run.open(context(&format!("{URL}/2"), OTHER, true));
+    assert_eq!(effects, vec![Effect::Closed], "over max_sessions");
+    let _ = run.step(first, Input::Destroy);
+    let (_, effects) = run.open(context(&format!("{URL}/2"), OTHER, true));
+    assert!(matches!(effects.as_slice(), [Effect::Lookup { .. }]));
+    let now = run.now();
+    let _ = run.engine.partition_changed(now, PARTITION);
+    let (_, effects) = run.open(context(&format!("{URL}/3"), PARTITION, true));
+    assert!(matches!(effects.as_slice(), [Effect::Lookup { .. }]));
+    // `0` opens no session.
+    let mut config = self::config(Presentation::Quick);
+    config.max_sessions = 0;
+    let mut run = Run::with_config(config);
+    let (_, effects) = run.open(context(URL, PARTITION, true));
+    assert_eq!(effects, vec![Effect::Closed]);
+}
+
+/// The host of the first commit of a session at `url`.
+fn committed_host(url: &str) -> String {
+    let text = page();
+    let mut run = Run::new(Presentation::Quick);
+    let (id, _) = run.open(context(url, PARTITION, true));
+    let _ = run.step(id, lookup(None, false));
+    let exchange = sent(&run.step(id, Input::Cookie(None))).unwrap();
+    let effects = run.respond(id, exchange, 200, legacy_head(&text), text.as_bytes());
+    let hosts: Vec<String> = effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::Cache(txn) => match &txn.op {
+                TxnOp::Replace { meta, .. } => Some(meta.host.clone()),
+                other => panic!("{other:?}"),
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(hosts.len(), 1, "{effects:?}");
+    hosts[0].clone()
+}
+
+#[test]
+fn legacy_engine_commit_host_is_the_host_of_the_url() {
+    // DL-228, DL-233 L-3: the record takes its host from `ParsedUrl::host`:
+    // lower case, without the port; an IPv6 literal keeps its brackets.
+    assert_eq!(
+        committed_host("https://SHOP.Example.com:8443/catalog"),
+        "shop.example.com"
+    );
+    assert_eq!(committed_host("http://[::1]:8080/catalog"), "[::1]");
+    assert_eq!(committed_host("https://127.1/catalog"), "127.0.0.1");
+}
+
+#[test]
+fn legacy_engine_local_server_switch_keeps_the_normal_load() {
+    // CL-37: the switch exists (off by default); no rule reads it yet, so
+    // a `200` that is not a legacy response is a normal load (CL-14) with
+    // the switch on, as with it off, and nothing is stored.
+    let text = page();
+    let mut all = Vec::new();
+    for on in [false, true] {
+        let mut config = config(Presentation::Standard);
+        config.support_local_server = on;
+        let mut run = Run::with_config(config);
+        let (id, exchange, _) = run.start(None);
+        let mut effects = run.client(id);
+        effects.extend(run.respond(
+            id,
+            exchange,
+            200,
+            vec![line("content-type", "text/html; charset=utf-8")],
+            text.as_bytes(),
+        ));
+        effects.extend(run.step(id, Input::Intercept(InterceptId(1))));
+        effects.extend(run.step(id, Input::Destroy));
+        assert_eq!(writes(&effects), 0);
+        assert_eq!(answer(&effects, InterceptId(1)), Some(Answer::Null));
+        all.push(effects);
+    }
+    assert_eq!(all[0], all[1]);
 }
 
 #[test]

@@ -17,7 +17,7 @@
 //! (DL-228 item 2, DL-229 (b)).
 
 use rivqen_model::http::FieldLine;
-use rivqen_model::time::UnixTime;
+use rivqen_model::time::{Instant, UnixTime};
 
 use crate::legacy::types::{Effect, ExchangeId, InterceptId};
 
@@ -70,6 +70,9 @@ pub(crate) struct Exchange {
     pub(crate) id: ExchangeId,
     /// The refresh generation of the request (CL-35).
     pub(crate) generation: u64,
+    /// When the request was sent (monotonic): the start of its deadlines
+    /// (FSM-05).
+    pub(crate) sent_at: Instant,
     /// The response head, after it arrived.
     pub(crate) head: Option<Head>,
     /// The buffered body bytes.
@@ -86,10 +89,11 @@ pub(crate) struct Exchange {
 
 impl Exchange {
     /// A request with no response yet.
-    pub(crate) const fn new(id: ExchangeId, generation: u64) -> Self {
+    pub(crate) const fn new(id: ExchangeId, generation: u64, sent_at: Instant) -> Self {
         Self {
             id,
             generation,
+            sent_at,
             head: None,
             body: Vec::new(),
             valid: 0,
@@ -219,11 +223,13 @@ impl Exchange {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
+    use rivqen_model::time::Instant;
+
     use super::{End, Exchange, Push};
     use crate::legacy::types::{Effect, ExchangeId, InterceptId};
 
     fn buffered(limit: usize) -> Exchange {
-        let mut exchange = Exchange::new(ExchangeId(1), 0);
+        let mut exchange = Exchange::new(ExchangeId(1), 0, Instant(0));
         exchange.buffer_up_to(limit);
         exchange
     }
@@ -255,7 +261,7 @@ mod tests {
         assert_eq!(exchange.push(b"abc"), Push::Stored);
         assert_eq!(exchange.push(b"d"), Push::OverLimit);
         assert_eq!(exchange.body, b"abc");
-        let mut plain = Exchange::new(ExchangeId(2), 0);
+        let mut plain = Exchange::new(ExchangeId(2), 0, Instant(0));
         assert_eq!(plain.push(b"abc"), Push::Ignored);
         assert_eq!(plain.body.len(), 0);
     }

@@ -410,6 +410,39 @@ fn url_origin_path_ip_hosts() {
     );
 }
 
+// --- Host (cache identity rule 5, DL-233 L-3) ------------------------------
+
+#[test]
+fn url_host_is_the_lower_case_host_of_the_origin() {
+    for (input, host) in [
+        (
+            "HTTPS://Shop.Example.COM:443/Catalog?x=1#f",
+            "shop.example.com",
+        ),
+        ("http://a.example:8080/", "a.example"),
+        ("https://a.example:0/", "a.example"),
+        ("https://a.example./p", "a.example."),
+        ("https://ab--c.example/", "ab--c.example"),
+        ("https://a_b.example/", "a_b.example"),
+    ] {
+        assert_eq!(ok(input).host(), host, "{input}");
+    }
+}
+
+#[test]
+fn url_host_of_ip_literals() {
+    for (input, host) in [
+        ("https://[2001:DB8:0:0:0:0:0:1]:8443/p?q", "[2001:db8::1]"),
+        ("http://[::1]:80/", "[::1]"),
+        ("http://[::1]/", "[::1]"),
+        ("https://[::ffff:192.0.2.1]/", "[::ffff:c000:201]"),
+        ("https://127.1/", "127.0.0.1"),
+        ("https://0x7f.0.0.1:8080/", "127.0.0.1"),
+    ] {
+        assert_eq!(ok(input).host(), host, "{input}");
+    }
+}
+
 #[test]
 fn url_origin_path_forms() {
     for (input, path) in [

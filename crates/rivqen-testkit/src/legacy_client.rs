@@ -204,11 +204,14 @@ pub fn expected_client(value: &Value, id: &str) -> Result<Projection, String> {
 }
 
 /// The session configuration of a case (CL-03): the presentation of the
-/// mode, `accept_diff`, `authenticated_cache`, `unavailable_time_ms`; the
-/// template limits of resource limits section 1; a data body of at most
-/// [`MAX_BODY_BYTES`] bytes (the case limit) and the depth of a data body.
+/// mode, `accept_diff`, `authenticated_cache`, `unavailable_time_ms`,
+/// `support_local_server` (CL-37); the template limits, the deadlines and
+/// `maxActiveSessions` of resource limits section 1 (defaults); a data
+/// body of at most [`MAX_BODY_BYTES`] bytes (the case limit) and the depth
+/// of a data body.
 #[must_use]
 pub fn legacy_config(case: &CaseSpec) -> LegacyConfig {
+    let limits = rivqen_model::limits::ResourceLimits::default();
     LegacyConfig {
         presentation: match case.mode {
             Mode::Quick => Presentation::Quick,
@@ -219,7 +222,9 @@ pub fn legacy_config(case: &CaseSpec) -> LegacyConfig {
         unavailable_time_ms: case.config.unavailable_time_ms,
         template: TemplateLimits::default(),
         body: BodyLimits::new(MAX_BODY_BYTES, DATA_BODY_DEPTH),
-        deadlines: Deadlines::from_limits(&rivqen_model::limits::ResourceLimits::default()),
+        deadlines: Deadlines::from_limits(&limits),
+        max_sessions: usize::try_from(limits.max_active_sessions).unwrap_or(usize::MAX),
+        support_local_server: case.config.support_local_server,
     }
 }
 

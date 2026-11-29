@@ -36,6 +36,7 @@ use rivqen_template::legacy::{
     DataBlock, SplitOutcome, etag_v1, render_v1, split_v1, template_tag_v1,
 };
 use rivqen_template::limits::TemplateLimits;
+use rivqen_url::ParsedUrl;
 
 use super::port::RecordPort;
 use crate::legacy::engine::LegacyEngine;
@@ -221,7 +222,7 @@ fn fake_vary_entries(
     }
 }
 
-fn fake_commit(basis: &WriteBasis, record: &NewRecord<'_>) -> CacheTransaction {
+fn fake_commit(basis: &WriteBasis, _url: &ParsedUrl, record: &NewRecord<'_>) -> CacheTransaction {
     CacheTransaction {
         op: TxnOp::Replace {
             meta: Box::new(EntryMeta {
@@ -276,6 +277,8 @@ fn config(presentation: Presentation) -> LegacyConfig {
         template: TemplateLimits::default(),
         body: BodyLimits::new(1 << 20, DATA_BODY_DEPTH),
         deadlines: Deadlines::from_limits(&rivqen_model::limits::ResourceLimits::default()),
+        max_sessions: 8,
+        support_local_server: false,
     }
 }
 
@@ -562,7 +565,7 @@ fn legacy_engine_open_damaged_entry_is_removed_and_the_session_runs_without_it()
     let writes = writes(&effects);
     assert_eq!(writes.len(), 1);
     assert!(is_remove(writes[0], Expect::Version(STORED_VERSION)));
-    let Some(Effect::Send(spec)) = effects.last() else {
+    let Some(Effect::Send(spec)) = effects.iter().find(|e| matches!(e, Effect::Send(_))) else {
         panic!("{effects:?}");
     };
     assert_eq!(spec.fields, vec![line("accept-diff", "true")]);
@@ -1384,7 +1387,9 @@ fn legacy_engine_codes_refresh_starts_a_generation_with_is_reload() {
     effects.extend(run.respond(first, 304, vec![line("cache-offline", "true")], b""));
     assert_eq!(results(&effects), vec![(304, 304)]);
     // CL-35: a new lookup and a new cookie read; the validators again.
-    effects = run.step(Input::Refresh);
+    effects = run.step(Input::Refresh {
+        network_valid: true,
+    });
     assert!(matches!(effects.as_slice(), [Effect::Lookup { .. }]));
     effects = run.step(Input::Lookup(Box::new(LookupResult {
         entry: Some(stored(&old, "h")),
@@ -1428,7 +1433,9 @@ fn legacy_engine_codes_refresh_data_update_sends_a_diff() {
         vec![line("cache-offline", "true")],
         b"",
     );
-    effects.extend(run.step(Input::Refresh));
+    effects.extend(run.step(Input::Refresh {
+        network_valid: true,
+    }));
     effects.extend(run.step(Input::Lookup(Box::new(LookupResult {
         entry: Some(stored(&old, "h")),
         disabled: false,
@@ -1592,10 +1599,44 @@ fn arbitrary_input() -> impl Strategy<Value = Input> {
         (0_u64..4).prop_map(|id| Input::Intercept(InterceptId(id))),
         Just(Input::GetDiff),
         Just(Input::PageFinished),
-        Just(Input::Refresh),
+        any::<bool>().prop_map(|network_valid| Input::Refresh { network_valid }),
+        Just(Input::Tick),
         Just(Input::Tick),
         Just(Input::Destroy),
     ]
+}
+
+/// The timer rules of FSM-05 for the effects of one input at `now`;
+/// `scheduled` is the time of the last `ScheduleTimer` of the session.
+fn check_timers(input: &Input, now: Instant, effects: &[Effect], scheduled: &mut Option<Instant>) {
+    let timers: Vec<Instant> = effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::ScheduleTimer(at) => Some(*at),
+            _ => None,
+        })
+        .collect();
+    assert!(timers.len() <= 1, "{effects:?}");
+    if let Some(at) = timers.first() {
+        // The timer is the last effect of the call, never with `Closed`.
+        assert_eq!(effects.last(), Some(&Effect::ScheduleTimer(*at)));
+        assert!(!effects.contains(&Effect::Closed));
+    }
+    if *input == Input::Tick {
+        // A timer never writes to the cache (DL-229).
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Cache(_))));
+        // Before the scheduled deadline (or with none) a Tick does nothing.
+        if scheduled.is_none_or(|at| now < at) {
+            assert_eq!(effects, &[] as &[Effect]);
+        }
+        // Every wait whose deadline passed failed: a new timer is later.
+        if let Some(at) = timers.first() {
+            assert!(*at > now, "{at:?} {now:?}");
+        }
+    }
+    if let Some(at) = timers.first() {
+        *scheduled = Some(*at);
+    }
 }
 
 fn run_inputs(presentation: Presentation, inputs: &[(u16, Input)]) -> Vec<Vec<Effect>> {
@@ -1607,6 +1648,7 @@ fn run_inputs(presentation: Presentation, inputs: &[(u16, Input)]) -> Vec<Vec<Ef
     let (id, first) = engine.open(now, context(true));
     let mut all = vec![first];
     let mut closed = false;
+    let mut scheduled = None;
     for (advance, input) in inputs {
         now.mono = Instant(now.mono.0 + u64::from(*advance));
         let effects = engine.handle(now, id, input.clone());
@@ -1618,12 +1660,7 @@ fn run_inputs(presentation: Presentation, inputs: &[(u16, Input)]) -> Vec<Vec<Ef
             assert_eq!(effects.last(), Some(&Effect::Closed));
             closed = true;
         }
-        assert!(
-            !effects.contains(&Effect::ScheduleTimer(Instant(0)))
-                && !effects
-                    .iter()
-                    .any(|effect| matches!(effect, Effect::ScheduleTimer(_)))
-        );
+        check_timers(input, now.mono, &effects, &mut scheduled);
         all.push(effects);
     }
     all

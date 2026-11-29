@@ -21,11 +21,12 @@ use rivqen_cache::txn::{CacheTransaction, Expect, StoredEntry, TxnOp, TxnOutcome
 use rivqen_integrity::PageRevision;
 use rivqen_model::http::FieldLine;
 use rivqen_model::ids::{CacheKey, PartitionId};
-use rivqen_model::safe::PageBytes;
+use rivqen_model::safe::{PageBytes, Secret};
 use rivqen_model::time::UnixTime;
 use rivqen_proto::types::{Limits, Mode, Policy, SnapshotMeta};
-use rivqen_session::rqp::record::{Freshness, WriteBasis, commit, entry_key, stored_snapshot};
+use rivqen_session::rqp::record::{self, Freshness, RequestValues, VaryKey, WriteBasis, entry_key};
 use rivqen_session::rqp::types::NewSnapshot;
+use rivqen_session::rqp::types::StoredRqp;
 use rivqen_template::limits::TemplateLimits;
 use rivqen_template::rqp::split_rqp;
 use rivqen_testkit::store::FakeStore;
@@ -36,6 +37,47 @@ const PAGE: &str = "<!DOCTYPE html>\n<html>\n<head>\n  <title data-rq-block=\"ti
 const URL: &str = "https://shop.example/catalog?id=7";
 const HOST: &str = "shop.example";
 const NOW: UnixTime = UnixTime(1_800_000_000);
+
+/// Request values with no field: an entry without `Vary` entries does not
+/// read them.
+const NO_VALUES: RequestValues<'static> = RequestValues {
+    session_fields: &[],
+    platform_fields: &[],
+};
+
+fn vary_key() -> VaryKey {
+    VaryKey(Secret::new([9; 32]))
+}
+
+/// [`record::stored_snapshot`] with no request values (the tests of the
+/// `Vary` entries call it with values).
+fn stored_snapshot(
+    entry: &StoredEntry,
+    partition: Partition,
+    url: &rivqen_url::ParsedUrl,
+    limits: &TemplateLimits,
+) -> Option<StoredRqp> {
+    record::stored_snapshot(entry, partition, url, &NO_VALUES, &vary_key(), limits)
+}
+
+/// [`record::commit`] with no request values.
+fn commit(
+    basis: &WriteBasis,
+    snapshot: &NewSnapshot,
+    host: &str,
+    page_fields: &[FieldLine],
+    freshness: Freshness<'_>,
+) -> CacheTransaction {
+    record::commit(
+        basis,
+        snapshot,
+        host,
+        page_fields,
+        freshness,
+        &NO_VALUES,
+        &vary_key(),
+    )
+}
 
 fn me() -> PartitionId {
     PartitionId::from_bytes([1; 32])
@@ -49,8 +91,12 @@ fn limits() -> TemplateLimits {
     TemplateLimits::default()
 }
 
+fn parsed() -> rivqen_url::ParsedUrl {
+    rivqen_url::parse(URL).unwrap()
+}
+
 fn key(partition: Partition) -> CacheKey {
-    entry_key(partition, &rivqen_url::parse(URL).unwrap())
+    entry_key(partition, &parsed())
 }
 
 fn meta_of(page: &[u8], policy: Option<Policy>, limits: Option<Limits>) -> SnapshotMeta {
@@ -153,7 +199,7 @@ fn sample() -> StoredEntry {
 type Change = fn(&mut StoredEntry);
 
 fn read(entry: &StoredEntry) -> bool {
-    stored_snapshot(entry, entry.meta.partition, entry.meta.key, &limits()).is_some()
+    stored_snapshot(entry, entry.meta.partition, &parsed(), &limits()).is_some()
 }
 
 // ---- round trip ----
@@ -163,14 +209,15 @@ fn rqp_record_read_round_trip_gives_the_snapshot_back() {
     for (partition, policy) in [(mine(), None), (Partition::Public, Some(public_policy()))] {
         let snapshot = snapshot_with(PAGE, partition, policy);
         let entry = stored(&snapshot);
-        let back = stored_snapshot(&entry, partition, key(partition), &limits()).unwrap();
+        let back = stored_snapshot(&entry, partition, &parsed(), &limits()).unwrap();
         assert_eq!(back.partition, partition);
         assert_eq!(back.original, snapshot.original);
         assert_eq!(back.analysis, snapshot.analysis);
         assert_eq!(back.meta, snapshot.meta);
         assert_eq!(back.version, entry.version);
-        // The record stores no URL (question of the T-02 report).
-        assert_eq!(back.url, "");
+        // DL-231 (c): U of the URL of the read.
+        assert_eq!(back.url, parsed().binding_url());
+        assert_eq!(back.stored_cache_control, entry.meta.policy.cache_control);
         assert_eq!(entry.body.fields, page_fields());
     }
 }
@@ -211,6 +258,7 @@ fn rqp_record_read_round_trip_of_a_patched_snapshot() {
             &page_fields(),
             Freshness::Patched {
                 base: &base,
+                fields: &[],
                 request_time: NOW.plus(50),
                 response_time: NOW.plus(51),
             },
@@ -220,7 +268,13 @@ fn rqp_record_read_round_trip_of_a_patched_snapshot() {
         .read(mine(), &key(mine()), NOW.plus(51))
         .unwrap()
         .unwrap();
-    let back = stored_snapshot(&entry, mine(), key(mine()), &limits()).unwrap();
+    let back = stored_snapshot(&entry, mine(), &parsed(), &limits()).unwrap();
+    // DL-231 (b): the directives stored with S, for the store decision of
+    // the next patched snapshot.
+    assert_eq!(
+        back.stored_cache_control,
+        rivqen_cache::header::parse_cache_control(&[FieldLine::new("cache-control", "max-age=60")])
+    );
     assert_eq!(back.original, patched_page.as_bytes());
     assert_eq!(back.meta, patched.meta);
     assert_ne!(back.meta.page_revision, first.meta.page_revision);
@@ -237,23 +291,48 @@ fn rqp_record_read_is_none_for_another_partition_or_key() {
     let entry = sample();
     assert!(read(&entry));
     let theirs = Partition::Scoped(PartitionId::from_bytes([2; 32]));
-    assert!(stored_snapshot(&entry, theirs, entry.meta.key, &limits()).is_none());
-    assert!(stored_snapshot(&entry, Partition::Public, entry.meta.key, &limits()).is_none());
-    let other_key = entry_key(
-        mine(),
-        &rivqen_url::parse("https://shop.example/catalog?id=8").unwrap(),
-    );
-    assert!(stored_snapshot(&entry, mine(), other_key, &limits()).is_none());
+    assert!(stored_snapshot(&entry, theirs, &parsed(), &limits()).is_none());
+    assert!(stored_snapshot(&entry, Partition::Public, &parsed(), &limits()).is_none());
+    // DL-231 (c): the key comes from the URL, so the entry of one URL is
+    // never S of another URL.
+    for other in [
+        "https://shop.example/catalog?id=8",
+        "https://shop.example/catalog",
+        "http://shop.example/catalog?id=7",
+        "https://www.shop.example/catalog?id=7",
+    ] {
+        let other = rivqen_url::parse(other).unwrap();
+        assert!(stored_snapshot(&entry, mine(), &other, &limits()).is_none());
+    }
+}
+
+/// DL-231 (c): U of S is U of the URL of the read; another form of the
+/// same canonical URL reads the same entry and gives the same U.
+#[test]
+fn rqp_record_read_gives_u_of_the_url() {
+    let entry = sample();
+    for text in [URL, "https://SHOP.example:443/catalog?id=7#top"] {
+        let url = rivqen_url::parse(text).unwrap();
+        let back = stored_snapshot(&entry, mine(), &url, &limits()).unwrap();
+        assert_eq!(back.url, "https://shop.example/catalog?id=7", "{text}");
+        assert_eq!(back.url, url.binding_url());
+    }
 }
 
 #[test]
 fn rqp_record_read_is_none_for_another_form_of_the_entry() {
-    let changes: [(&str, Change); 10] = [
+    let changes: [(&str, Change); 11] = [
         ("legacy protocol", |e| e.meta.protocol = Protocol::Legacy),
+        ("the stored key of another URL", |e| {
+            e.meta.key = entry_key(
+                Partition::Scoped(me()),
+                &rivqen_url::parse("https://shop.example/other").unwrap(),
+            );
+        }),
         ("no snapshot values", |e| e.meta.validators.rqp = None),
-        ("a Vary entry", |e| {
+        ("a Vary entry of a name that never counts", |e| {
             e.meta.vary.push(VaryEntry {
-                name: "accept-language".to_owned(),
+                name: "accept".to_owned(),
                 value: None,
             });
         }),
@@ -393,17 +472,17 @@ fn rqp_record_read_is_none_for_damaged_snapshot_values() {
 fn rqp_record_read_uses_the_limits_of_the_caller() {
     let entry = sample();
     let small = TemplateLimits::new(PAGE.len() - 1, 256, 1024 * 1024, 128, 256);
-    assert!(stored_snapshot(&entry, mine(), key(mine()), &small).is_none());
+    assert!(stored_snapshot(&entry, mine(), &parsed(), &small).is_none());
     let few_blocks = TemplateLimits::new(1024 * 1024, 2, 1024 * 1024, 128, 256);
-    assert!(stored_snapshot(&entry, mine(), key(mine()), &few_blocks).is_none());
+    assert!(stored_snapshot(&entry, mine(), &parsed(), &few_blocks).is_none());
     let exact = TemplateLimits::new(PAGE.len(), 3, 1024 * 1024, 128, 256);
-    assert!(stored_snapshot(&entry, mine(), key(mine()), &exact).is_some());
+    assert!(stored_snapshot(&entry, mine(), &parsed(), &exact).is_some());
 }
 
 #[test]
 fn rqp_record_read_debug_has_no_page_byte_or_url() {
     let entry = sample();
-    let back = stored_snapshot(&entry, mine(), key(mine()), &limits()).unwrap();
+    let back = stored_snapshot(&entry, mine(), &parsed(), &limits()).unwrap();
     let text = format!("{back:?}");
     for secret in ["Shop", "120.00", "shop.example", "r1.", "t1."] {
         assert!(!text.contains(secret), "{secret} in {text}");
@@ -477,7 +556,7 @@ proptest! {
         let mut bytes = PAGE.as_bytes().to_vec();
         bytes[at] = byte;
         entry.body.page = PageBytes::new(bytes.clone());
-        if let Some(back) = stored_snapshot(&entry, mine(), key(mine()), &limits()) {
+        if let Some(back) = stored_snapshot(&entry, mine(), &parsed(), &limits()) {
             prop_assert_eq!(&back.meta, entry.meta.validators.rqp.as_ref().unwrap());
             prop_assert_eq!(&back.original, &bytes);
             let analysis = split_rqp(&back.original, &limits()).unwrap();
@@ -490,7 +569,7 @@ proptest! {
     fn rqp_record_read_prop_any_page_never_panics(page in proptest::collection::vec(any::<u8>(), 0..512)) {
         let mut entry = sample();
         entry.body.page = PageBytes::new(page);
-        let back = stored_snapshot(&entry, mine(), key(mine()), &limits());
+        let back = stored_snapshot(&entry, mine(), &parsed(), &limits());
         prop_assert!(back.is_none_or(|snapshot| snapshot.original.len() <= 512));
     }
 }

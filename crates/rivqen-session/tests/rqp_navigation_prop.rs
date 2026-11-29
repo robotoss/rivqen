@@ -176,11 +176,15 @@ fn check_shape(plan: &RequestPlan, config: &RqpConfig, d: &Decision) {
     if d.metric {
         assert_eq!(d.error, Some(ErrorCode::PatchContentRejected));
     }
+    // DL-231 (a): the snapshot is the protocol result of a full document or
+    // a delta; the store decision never stands without it.
+    assert_eq!(
+        d.snapshot.is_some(),
+        matches!(d.outcome, RqpOutcome::Stored | RqpOutcome::Patched),
+        "{d:?}"
+    );
+    assert!(!d.stored || d.snapshot.is_some(), "{d:?}");
     if let Some(new) = &d.snapshot {
-        assert!(matches!(
-            d.outcome,
-            RqpOutcome::Stored | RqpOutcome::Patched
-        ));
         match new.partition {
             Partition::Scoped(owner) => assert_eq!(owner, P, "only the request partition"),
             Partition::Public => assert!(config.public_enabled, "public only with the setting"),
@@ -290,9 +294,10 @@ proptest! {
         check_shape(&plan, &config, &d);
         let credentials = credentials(input.credentials);
         let set_cookie = fields.iter().any(|f| f.is("set-cookie") || f.is("set-cookie2"));
-        if let Some(new) = &d.snapshot {
+        if d.stored {
             // H-150, DL-199: a credentialed exchange needs the consent of the
-            // app; a credentialed delta is never stored.
+            // app; a credentialed delta on an S without stored directives
+            // (the snapshots of this test) has no consent of the server.
             let credentialed =
                 credentials != Credentials::Absent || set_cookie || !input.fields_visible;
             if credentialed {
@@ -300,6 +305,8 @@ proptest! {
                 prop_assert_eq!(d.outcome, RqpOutcome::Stored);
             }
             prop_assert!(!has_line(&fields, "cache-control", "no-store") || d.outcome == RqpOutcome::Patched);
+        }
+        if let Some(new) = &d.snapshot {
             // RQP-25 (H-61 to H-65, H-67).
             if new.partition == Partition::Public {
                 prop_assert!(config.public_enabled && input.origin_public);
@@ -327,7 +334,7 @@ proptest! {
         prop_assert!(plan.fields.is_empty() && !plan.offered_delta);
         prop_assert!(plan.nonce.is_none() && plan.if_none_match.is_none());
         prop_assert_eq!(d.outcome, RqpOutcome::Normal);
-        prop_assert!(d.snapshot.is_none() && d.patch.is_none());
+        prop_assert!(d.snapshot.is_none() && !d.stored && d.patch.is_none());
         check_shape(&plan, &config, &d);
     }
 

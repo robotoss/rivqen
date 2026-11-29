@@ -16,6 +16,7 @@
 
 use core::fmt;
 
+use rivqen_cache::header::CacheControl;
 use rivqen_cache::key::Partition;
 use rivqen_cache::partition::Credentials;
 use rivqen_cache::txn::EntryVersion;
@@ -89,6 +90,10 @@ pub struct StoredRqp {
     pub meta: SnapshotMeta,
     /// The version of the stored entry (the precondition of a replace).
     pub version: EntryVersion,
+    /// The `Cache-Control` directives stored with S (`EntryMeta.policy`):
+    /// the response directives of the store decision of a patched snapshot
+    /// (DL-199, DL-231 (b)).
+    pub stored_cache_control: CacheControl,
 }
 
 impl fmt::Debug for StoredRqp {
@@ -243,9 +248,15 @@ pub struct Decision {
     /// The response counts for the metric of the per-origin kill switch
     /// (the member `metric` of a client fixture).
     pub metric: bool,
-    /// The snapshot to store (outcomes `Stored` and `Patched`), when the
-    /// store rules allow it.
+    /// The checked protocol result (outcomes `Stored` and `Patched`): the
+    /// new snapshot, also when the store rules do not allow its write.
+    /// `None` for the other outcomes.
     pub snapshot: Option<NewSnapshot>,
+    /// The store decision for [`Self::snapshot`] (DL-231 (a)): the store
+    /// rules allow the write (`no-store`, `Vary: *`, the consent of H-150,
+    /// DL-199, DL-207). The adapter writes the snapshot only when this is
+    /// true. Never true without a snapshot.
+    pub stored: bool,
     /// The validated patch for the web SDK (outcome `Patched`).
     pub patch: Option<Box<ValidatedPatch>>,
 }
@@ -258,6 +269,7 @@ impl fmt::Debug for Decision {
             .field("next", &self.next)
             .field("metric", &self.metric)
             .field("snapshot", &self.snapshot)
+            .field("stored", &self.stored)
             .field("patch", &self.patch.is_some())
             .finish()
     }

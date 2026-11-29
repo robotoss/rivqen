@@ -28,10 +28,12 @@ use rivqen_cache::txn::{
 };
 use rivqen_model::http::FieldLine;
 use rivqen_model::ids::{CacheKey, PartitionId};
-use rivqen_model::safe::PageBytes;
+use rivqen_model::safe::{PageBytes, Secret};
 use rivqen_model::time::UnixTime;
 use rivqen_proto::types::{Limits, Mode, Policy, SnapshotMeta};
-use rivqen_session::rqp::record::{Freshness, WriteBasis, commit, entry_key, remove};
+use rivqen_session::rqp::record::{
+    self, Freshness, RequestValues, VaryKey, WriteBasis, entry_key, remove,
+};
 use rivqen_session::rqp::types::NewSnapshot;
 use rivqen_template::limits::TemplateLimits;
 use rivqen_template::rqp::split_rqp;
@@ -44,6 +46,37 @@ const URL: &str = "https://shop.example/catalog?id=7";
 const HOST: &str = "shop.example";
 const NOW: UnixTime = UnixTime(1_800_000_000);
 const DATE: &str = "Sun, 06 Nov 1994 08:49:37 GMT";
+
+/// Request values with no field: a response without `Vary` does not read
+/// them.
+const NO_VALUES: RequestValues<'static> = RequestValues {
+    session_fields: &[],
+    platform_fields: &[],
+};
+
+fn vary_key() -> VaryKey {
+    VaryKey(Secret::new([9; 32]))
+}
+
+/// [`record::commit`] with no request values (the tests of the `Vary`
+/// entries call it with values).
+fn commit(
+    basis: &WriteBasis,
+    snapshot: &NewSnapshot,
+    host: &str,
+    page_fields: &[FieldLine],
+    freshness: Freshness<'_>,
+) -> CacheTransaction {
+    record::commit(
+        basis,
+        snapshot,
+        host,
+        page_fields,
+        freshness,
+        &NO_VALUES,
+        &vary_key(),
+    )
+}
 
 fn line(name: &str, value: &str) -> FieldLine {
     FieldLine::new(name, value)
@@ -417,7 +450,7 @@ fn rqp_record_commit_accepts_u_with_the_same_canonical_url() {
     assert_eq!(meta.key, basis(Expect::Any).key);
 }
 
-// ---- freshness of a patched snapshot (H-157) ----
+// ---- freshness of a patched snapshot (H-157, DL-231 (d)) ----
 
 /// The stored policy of S: directives, Expires, Date and Age of a full
 /// document 100 seconds before the delta.
@@ -434,16 +467,60 @@ fn base_policy() -> EntryPolicy {
     }
 }
 
-fn patched(base: &StoredEntry, request_time: UnixTime, response_time: UnixTime) -> Freshness<'_> {
+fn patched<'a>(
+    base: &'a StoredEntry,
+    fields: &'a [FieldLine],
+    request_time: UnixTime,
+    response_time: UnixTime,
+) -> Freshness<'a> {
     Freshness::Patched {
         base,
+        fields,
         request_time,
         response_time,
     }
 }
 
+/// The IMF-fixdate of `time` (RFC 9110 section 5.6.7), for the `Date` of a
+/// delta in the tests. Days to a civil date: the algorithm of the
+/// proleptic Gregorian calendar with eras of 400 years.
+fn imf_date(time: UnixTime) -> String {
+    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let secs = time.0;
+    let days = i64::try_from(secs / 86_400).unwrap();
+    let rest = secs % 86_400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{}, {day:02} {} {year} {:02}:{:02}:{:02} GMT",
+        DAYS[usize::try_from(days.rem_euclid(7)).unwrap()],
+        MONTHS[usize::try_from(month - 1).unwrap()],
+        rest / 3_600,
+        rest % 3_600 / 60,
+        rest % 60,
+    )
+}
+
 #[test]
-fn rqp_record_freshness_patched_keeps_the_response_directives_of_s() {
+fn rqp_record_freshness_test_dates_parse_back() {
+    assert_eq!(imf_date(UnixTime(784_111_777)), DATE);
+    for t in [0, 951_782_400, 1_709_164_800, NOW.0, NOW.0 + 86_399] {
+        assert_eq!(parse_http_date(&imf_date(UnixTime(t))), Some(UnixTime(t)));
+    }
+}
+
+#[test]
+fn rqp_record_freshness_patched_keeps_the_directives_and_expires_of_s() {
     let base = base_entry(base_policy());
     let snapshot = snapshot_with(
         Partition::Scoped(me()),
@@ -454,12 +531,22 @@ fn rqp_record_freshness_patched_keeps_the_response_directives_of_s() {
         }),
         None,
     );
+    let delta_date = imf_date(NOW.plus(100));
+    // The fields of a delta: its own directives and an `Expires` are not
+    // inputs (DL-199); its `Date` and `Age` are (DL-231 (d)).
+    let fields = [
+        line("content-type", "application/vnd.rivqen.delta+json"),
+        line("cache-control", "no-store, private"),
+        line("expires", "0"),
+        line("date", &delta_date),
+        line("age", "2"),
+    ];
     let txn = commit(
         &basis(Expect::Version(base.version)),
         &snapshot,
         HOST,
         &page_fields(),
-        patched(&base, NOW.plus(100), NOW.plus(101)),
+        patched(&base, &fields, NOW.plus(100), NOW.plus(101)),
     );
     let (meta, _) = replaced(txn);
     let p = meta.policy;
@@ -467,9 +554,9 @@ fn rqp_record_freshness_patched_keeps_the_response_directives_of_s() {
     // Kept as stored.
     assert_eq!(p.cache_control, s.cache_control);
     assert_eq!(p.expires, s.expires);
-    assert_eq!(p.date, s.date);
-    assert_eq!(p.age, s.age);
-    // Replaced: the times of the delta.
+    // From the delta.
+    assert_eq!(p.date, Some(NOW.plus(100)));
+    assert_eq!(p.age, Some(2));
     assert_eq!(p.request_time, NOW.plus(100));
     assert_eq!(p.response_time, NOW.plus(101));
     assert_eq!(meta.stored_at, NOW.plus(101));
@@ -477,6 +564,29 @@ fn rqp_record_freshness_patched_keeps_the_response_directives_of_s() {
     // The manifest members of the patched snapshot.
     assert_eq!(p.ttl_seconds, Some(120));
     assert!(p.offline);
+}
+
+#[test]
+fn rqp_record_freshness_patched_date_and_age_follow_the_rule_of_the_helper() {
+    // Two `Date` lines that differ give no `Date`; an `Age` that is not
+    // valid is no `Age` (`from_response_fields`).
+    let base = base_entry(base_policy());
+    let fields = [
+        line("date", &imf_date(NOW.plus(100))),
+        line("date", &imf_date(NOW.plus(99))),
+        line("age", "x"),
+    ];
+    let p = policy_of(
+        &snapshot(),
+        patched(&base, &fields, NOW.plus(100), NOW.plus(101)),
+    );
+    let helper = from_response_fields(&fields, NOW.plus(100), NOW.plus(101));
+    assert_eq!((p.date, p.age), (helper.date, helper.age));
+    assert_eq!((p.date, p.age), (None, None));
+    // No field at all: no `Date` and no `Age`, also when S had them.
+    let p = policy_of(&snapshot(), patched(&base, &[], NOW, NOW));
+    assert_eq!((p.date, p.age), (None, None));
+    assert!(base.meta.policy.date.is_some() && base.meta.policy.age.is_some());
 }
 
 #[test]
@@ -488,49 +598,24 @@ fn rqp_record_freshness_patched_ignores_the_ttl_of_the_base_entry() {
         offline: true,
         ..base_policy()
     });
-    let p = policy_of(&snapshot(), patched(&base, NOW.plus(100), NOW.plus(101)));
+    let p = policy_of(
+        &snapshot(),
+        patched(&base, &[], NOW.plus(100), NOW.plus(101)),
+    );
     assert_eq!(p.ttl_seconds, Some(0));
     assert!(!p.offline);
 }
 
 #[test]
-fn rqp_record_freshness_patched_age_restarts_without_a_date() {
-    // S without Date: the corrected age starts again at the delta (the age
-    // of S at its arrival plus the delay of the delta request).
-    let fields = [line("cache-control", "max-age=60"), line("age", "4")];
-    let base = base_entry(EntryPolicy {
-        ttl_seconds: Some(600),
-        ..from_response_fields(&fields, NOW, NOW.plus(1))
-    });
-    let snapshot = snapshot_with(
-        Partition::Scoped(me()),
-        Some(Policy {
-            mode: None,
-            ttl_seconds: Some(600),
-            offline: None,
-        }),
-        None,
-    );
-    let p = policy_of(&snapshot, patched(&base, NOW.plus(200), NOW.plus(202)));
-    assert_eq!(current_age(&p, NOW.plus(202)), Some(6));
-    assert_eq!(lookup_use(&p, NOW.plus(202), false), Use::Fresh);
-    // S itself is stale at that time.
-    assert_eq!(
-        lookup_use(&base.meta.policy, NOW.plus(202), false),
-        Use::Revalidate
-    );
-}
-
-#[test]
-fn rqp_record_freshness_patched_age_counts_from_the_date_of_s() {
-    // S with a Date: the apparent age of the patched snapshot still counts
-    // from the Date of S, so it is not fresher than S at the same time.
+fn rqp_record_freshness_patched_age_counts_from_the_delta() {
+    // RFC 9111 section 4.3.4: the age of the patched snapshot counts from
+    // the delta (its `Date`, its `Age` and its delay), not from S.
     let date = UnixTime(1_800_000_000);
     let base = base_entry(EntryPolicy {
         cache_control: parse_cache_control(&[line("cache-control", "max-age=60")]),
         expires: Expires::Absent,
         date: Some(date),
-        age: None,
+        age: Some(30),
         request_time: date,
         response_time: date.plus(1),
         ttl_seconds: Some(600),
@@ -545,9 +630,64 @@ fn rqp_record_freshness_patched_age_counts_from_the_date_of_s() {
         }),
         None,
     );
-    let p = policy_of(&snapshot, patched(&base, date.plus(200), date.plus(201)));
-    assert_eq!(current_age(&p, date.plus(201)), Some(201));
+    let delta_date = imf_date(date.plus(200));
+    let fields = [line("date", &delta_date)];
+    let p = policy_of(
+        &snapshot,
+        patched(&base, &fields, date.plus(200), date.plus(201)),
+    );
+    assert_eq!(current_age(&p, date.plus(201)), Some(1));
+    assert_eq!(lookup_use(&p, date.plus(201), false), Use::Fresh);
+    assert_eq!(lookup_use(&p, date.plus(260), false), Use::Revalidate);
+    // S itself is stale at that time.
+    assert_eq!(
+        lookup_use(&base.meta.policy, date.plus(201), false),
+        Use::Revalidate
+    );
+    // An `Age` of the delta counts.
+    let aged = [line("date", &delta_date), line("age", "59")];
+    let p = policy_of(
+        &snapshot,
+        patched(&base, &aged, date.plus(200), date.plus(201)),
+    );
+    assert_eq!(current_age(&p, date.plus(201)), Some(60));
     assert_eq!(lookup_use(&p, date.plus(201), false), Use::Revalidate);
+}
+
+#[test]
+fn rqp_record_freshness_patched_expires_of_s_does_not_move() {
+    // `Expires` of S is an absolute time: the `Date` of the delta is later,
+    // so the lifetime is shorter, and the patched snapshot is stale at the
+    // `Expires` of S.
+    let date = UnixTime(1_800_000_000);
+    let expires = date.plus(300);
+    let base = base_entry(EntryPolicy {
+        cache_control: CacheControl::default(),
+        expires: Expires::At(expires),
+        date: Some(date),
+        age: None,
+        request_time: date,
+        response_time: date,
+        ttl_seconds: None,
+        offline: false,
+    });
+    let snapshot = snapshot_with(
+        Partition::Scoped(me()),
+        Some(Policy {
+            mode: None,
+            ttl_seconds: Some(1_000),
+            offline: None,
+        }),
+        None,
+    );
+    let fields = [line("date", &imf_date(date.plus(100)))];
+    let p = policy_of(
+        &snapshot,
+        patched(&base, &fields, date.plus(100), date.plus(100)),
+    );
+    assert_eq!(freshness_lifetime(&p), 200);
+    assert_eq!(lookup_use(&p, expires, false), Use::Revalidate);
+    assert_eq!(lookup_use(&p, date.plus(299), false), Use::Fresh);
 }
 
 /// The order of the uses: a larger value is fresher.
@@ -586,31 +726,38 @@ fn prop_config() -> ProptestConfig {
 proptest! {
     #![proptest_config(prop_config())]
 
-    /// H-157 with a `Date` of S that is not after the request of S and no
-    /// `Age`: at every time after the delta, the patched snapshot is not
-    /// fresher than S at the same time, and its lifetime is the lifetime of
-    /// S.
+    /// H-157 and DL-231 (d) when the clocks agree: the `Date` of S and the
+    /// `Date` of the delta D each lie between the request time and the
+    /// response time of its own exchange, neither response has `Age`, and
+    /// the delta request is sent after S arrived. Then:
+    ///
+    /// 1. the lifetime of the patched snapshot P is at most the lifetime of
+    ///    S;
+    /// 2. at `x` seconds after the delta request, P is never fresher than S
+    ///    was at `x` seconds after its own request (for every `x` at which
+    ///    both responses have arrived): both ages are `x`.
     #[test]
-    fn rqp_record_freshness_prop_patched_is_no_fresher_than_s_with_a_date(
+    fn rqp_record_freshness_prop_patched_is_no_fresher_than_s_at_the_same_age(
         cc in cache_control(),
         expires_after in proptest::option::of(0_u64..400),
-        skew in 0_u64..50,
-        delay in 0_u64..5,
+        s_date_at in 0_u64..5,
+        s_delay_rest in 0_u64..5,
         later in 0_u64..1_000,
-        delta_delay in 0_u64..5,
-        since_delta in 0_u64..1_000,
+        d_date_at in 0_u64..5,
+        d_delay_rest in 0_u64..5,
+        x_more in 0_u64..1_000,
         ttl in proptest::option::of(0_u32..500),
     ) {
-        let date = NOW;
-        let request_time = date.plus(skew);
-        let response_time = request_time.plus(delay);
+        let s_request = NOW;
+        let s_date = s_request.plus(s_date_at);
+        let s_response = s_date.plus(s_delay_rest);
         let s = EntryPolicy {
             cache_control: cc,
-            expires: expires_after.map_or(Expires::Absent, |after| Expires::At(date.plus(after))),
-            date: Some(date),
+            expires: expires_after.map_or(Expires::Absent, |after| Expires::At(s_date.plus(after))),
+            date: Some(s_date),
             age: None,
-            request_time,
-            response_time,
+            request_time: s_request,
+            response_time: s_response,
             ttl_seconds: Some(ttl.unwrap_or(0)),
             offline: false,
         };
@@ -620,13 +767,68 @@ proptest! {
             ttl.map(|ttl_seconds| Policy { mode: None, ttl_seconds: Some(ttl_seconds), offline: None }),
             None,
         );
-        let delta_request = response_time.plus(later);
-        let delta_response = delta_request.plus(delta_delay);
-        let p = policy_of(&snapshot, patched(&base, delta_request, delta_response));
-        prop_assert_eq!(freshness_lifetime(&p), freshness_lifetime(&s));
-        let now = delta_response.plus(since_delta);
-        prop_assert!(current_age(&p, now) >= current_age(&s, now));
-        prop_assert!(rank(lookup_use(&p, now, false)) <= rank(lookup_use(&s, now, false)));
+        let d_request = s_response.plus(later);
+        let d_date = d_request.plus(d_date_at);
+        let d_response = d_date.plus(d_delay_rest);
+        let fields = [line("date", &imf_date(d_date))];
+        let p = policy_of(&snapshot, patched(&base, &fields, d_request, d_response));
+        prop_assert!(freshness_lifetime(&p) <= freshness_lifetime(&s));
+        let arrived = (s_response.0 - s_request.0).max(d_response.0 - d_request.0);
+        let x = arrived + x_more;
+        prop_assert_eq!(current_age(&p, d_request.plus(x)), Some(x));
+        prop_assert_eq!(current_age(&s, s_request.plus(x)), Some(x));
+        prop_assert!(
+            rank(lookup_use(&p, d_request.plus(x), false))
+                <= rank(lookup_use(&s, s_request.plus(x), false))
+        );
+    }
+
+    /// H-157 and DL-231 (d) for any `Date` and `Age` of the delta (also
+    /// clocks that do not agree): without `max-age`, the patched snapshot is
+    /// never fresh at or after the `Expires` of S, and never fresh when S
+    /// has no valid `Expires`.
+    #[test]
+    fn rqp_record_freshness_prop_patched_is_never_fresh_after_the_expires_of_s(
+        expires_at in proptest::option::of(0_u64..2_000),
+        d_date in proptest::option::of(0_u64..2_000),
+        d_age in proptest::option::of(0_u64..100),
+        d_request in 0_u64..1_000,
+        d_delay in 0_u64..5,
+        since in 0_u64..2_000,
+    ) {
+        let s = EntryPolicy {
+            cache_control: CacheControl::default(),
+            expires: expires_at.map_or(Expires::Absent, |at| Expires::At(NOW.plus(at))),
+            date: Some(NOW),
+            age: None,
+            request_time: NOW,
+            response_time: NOW,
+            ttl_seconds: Some(10_000),
+            offline: false,
+        };
+        let base = base_entry(s);
+        let snapshot = snapshot_with(
+            Partition::Scoped(me()),
+            Some(Policy { mode: None, ttl_seconds: Some(10_000), offline: None }),
+            None,
+        );
+        let mut fields = Vec::new();
+        if let Some(at) = d_date {
+            fields.push(line("date", &imf_date(NOW.plus(at))));
+        }
+        if let Some(age) = d_age {
+            fields.push(line("age", &age.to_string()));
+        }
+        let request = NOW.plus(d_request);
+        let response = request.plus(d_delay);
+        let p = policy_of(&snapshot, patched(&base, &fields, request, response));
+        let now = response.plus(since);
+        if lookup_use(&p, now, false) == Use::Fresh {
+            let Some(at) = expires_at else {
+                return Err(TestCaseError::fail("fresh without Expires"));
+            };
+            prop_assert!(now < NOW.plus(at), "fresh at or after Expires");
+        }
     }
 }
 
@@ -646,7 +848,7 @@ fn rqp_record_writes_name_the_request_partition() {
         let base = base_entry(base_policy());
         for txn in [
             commit(&basis, &snapshot, HOST, &[], response(&[])),
-            commit(&basis, &snapshot, HOST, &[], patched(&base, NOW, NOW)),
+            commit(&basis, &snapshot, HOST, &[], patched(&base, &[], NOW, NOW)),
             commit(
                 &basis,
                 &snapshot_with(target, None, None),
@@ -758,7 +960,9 @@ fn rqp_record_debug_of_freshness_has_no_field_value() {
     assert!(!text.contains("secret-value"), "{text}");
     assert!(text.contains("fields: 1"), "{text}");
     let base = base_entry(base_policy());
-    let text = format!("{:?}", patched(&base, NOW, NOW));
+    let text = format!("{:?}", patched(&base, &fields, NOW, NOW));
+    assert!(!text.contains("secret-value"), "{text}");
+    assert!(text.contains("fields: 1"), "{text}");
     assert!(!text.contains("Shop"), "{text}");
     assert!(!text.contains("shop.example"), "{text}");
 }

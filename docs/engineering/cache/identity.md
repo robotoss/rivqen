@@ -56,7 +56,7 @@ cache_key = SHA-256(partition ‖ origin ‖ canonical_url ‖ method ‖ vary_v
 - The entry is visible only to a request with the same values. A request with other values gets no entry (a miss, never another variant).
 - A commit for other values replaces the entry.
 - Cost: a page whose `Vary` value changes between requests keeps one variant. The store format does not change.
-- RQP follows the same rule unless WP-08 S3 decides otherwise.
+- RQP follows the same rule (DL-231 (f); the code is below).
 
 <Badge type="tip" text="FACT" /> Legacy mode, in `rivqen_session::legacy::record` (WP-08 S2 T-02):
 
@@ -66,6 +66,18 @@ cache_key = SHA-256(partition ‖ origin ‖ canonical_url ‖ method ‖ vary_v
 | `vary_entries` | The `Vary` entries of a commit: the names of every `Vary` line except `accept-diff`, `if-none-match` and `template-tag` (CL-12), in lower case, sorted, each name once; `None` for `Vary: *` or a member that is not a field name (no commit) |
 | `check_visible`, `visible` | The visible record of an entry. In order: the protocol is `legacy` and the stored `Vary` entries have the form that `vary_entries` gives, else `Damaged`; each stored digest equals the digest of this request, else `OtherVariant` (the entry stays); the page, the template and the data values are UTF-8, the SHA-1 of the page is the etag and the SHA-1 of the template is the template tag (CL-40), else `Damaged` (the session removes the entry) |
 | `commit`, `remove`, `disable` | `Replace`, `Remove` and `DisableKey` in the partition of the session, each with the request precondition of `WriteBasis` (DL-220) |
+
+<Badge type="tip" text="FACT" /> **RQP (WP-08 S3 T-04, DL-231 (f)).** `rivqen_session::rqp::record` follows the same rule with the same code (the private module `vary` of the crate: the request value, the keyed digest, the stored form). Differences from legacy mode:
+
+| Item | RQP |
+|---|---|
+| Key | `entry_key`: the protocol `rqp`, the target partition (the request partition or `public`), no `Vary` entry |
+| Names that never count | `accept`, `if-none-match` and every `rq-*` name: `plan_request` sets these fields, they change with the snapshot that the client holds, and F does not depend on them (RQP-08). The legacy names are normal names |
+| Request values | `RequestValues`: the request fields of the navigation that the app or the adapter sets (with `cookie`), then the platform fields |
+| Commit | A full document stores the entries of its response; `Vary: *` gives the removal of the entry of the key. A patched snapshot keeps the entries of S (the `Vary` of the delta is not read); entries of S that do not have the stored form or are not the entries of the request values give the removal |
+| Read | `stored_snapshot` gives S only when the stored entries have the stored form and each digest equals the digest of the request values; else `None` (a miss) |
+
+Tests: `crates/rivqen-session/tests/rqp_record_vary.rs` (`rqp_record_vary_*`; one test checks that the RQP entries equal the legacy entries for the same names, values and key bytes).
 
 <Badge type="tip" text="FACT" /> **The request value of a `Vary` name.** The lines of that name (ASCII case-insensitive): first the session request fields (CL-09, with `cookie`), then the fields that the platform adds, each group in its order. Several lines are one value, joined with `, ` (RFC 9110 §5.3). No line: the entry has no digest (`null` in the fixture projection). A line with an empty value has a digest, so an absent value never equals an empty one.
 

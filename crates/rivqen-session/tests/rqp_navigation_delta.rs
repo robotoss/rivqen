@@ -67,7 +67,7 @@ fn assert_rejected(d: &Decision, code: ErrorCode, next: Next) {
     assert_eq!(d.outcome, RqpOutcome::Rejected);
     assert_eq!(d.error, Some(code));
     assert_eq!(d.next, next);
-    assert!(d.snapshot.is_none() && d.patch.is_none());
+    assert!(d.snapshot.is_none() && !d.stored && d.patch.is_none());
 }
 
 #[test]
@@ -79,7 +79,8 @@ fn rqp_navigation_delta_patched() {
     assert_eq!(d.next, Next::Show);
     assert!(!d.metric);
     let patch = d.patch.as_ref().expect("the patch for the web SDK");
-    let new = d.snapshot.as_ref().expect("no credentials: stored");
+    assert!(d.stored, "no credentials: stored");
+    let new = d.snapshot.as_ref().expect("the protocol result");
     assert_eq!(new.partition, Partition::Scoped(P));
     assert_eq!(new.url, URL);
     assert_eq!(new.url, expected_snapshot_member(ACCEPTED, "url"));
@@ -98,8 +99,9 @@ fn rqp_navigation_delta_patched() {
     assert_eq!(patch.base_revision(), &c.s.meta.page_revision);
 }
 
-/// DL-199, H-150: a credentialed delta exchange is not stored; the patch
-/// is still given to the page.
+/// DL-199, H-150: a credentialed delta exchange on an S without stored
+/// consent of the server is not stored; the patch and the protocol result
+/// are still given (DL-231 (a)).
 #[test]
 fn rqp_navigation_delta_credentialed_result_is_not_stored() {
     let c = case(ACCEPTED);
@@ -112,7 +114,7 @@ fn rqp_navigation_delta_credentialed_result_is_not_stored() {
             let d = run(&config, &c, |v| ResponseView { credentials, ..v });
             assert_eq!(d.outcome, RqpOutcome::Patched);
             assert!(d.patch.is_some());
-            assert!(d.snapshot.is_none(), "{credentials:?}");
+            assert!(d.snapshot.is_some() && !d.stored, "{credentials:?}");
         }
         // A `Set-Cookie` and hidden fields count as credentials (H-63, H-64).
         let cookie = lines(&[
@@ -124,13 +126,61 @@ fn rqp_navigation_delta_credentialed_result_is_not_stored() {
             ..v
         });
         assert_eq!(d.outcome, RqpOutcome::Patched);
-        assert!(d.snapshot.is_none());
+        assert!(d.snapshot.is_some() && !d.stored);
         let d = run(&config, &c, |v| ResponseView {
             fields_visible: false,
             ..v
         });
         assert_eq!(d.outcome, RqpOutcome::Patched);
-        assert!(d.snapshot.is_none());
+        assert!(d.snapshot.is_some() && !d.stored);
+    }
+}
+
+/// DL-199, DL-231 (b): the store decision of a patched snapshot reads the
+/// response directives stored with S. A credentialed delta is stored when
+/// the app allows authenticated caching and S has the consent of the
+/// server (a valid `private`, or `public`); never with a `no-store` of S,
+/// and never without the consent of the app.
+#[test]
+fn rqp_navigation_delta_store_decision_uses_the_directives_of_s() {
+    let c = case(ACCEPTED);
+    let consent = RqpConfig {
+        authenticated_cache: true,
+        ..config()
+    };
+    let directives = |value: &str| {
+        rivqen_cache::header::parse_cache_control(&lines(&[("cache-control", value)]))
+    };
+    let cases = [
+        // (app consent, directives of S, credentials, stored)
+        (true, "private", Credentials::Present, true),
+        (true, "public, max-age=60", Credentials::Unknown, true),
+        (true, "private, max-age=\"x", Credentials::Present, false),
+        (true, "no-cache", Credentials::Present, false),
+        (false, "private", Credentials::Present, false),
+        (true, "private, no-store", Credentials::Present, false),
+        (false, "no-store", Credentials::Absent, false),
+        (false, "max-age=60", Credentials::Absent, true),
+    ];
+    for (app, value, credentials, stored) in cases {
+        let config = if app { consent.clone() } else { config() };
+        let s = StoredRqp {
+            stored_cache_control: directives(value),
+            ..c.s.clone()
+        };
+        let d = decide(
+            &config,
+            &c.plan,
+            P,
+            Some(&s),
+            &ResponseView {
+                credentials,
+                ..view(200, &c.fields, &c.body)
+            },
+        );
+        assert_eq!(d.outcome, RqpOutcome::Patched, "{value}");
+        assert!(d.snapshot.is_some(), "{value}");
+        assert_eq!(d.stored, stored, "{app} {value} {credentials:?}");
     }
 }
 
@@ -149,7 +199,7 @@ fn rqp_navigation_delta_no_store_of_d_is_not_a_store_input() {
         ("vary", "*"),
     ]);
     let d = run(&config(), &c, |v| ResponseView { fields: &vary, ..v });
-    assert!(d.snapshot.is_some());
+    assert!(d.snapshot.is_some() && d.stored);
 }
 
 /// Check 1 (H-58): the final URL has the cache key of S.
@@ -378,7 +428,8 @@ fn rqp_navigation_delta_public_snapshot_stays_public() {
     let (c, config) = public_case();
     let d = run(&config, &c, |v| v);
     assert_eq!(d.outcome, RqpOutcome::Patched);
-    let new = d.snapshot.expect("stored");
+    assert!(d.stored);
+    let new = d.snapshot.expect("the protocol result");
     assert_eq!(new.partition, Partition::Public);
     assert_eq!(
         expected_snapshot_member(STAYS_PUBLIC, "partition"),
@@ -459,12 +510,12 @@ fn rqp_navigation_delta_public_snapshot_result_goes_to_the_request_partition() {
     for (name, response) in &cases {
         let d = decide(&config, &c.plan, P, Some(&c.s), response);
         assert_eq!(d.outcome, RqpOutcome::Patched, "{name}");
-        if let Some(new) = d.snapshot {
-            assert_eq!(new.partition, Partition::Scoped(P), "{name}");
-        }
+        let new = d.snapshot.unwrap();
+        assert_eq!(new.partition, Partition::Scoped(P), "{name}");
     }
     // A redirect without credentials is stored, in the request partition.
     let d = decide(&config, &c.plan, P, Some(&c.s), &cases[0].1);
+    assert!(d.stored);
     assert_eq!(d.snapshot.unwrap().partition, Partition::Scoped(P));
     // The origin is not declared public.
     let not_public = RqpConfig {

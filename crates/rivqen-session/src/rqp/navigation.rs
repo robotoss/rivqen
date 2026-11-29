@@ -42,9 +42,10 @@
 //!    `read_full_document`; the partition by `store_partition`.
 //! 7. Any other response: a normal page.
 //!
-//! The store decision (`store_decision` with `Protocol::Rqp`, H-150,
-//! DL-199, DL-207) decides if [`Decision::snapshot`] is set; the outcome
-//! does not depend on it.
+//! [`Decision::snapshot`] is the checked protocol result of a full document
+//! or a delta. The store decision (`store_decision` with `Protocol::Rqp`,
+//! H-150, DL-199, DL-207) gives [`Decision::stored`] (DL-231 (a)); the
+//! outcome and the snapshot do not depend on it.
 //!
 //! # Bounds
 //!
@@ -226,6 +227,7 @@ fn not_modified(
         next: Next::Keep,
         metric: false,
         snapshot: None,
+        stored: false,
         patch: None,
     }
 }
@@ -282,20 +284,23 @@ fn delta(
     // Item 2.6 (H-65): the manifest condition is the policy of S (DL-196).
     let facts = exchange.facts(url, store::is_public(&s.meta));
     let partition = delta_partition(s.partition, exchange.request_partition(), &facts);
-    // DL-199: the `Cache-Control` of D is not a store input.
-    let snapshot = exchange.store_delta().then(|| NewSnapshot {
+    // DL-199: the `Cache-Control` of D is not a store input; the stored
+    // directives of S are (DL-231 (b)).
+    let stored = exchange.store_delta(&s.stored_cache_control);
+    let snapshot = NewSnapshot {
         partition,
         url: s.url.clone(),
         original: patch.document().to_vec(),
         analysis: patch.analysis().clone(),
         meta: patch.snapshot_meta().clone(),
-    });
+    };
     Decision {
         outcome: RqpOutcome::Patched,
         error: None,
         next: Next::Show,
         metric: false,
-        snapshot,
+        snapshot: Some(snapshot),
+        stored,
         patch: Some(Box::new(patch)),
     }
 }
@@ -341,19 +346,21 @@ fn full(
     };
     let facts = exchange.facts(url, store::is_public(&meta));
     let partition = store_partition(exchange.request_partition(), &facts);
-    let snapshot = exchange.store_full(response.status).then(|| NewSnapshot {
+    let stored = exchange.store_full(response.status);
+    let snapshot = NewSnapshot {
         partition,
         url: url.binding_url().to_owned(),
         original,
         analysis,
         meta,
-    });
+    };
     Decision {
         outcome: RqpOutcome::Stored,
         error: None,
         next: Next::Show,
         metric: false,
-        snapshot,
+        snapshot: Some(snapshot),
+        stored,
         patch: None,
     }
 }
@@ -366,6 +373,7 @@ const fn normal(next: Next) -> Decision {
         next,
         metric: false,
         snapshot: None,
+        stored: false,
         patch: None,
     }
 }
@@ -378,6 +386,7 @@ const fn rejected(code: ErrorCode, next: Next) -> Decision {
         next,
         metric: false,
         snapshot: None,
+        stored: false,
         patch: None,
     }
 }

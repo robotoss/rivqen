@@ -217,3 +217,9 @@ items.forEach((item, i) => {
 });
 ' "$root/tools/platform-spikes/url-interop/urls.json" corpus/url_canonical
 put url_canonical kat-binding-with-query 'https://SHOP.Example.com:443/catalog?sort=price&page=2#reviews'
+
+# The core facade (WP-08 S4): the step sequences of seeds/session_events
+# (the layout is in fuzz_targets/session_events.rs).
+for f in seeds/session_events/*; do
+    [ -f "$f" ] && copy session_events "$f"
+done

@@ -122,9 +122,10 @@ The legacy outcome comes from the source code: the final code says what the page
 
 ## 5. Verification
 
-- Property test: for any sequence of events, the core never returns an action for a cancelled session.
-- Property test: for any interleaving of `HttpBodyChunk` and `WebViewReady`, the final rendered bytes equal the network bytes.
-- Golden test: each canonical legacy client fixture gives its expected result (`expected.json`, the projection of DL-110; DL-215).
+- <Badge type="tip" text="FACT" /> Property test `core_prop_any_event_sequence_keeps_the_facade_rules` (`crates/rivqen-core/tests/core_prop_sessions.rs`): random events, cancels and partition changes in one engine with an RQP origin, a legacy origin and an origin with no session, with lookups from the fake store of `rivqen-testkit`. No action for a closed or cancelled session; a close other than `cancel` comes after a delivery (FSM-06); at most one fallback load per RQP navigation; every write names the request writer and the epoch of its opening lookup; the same steps give the same actions.
+- <Badge type="tip" text="FACT" /> Property tests `core_prop_delivery_*` (`core_prop_delivery.rs`): for any chunk split and any position of the web view events, the delivered document is the network bytes; after a `304` the RQP session delivers the stored page of S ([session state machine §6](/engineering/core/session-fsm#_6-the-rqp-session-wp-08-s4)).
+- <Badge type="tip" text="FACT" /> Fuzz target `session_events` (`fuzz/fuzz_targets/session_events.rs`): arbitrary steps through the facade with the same invariants as assertions.
+- <Badge type="tip" text="FACT" /> Golden tests: each canonical legacy client fixture gives its expected result (`legacy_client_fixtures_pass`; DL-110, DL-215), and each RQP client fixture with a parsed URL gives its expected result through the RQP engine (`rqp_engine_fixtures_pass`).
 
 ## Related
 

@@ -48,7 +48,11 @@
 //! The delivery properties (core API section 5): for any split of the body
 //! into chunks and any position of the web view events among them, the
 //! delivered document is the network bytes.
+//!
+//! The run needs both protocols, so the file needs the feature `legacy`
+//! (`core_prop_delivery.rs` runs its RQP property without it).
 
+#![cfg(feature = "legacy")]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

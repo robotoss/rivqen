@@ -23,7 +23,14 @@
 //!   the first visit (the cached page). A page whose bytes are not
 //!   UTF-8-safe at a chunk split (a multi-byte character cut in two)
 //!   still arrives whole (DL-229 (b)).
+//!
+//! Without the feature `legacy` only the RQP property runs; the intercept
+//! parts of the adapter are then unused.
 
+#![cfg_attr(
+    not(feature = "legacy"),
+    allow(dead_code, unused_mut, unused_variables)
+)]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -37,16 +44,21 @@ use proptest::prelude::*;
 use proptest::test_runner::TestCaseResult;
 use rivqen_cache::driver::StorageDriver;
 use rivqen_cache::partition::Credentials;
-use rivqen_core::action::{Action, CacheKey, InterceptAnswer, Outcome};
+#[cfg(feature = "legacy")]
+use rivqen_core::action::InterceptAnswer;
+use rivqen_core::action::{Action, CacheKey, Outcome};
 use rivqen_core::config::{Engine, EngineConfig};
-use rivqen_core::event::{
-    BodyChunk, Event, InterceptId, LookupResult, PressureLevel, ResponseMeta, Snapshot,
-};
-use rivqen_core::session::{Now, OpenRequest, Presentation, SessionHandle};
+#[cfg(feature = "legacy")]
+use rivqen_core::event::InterceptId;
+use rivqen_core::event::{BodyChunk, Event, LookupResult, PressureLevel, ResponseMeta, Snapshot};
+#[cfg(feature = "legacy")]
+use rivqen_core::session::Presentation;
+use rivqen_core::session::{Now, OpenRequest, SessionHandle};
 use rivqen_model::http::FieldLine;
 use rivqen_model::ids::PartitionId;
 use rivqen_model::safe::Secret;
 use rivqen_model::time::{Instant, UnixTime};
+#[cfg(feature = "legacy")]
 use rivqen_testkit::exchange;
 use rivqen_testkit::rqp_client;
 use rivqen_testkit::store::FakeStore;
@@ -54,13 +66,16 @@ use rivqen_testkit::transport::FakeTransport;
 
 const RQP_ORIGIN: &str = "https://shop.example.com";
 const RQP_URL: &str = "https://shop.example.com/catalog";
+#[cfg(feature = "legacy")]
 const LEGACY_ORIGIN: &str = "https://legacy.example.com";
+#[cfg(feature = "legacy")]
 const LEGACY_URL: &str = "https://legacy.example.com/catalog";
 const P: PartitionId = PartitionId::from_bytes([7; 32]);
 const WALL: u64 = 1_800_000_000;
 /// The RQP full document of `page-a`; its `etag` is the page revision.
 const RQP_FULL: &str = "FX-RQ-C05-TYPE-UPPERCASE";
 /// The intercept id of the normal load of the web view.
+#[cfg(feature = "legacy")]
 const INTERCEPT: InterceptId = InterceptId(1);
 
 /// A scripted response.
@@ -98,6 +113,7 @@ fn rqp_script() -> [Canned; 2] {
 /// The first visit and the `304` of the legacy case CS03. With `unicode`
 /// the first body is the page `unicode.html` (multi-byte characters; its
 /// etag does not match, so the session does not store it).
+#[cfg(feature = "legacy")]
 fn legacy_script(unicode: bool) -> [Canned; 2] {
     let root = rivqen_testkit::fixtures_root().join("legacy");
     let exchanges = exchange::load_dir(&root.join("FX-LEG-CL-CS03-Q"), &root.join("pages"))
@@ -228,6 +244,7 @@ impl Adapter {
                     );
                     pending.push(Event::CacheResult(answer));
                 }
+                #[cfg(feature = "legacy")]
                 Action::ReadCookie => pending.push(Event::Cookie(None)),
                 Action::SendHttpRequest(spec) => {
                     let response = self.transport.send(spec.fields).unwrap();
@@ -240,13 +257,17 @@ impl Adapter {
                     seen.documents.push(document.body.as_slice().to_vec());
                 }
                 Action::LoadNormally(_) => seen.loads += 1,
+                #[cfg(feature = "legacy")]
                 Action::Intercept(InterceptAnswer::Head { .. }) => seen.heads += 1,
+                #[cfg(feature = "legacy")]
                 Action::Intercept(InterceptAnswer::Chunk { bytes, .. }) => {
                     seen.stream.extend_from_slice(bytes.as_slice());
                 }
+                #[cfg(feature = "legacy")]
                 Action::Intercept(InterceptAnswer::End { complete, .. }) => {
                     seen.ends.push(complete);
                 }
+                #[cfg(feature = "legacy")]
                 Action::Intercept(InterceptAnswer::Null(_)) => seen.nulls += 1,
                 Action::Result(result) => seen.outcome = Some(result.outcome),
                 Action::SessionClosed => seen.closed = true,
@@ -318,6 +339,7 @@ impl Adapter {
                 if *at == position {
                     let side = side_event(*which, self.mono, seen.delivered());
                     if let Some(side) = side {
+                        #[cfg(feature = "legacy")]
                         if matches!(side, Event::Intercept(_)) {
                             seen.others += 1;
                         }
@@ -329,6 +351,7 @@ impl Adapter {
                 ready = true;
                 self.call(handle, Event::WebViewReady, &mut seen, &mut pending);
             }
+            #[cfg(feature = "legacy")]
             if legacy && !intercepted && position >= shape.intercept && seen.loads > 0 {
                 intercepted = true;
                 let event = Event::Intercept(INTERCEPT);
@@ -340,6 +363,7 @@ impl Adapter {
         if !ready {
             self.call(handle, Event::WebViewReady, &mut seen, &mut pending);
         }
+        #[cfg(feature = "legacy")]
         if legacy && !intercepted && seen.loads > 0 {
             self.call(handle, Event::Intercept(INTERCEPT), &mut seen, &mut pending);
         }
@@ -366,8 +390,12 @@ fn side_event(which: u8, mono: u64, delivered: bool) -> Option<Event> {
         2 => Some(Event::MemoryPressure(PressureLevel::Critical)),
         // Before every deadline: a `Tick` gives nothing.
         3 => Some(Event::Tick(Instant(mono))),
+        #[cfg(feature = "legacy")]
         4 => Some(Event::PageMessageRequest),
+        #[cfg(feature = "legacy")]
         _ => delivered.then_some(Event::Intercept(InterceptId(9))),
+        #[cfg(not(feature = "legacy"))]
+        _ => Some(Event::BridgeReady),
     }
 }
 
@@ -395,6 +423,7 @@ fn rqp_engine() -> EngineConfig {
     config
 }
 
+#[cfg(feature = "legacy")]
 fn legacy_engine(standard: bool) -> EngineConfig {
     let mut config = EngineConfig::default();
     config.protocols.legacy_origins = vec![LEGACY_ORIGIN.to_owned()];
@@ -432,6 +461,7 @@ proptest! {
         prop_assert_eq!(adapter.transport.remaining(), 0);
     }
 
+    #[cfg(feature = "legacy")]
     #[test]
     fn core_prop_delivery_legacy_page_is_the_network_bytes(
         standard in any::<bool>(),

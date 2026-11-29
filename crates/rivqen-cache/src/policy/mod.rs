@@ -17,6 +17,9 @@ use crate::partition::Credentials;
 
 #[cfg(feature = "legacy")]
 pub mod legacy;
+mod response;
+
+pub use response::from_response_fields;
 
 /// The `Expires` field of a response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

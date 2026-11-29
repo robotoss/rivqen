@@ -22,14 +22,15 @@ use rivqen_cache::txn::{
     CacheTransaction, EntryVersion, Epoch, Expect, Preconditions, Refused, TxnOp, TxnOutcome,
     Validators, Writer,
 };
+use rivqen_diff::legacy::{RebuildInput, Rebuilt};
 use rivqen_integrity::legacy::sha1_hex;
 use rivqen_model::http::FieldLine;
 use rivqen_model::ids::{CacheKey, PartitionId};
 use rivqen_model::safe::{PageBytes, Secret};
 use rivqen_model::time::UnixTime;
 use rivqen_session::legacy::record::{
-    NewRecord, NotVisible, RequestValues, WriteBasis, check_visible, commit, disable, entry_key,
-    remove, vary_entries, visible,
+    LegacyRecord, NewRecord, NotVisible, RequestValues, WriteBasis, check_visible, commit,
+    commit_for, disable, entry_key, remove, vary_entries, visible,
 };
 use rivqen_session::legacy::types::VaryKey;
 use rivqen_template::legacy::DataBlock;
@@ -511,5 +512,157 @@ fn legacy_record_writes_follow_the_expected_entry() {
     assert_eq!(
         store.read(Partition::Scoped(me()), &key(), NOW).unwrap(),
         None
+    );
+}
+
+// ---- commit for the session URL (DL-233 L-3) ----
+
+const URL: &str = "https://shop.example/item?id=7";
+
+fn commit_for_host(basis: &WriteBasis, url: &str, host: &str) -> CacheTransaction {
+    let data = data();
+    let fields = page_fields();
+    commit_for(
+        basis,
+        &rivqen_url::parse(url).unwrap(),
+        &NewRecord {
+            host,
+            vary: &[],
+            page: PAGE,
+            template: TEMPLATE,
+            data: &data,
+            fields: &fields,
+            etag: sha1_hex(PAGE.as_bytes()),
+            template_tag: sha1_hex(TEMPLATE.as_bytes()),
+            response_fields: &[],
+            request_time: NOW,
+            response_time: NOW.plus(2),
+        },
+    )
+}
+
+#[test]
+fn legacy_record_commit_for_the_host_of_the_url_is_the_commit() {
+    let basis = basis(Expect::Absent);
+    assert_eq!(
+        commit_for_host(&basis, URL, HOST),
+        commit_of(&basis, &[], &[])
+    );
+    // The host of the URL is the WHATWG host in lower case.
+    assert_eq!(
+        commit_for_host(&basis, "https://SHOP.Example/item?id=7", HOST),
+        commit_of(&basis, &[], &[])
+    );
+}
+
+#[test]
+fn legacy_record_commit_for_another_host_is_the_removal() {
+    // DL-233 L-3: a record whose host is not the host of the URL could
+    // escape the clear of its site (CL-45): the commit removes instead.
+    let basis = basis(Expect::Version(EntryVersion(3)));
+    for host in [
+        "other.example",
+        "Shop.example",
+        "shop.example:443",
+        "shop.example.",
+        "example",
+        "",
+    ] {
+        assert_eq!(
+            commit_for_host(&basis, URL, host),
+            remove(&basis),
+            "{host:?}"
+        );
+    }
+}
+
+#[test]
+fn legacy_record_commit_for_a_url_of_another_key_is_the_removal() {
+    // The key of the basis must be the key of the URL in the partition of
+    // the basis, else the host check reads another URL.
+    let basis = basis(Expect::Absent);
+    for url in [
+        "https://shop.example/item?id=8",
+        "http://shop.example/item?id=7",
+        "https://shop.example:8443/item?id=7",
+    ] {
+        assert_eq!(commit_for_host(&basis, url, HOST), remove(&basis), "{url}");
+    }
+    let other = WriteBasis {
+        partition: PartitionId::from_bytes([2; 32]),
+        ..basis
+    };
+    assert_eq!(commit_for_host(&other, URL, HOST), remove(&other));
+}
+
+#[test]
+fn legacy_record_new_record_from_rebuilt_takes_the_rebuild_and_the_base() {
+    // DL-226 I-5: the page, the data and the etag of a data update come
+    // from the `Rebuilt`; the template and its tag from the base record.
+    use rivqen_template::legacy::{SplitOutcome, render_v1, split_v1};
+    let limits = rivqen_template::limits::TemplateLimits::default();
+    let split = |text: &str| match split_v1(text.as_bytes(), &limits).unwrap() {
+        SplitOutcome::Applied(split) => split,
+        SplitOutcome::NotApplied(reason) => panic!("{reason:?}"),
+    };
+    let old = "<p><!--sonicdiff-price-->9.99<!--sonicdiff-price-end--></p>";
+    let old_split = split(old);
+    let server = split("<p><!--sonicdiff-price-->8.50<!--sonicdiff-price-end--></p>").data;
+    let page = render_v1(&old_split.template, &server, &limits).unwrap();
+    let sha = sha1_hex(page.as_bytes());
+    let base = LegacyRecord {
+        version: EntryVersion(3),
+        page: old.to_owned(),
+        template: old_split.template.clone(),
+        data: old_split.data.clone(),
+        fields: Vec::new(),
+        vary: Vec::new(),
+        etag: sha1_hex(old.as_bytes()),
+        template_tag: sha1_hex(old_split.template.as_bytes()),
+    };
+    let tag = base.template_tag;
+    let rebuilt = Rebuilt::new(
+        RebuildInput {
+            template: &base.template,
+            stored: &base.data,
+            server,
+            html_sha1: sha.as_str(),
+            etag: sha.as_str(),
+            response_template_tag: tag.as_str(),
+            stored_template_tag: tag.as_str(),
+        },
+        &limits,
+    )
+    .unwrap();
+    let fields = page_fields();
+    let response = [line("cache-control", "max-age=60")];
+    let vary = [VaryEntry {
+        name: "accept-language".to_owned(),
+        value: None,
+    }];
+    let record = NewRecord::from_rebuilt(
+        &base,
+        &rebuilt,
+        HOST,
+        &vary,
+        &fields,
+        &response,
+        NOW,
+        NOW.plus(1),
+    );
+    assert_eq!(record.page, page);
+    assert_eq!(record.page, rebuilt.page());
+    assert_eq!(record.data, rebuilt.data());
+    assert_eq!(record.etag, sha);
+    assert_ne!(record.etag, base.etag);
+    assert_eq!(record.template, old_split.template);
+    assert_eq!(record.template_tag, tag);
+    assert_eq!(record.host, HOST);
+    assert_eq!(record.vary, &vary[..]);
+    assert_eq!(record.fields, &fields[..]);
+    assert_eq!(record.response_fields, &response[..]);
+    assert_eq!(
+        (record.request_time, record.response_time),
+        (NOW, NOW.plus(1))
     );
 }

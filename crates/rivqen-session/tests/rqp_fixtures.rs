@@ -20,6 +20,7 @@
     clippy::too_many_lines
 )]
 
+use rivqen_cache::header::CacheControl;
 use rivqen_cache::key::Partition;
 use rivqen_cache::partition::Credentials;
 use rivqen_cache::txn::EntryVersion;
@@ -96,6 +97,7 @@ fn load(fixture: &'static Fixture) -> Result<Case, String> {
                 analysis,
                 meta: s.meta.clone(),
                 version: EntryVersion(1),
+                stored_cache_control: CacheControl::default(),
             })
         })
         .transpose()?;

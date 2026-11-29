@@ -39,14 +39,17 @@ fn assert_invalid(d: &Decision) {
     assert_eq!(d.error, Some(ErrorCode::ManifestInvalid));
     assert_eq!(d.next, Next::Show, "the document is shown as a normal page");
     assert!(!d.metric);
-    assert!(d.snapshot.is_none() && d.patch.is_none(), "nothing stored");
+    assert!(
+        d.snapshot.is_none() && !d.stored && d.patch.is_none(),
+        "nothing stored"
+    );
 }
 
 fn assert_normal(d: &Decision) {
     assert_eq!(d.outcome, RqpOutcome::Normal);
     assert_eq!(d.error, None);
     assert_eq!(d.next, Next::Show);
-    assert!(!d.metric && d.snapshot.is_none() && d.patch.is_none());
+    assert!(!d.metric && d.snapshot.is_none() && !d.stored && d.patch.is_none());
 }
 
 #[test]
@@ -57,7 +60,8 @@ fn rqp_navigation_full_stored() {
     assert_eq!(d.error, None);
     assert_eq!(d.next, Next::Show);
     assert!(!d.metric && d.patch.is_none());
-    let new = d.snapshot.expect("no credentials: stored");
+    assert!(d.stored, "no credentials: stored");
+    let new = d.snapshot.expect("the protocol result");
     assert_eq!(new.partition, Partition::Scoped(P));
     assert_eq!(new.url, expected_snapshot_member(STORED, "url"));
     assert_eq!(
@@ -292,9 +296,10 @@ fn rqp_navigation_full_public_partition_only_under_every_condition() {
     ] {
         let d = run(&config, &response);
         assert_eq!(d.outcome, RqpOutcome::Stored, "{name}");
-        if let Some(new) = d.snapshot {
-            assert_eq!(new.partition, Partition::Scoped(P), "{name}");
-        }
+        // DL-231 (a): the partition of the protocol result also when the
+        // store rules do not allow the write.
+        let new = d.snapshot.unwrap();
+        assert_eq!(new.partition, Partition::Scoped(P), "{name}");
     }
     // The setting off (H-81), the origin not declared public, a manifest
     // without `"mode": "public"`.
@@ -354,9 +359,8 @@ fn rqp_navigation_full_explicit_public_with_credentials() {
             },
         );
         assert_eq!(d.outcome, RqpOutcome::Stored, "{value}");
-        if let Some(new) = d.snapshot {
-            assert_eq!(new.partition, Partition::Scoped(P), "{value}");
-        }
+        let new = d.snapshot.unwrap();
+        assert_eq!(new.partition, Partition::Scoped(P), "{value}");
     }
 }
 
@@ -401,13 +405,16 @@ fn rqp_navigation_full_store_decision_with_the_consent_of_h150() {
         );
         assert_eq!(d.outcome, RqpOutcome::Stored, "{cc}");
         assert_eq!(d.error, None);
-        assert_eq!(d.snapshot.is_some(), stored, "{app} {credentials:?} {cc}");
+        // DL-231 (a): the snapshot is the protocol result; `stored` is the
+        // store decision.
+        assert!(d.snapshot.is_some(), "{cc}");
+        assert_eq!(d.stored, stored, "{app} {credentials:?} {cc}");
     }
     // A `Set-Cookie` or hidden fields are credentials (H-62, H-64).
     let mut cookie = head("no-cache");
     cookie.push(FieldLine::new("Set-Cookie", "a=1"));
     let d = run(&config(), &view(200, &cookie, &body));
-    assert!(d.snapshot.is_none());
+    assert!(d.snapshot.is_some() && !d.stored);
     let fields = head("no-cache");
     let d = run(
         &config(),
@@ -416,14 +423,16 @@ fn rqp_navigation_full_store_decision_with_the_consent_of_h150() {
             ..view(200, &fields, &body)
         },
     );
-    assert!(d.snapshot.is_none());
+    assert!(d.snapshot.is_some() && !d.stored);
     // `Vary: *` is never stored.
     let mut vary = head("no-cache");
     vary.push(FieldLine::new("vary", "*"));
-    assert!(run(&config(), &view(200, &vary, &body)).snapshot.is_none());
+    let d = run(&config(), &view(200, &vary, &body));
+    assert!(d.snapshot.is_some() && !d.stored);
     let mut vary = head("no-cache");
     vary.push(FieldLine::new("vary", "accept-language"));
-    assert!(run(&config(), &view(200, &vary, &body)).snapshot.is_some());
+    let d = run(&config(), &view(200, &vary, &body));
+    assert!(d.snapshot.is_some() && d.stored);
 }
 
 /// Cache identity rule 4: a partition change cancels the session; the page
@@ -441,7 +450,40 @@ fn rqp_navigation_full_partition_changed() {
     assert_eq!(d.outcome, RqpOutcome::Rejected);
     assert_eq!(d.error, Some(ErrorCode::AuthPartitionChanged));
     assert_eq!(d.next, Next::WebviewLoad);
-    assert!(d.snapshot.is_none());
+    assert!(d.snapshot.is_none() && !d.stored && d.patch.is_none());
+    assert!(!d.metric);
+}
+
+/// DL-231 (g): the partition check of a full document comes before the
+/// UTF-8 check and the manifest checks, so a document that would fail them
+/// also gives `AUTH_PARTITION_CHANGED` and a web view load.
+#[test]
+fn rqp_navigation_full_partition_changed_comes_before_the_document_checks() {
+    let fields = fields(STORED);
+    let latin = lines(&[
+        ("content-type", "text/html; charset=iso-8859-1"),
+        ("rq-version", "1"),
+    ]);
+    let good = body(STORED);
+    for (fields, body) in [
+        (&fields, &b"<html><head></head></html>"[..]),
+        (&latin, &good[..]),
+    ] {
+        let d = run(
+            &config(),
+            &ResponseView {
+                partition_changed: true,
+                ..view(200, fields, body)
+            },
+        );
+        assert_eq!(d.outcome, RqpOutcome::Rejected);
+        assert_eq!(d.error, Some(ErrorCode::AuthPartitionChanged));
+        assert_eq!(d.next, Next::WebviewLoad);
+        assert!(d.snapshot.is_none() && !d.stored);
+    }
+    // Without the change the same inputs are MANIFEST_INVALID.
+    let d = run(&config(), &view(200, &latin, &good));
+    assert_eq!(d.error, Some(ErrorCode::ManifestInvalid));
 }
 
 /// A full document needs the status `200`.
@@ -460,5 +502,5 @@ fn rqp_navigation_full_on_the_fallback_load() {
     let fallback = plan(None, None, true);
     let d = decide(&config(), &fallback, P, None, &view(200, &fields, &body));
     assert_eq!(d.outcome, RqpOutcome::Stored);
-    assert!(d.snapshot.is_some());
+    assert!(d.snapshot.is_some() && d.stored);
 }

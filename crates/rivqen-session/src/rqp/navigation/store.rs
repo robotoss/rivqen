@@ -93,14 +93,15 @@ impl<'a> Exchange<'a> {
         self.store(status, &self.cache_control, &parse_vary(self.fields))
     }
 
-    /// The store decision of a patched snapshot (DL-199): the `Cache-Control`
-    /// and the `Vary` of D are not inputs (D is `no-store` as a message). The
-    /// response directives stored with S are not an input of the navigation,
-    /// so the decision reads none: S was stored, so its directives had no
-    /// `no-store` and no `Vary: *`, and without them a credentialed delta has
-    /// no consent of the server (H-150) and is not stored (fail closed).
-    pub(super) fn store_delta(&self) -> bool {
-        self.store(DELTA_STATUS, &CacheControl::default(), &Vary::None)
+    /// The store decision of a patched snapshot (DL-199, DL-231 (b)): the
+    /// `Cache-Control` and the `Vary` of D are not inputs (D is `no-store` as
+    /// a message). The response directives are `stored`, the directives
+    /// stored with S (`StoredRqp::stored_cache_control`), so a credentialed
+    /// delta has the consent of the server (H-150) only when S had it. The
+    /// `Vary` of S is not `*` (an entry with `Vary: *` is never stored), so
+    /// the input is no `Vary`.
+    pub(super) fn store_delta(&self, stored: &CacheControl) -> bool {
+        self.store(DELTA_STATUS, stored, &Vary::None)
     }
 
     fn store(&self, status: u16, response: &CacheControl, vary: &Vary) -> bool {

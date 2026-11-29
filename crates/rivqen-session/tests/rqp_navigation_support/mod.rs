@@ -8,6 +8,7 @@
 //! Each test binary uses a part of these helpers.
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use rivqen_cache::header::CacheControl;
 use rivqen_cache::key::Partition;
 use rivqen_cache::partition::Credentials;
 use rivqen_cache::txn::EntryVersion;
@@ -136,6 +137,7 @@ pub fn snapshot(id: &str, partition: Partition) -> StoredRqp {
         analysis,
         meta,
         version: EntryVersion(7),
+        stored_cache_control: CacheControl::default(),
     }
 }
 

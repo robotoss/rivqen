@@ -221,6 +221,12 @@ fn rqp_record_read_round_trip_of_a_patched_snapshot() {
         .unwrap()
         .unwrap();
     let back = stored_snapshot(&entry, mine(), key(mine()), &limits()).unwrap();
+    // DL-231 (b): the directives stored with S, for the store decision of
+    // the next patched snapshot.
+    assert_eq!(
+        back.stored_cache_control,
+        rivqen_cache::header::parse_cache_control(&[FieldLine::new("cache-control", "max-age=60")])
+    );
     assert_eq!(back.original, patched_page.as_bytes());
     assert_eq!(back.meta, patched.meta);
     assert_ne!(back.meta.page_revision, first.meta.page_revision);

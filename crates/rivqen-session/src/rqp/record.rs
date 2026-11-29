@@ -127,6 +127,7 @@ pub fn stored_snapshot(
         analysis,
         meta: meta.clone(),
         version: entry.version,
+        stored_cache_control: entry.meta.policy.cache_control,
     })
 }
 

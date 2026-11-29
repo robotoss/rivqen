@@ -136,4 +136,6 @@ fn rqp_navigation_other_debug_has_no_content() {
     for secret in secrets {
         assert!(!text.contains(&secret), "{secret} in {text}");
     }
+    // DL-231 (a): the store decision is in Debug.
+    assert!(format!("{d:?}").contains("stored: true"), "{d:?}");
 }

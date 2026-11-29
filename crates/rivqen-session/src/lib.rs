@@ -12,10 +12,14 @@
 //!   canonical client (legacy client section 9, CL rules), with the
 //!   presentations Quick and Standard (WP-08 S2).
 //!
-//! The RQP session follows in WP-08 S3; the facade of `rivqen-core` maps its
-//! public events and actions to these types.
+//! - [`rqp`]: the RQP navigation: the request fields, the decision for a
+//!   response and the cache record of a snapshot (WP-08 S3).
+//!
+//! The facade of `rivqen-core` maps its public events and actions to these
+//! types (WP-08 S4).
 
 #![forbid(unsafe_code)]
 
 #[cfg(feature = "legacy")]
 pub mod legacy;
+pub mod rqp;

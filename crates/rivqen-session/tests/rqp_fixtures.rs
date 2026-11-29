@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: The Rivqen Authors
 
 //! The run of the RQP client fixtures of the ledger through the navigation
-//! of the session (WP-08 S3, T-03): `plan_request` against `request` and
-//! `decide` against `result` of every `expected.json`.
+//! of the session (WP-08 S3, T-03 and T-04): `plan_request` against
+//! `request` and `decide` against `result` of every `expected.json`.
 //!
 //! The ledger lists the fixtures; no list of fixture ids is in this file but
 //! the one named exception of H-159 (`FX-RQ-C25-IDN-HOST`): the core rejects
@@ -28,6 +28,7 @@ use rivqen_diff::rqp::PatchLimits;
 use rivqen_integrity::sha256;
 use rivqen_model::http::FieldLine;
 use rivqen_model::ids::PartitionId;
+use rivqen_proto::fields::DELTA_MEDIA_TYPE;
 use rivqen_proto::types::{BlockFormat, MAX_BLOCK_BYTES, MAX_PATCH_BYTES};
 use rivqen_session::rqp::navigation::{decide, plan_request};
 use rivqen_session::rqp::types::{
@@ -155,10 +156,17 @@ fn credentials_of(value: Option<bool>) -> Credentials {
     }
 }
 
+/// H-67 as the reference model reads it (`redirected` of
+/// `tools/rqp-protocol/src/client.mjs`, DL-231 (h)): a redirect when the
+/// context says so or when the final URL is not the URL (the same string).
+fn redirected(inputs: &ClientInputs) -> bool {
+    inputs.redirected || inputs.final_url != inputs.url
+}
+
 fn decision_of(case: &Case, plan: &RequestPlan) -> Decision {
     let view = ResponseView {
         final_url: &case.inputs.final_url,
-        redirected: case.inputs.redirected,
+        redirected: redirected(&case.inputs),
         status: case.inputs.status,
         fields: &case.inputs.response_fields,
         body: &case.inputs.body,
@@ -371,27 +379,114 @@ fn decide_core(case: &Case, plan: &RequestPlan) -> Decision {
     decision_of(case, plan)
 }
 
+/// The RQP request fields that the harness compares exactly
+/// (`RQP_REQUEST_FIELDS` of `tools/rqp-protocol/check.mjs`).
+const RQP_REQUEST_FIELDS: [&str; 5] = [
+    "rq-version",
+    "rq-capabilities",
+    "if-none-match",
+    "rq-have",
+    "rq-nonce",
+];
+
+/// The combined value of the lines of `name` (ASCII case-insensitive),
+/// joined with `", "`; `None` without a line.
+fn combined(fields: &[FieldLine], name: &str) -> Option<String> {
+    let values: Vec<&str> = fields
+        .iter()
+        .filter(|f| f.is(name))
+        .map(|f| f.value.as_str())
+        .collect();
+    (!values.is_empty()).then(|| values.join(", "))
+}
+
+/// The `Accept` lines list the delta media type (the harness question
+/// "does `Accept` list the delta media type"). The test reads the media
+/// ranges of the combined value and ignores their parameters: it is used
+/// only for the requests without RQP fields, whose expected `Accept` is
+/// `text/html`.
+fn accepts_delta(fields: &[FieldLine]) -> bool {
+    combined(fields, "accept").is_some_and(|value| {
+        value.split(',').any(|range| {
+            range
+                .split(';')
+                .next()
+                .is_some_and(|t| t.trim().eq_ignore_ascii_case(DELTA_MEDIA_TYPE))
+        })
+    })
+}
+
+/// Every difference between the request of `plan` and the expected
+/// request of the fixture.
+///
+/// - A request with RQP fields: the field lines of `plan_request`
+///   (`rivqen_proto::fields::request_fields`, with `accept`) byte for byte
+///   and in order. This is stricter than the harness.
+/// - A request without RQP fields: the core gives no field line, and the
+///   adapter sends the request of the web view. The reference model writes
+///   the line `accept: text/html` for it: an adapter line, not an RQP
+///   field (fixtures README, "Header lines that are not RQP fields are not
+///   shown" in `requestHeaders`). So the comparison is the one of the
+///   harness (`compareClient`): each RQP request field equal (here: absent
+///   on both sides), no other `rq-*` field, and the same answer to "does
+///   `Accept` list the delta media type" (no on both sides).
+fn request_diffs(id: &str, plan: &RequestPlan, want: &[FieldLine], diffs: &mut Vec<String>) {
+    if plan.rqp {
+        let (want, got) = (lines(want), lines(&plan.fields));
+        if want != got {
+            diffs.push(format!(
+                "{id}: request fields: expected {want:?}, got {got:?}"
+            ));
+        }
+        return;
+    }
+    for name in RQP_REQUEST_FIELDS {
+        let (w, g) = (combined(want, name), combined(&plan.fields, name));
+        if w != g {
+            diffs.push(format!("{id}: request {name}: expected {w:?}, got {g:?}"));
+        }
+    }
+    for line in &plan.fields {
+        let name = line.name.to_ascii_lowercase();
+        if name.starts_with("rq-") && !RQP_REQUEST_FIELDS.contains(&name.as_str()) {
+            diffs.push(format!("{id}: request {name}: not an rqp/1 field"));
+        }
+    }
+    if accepts_delta(want) != accepts_delta(&plan.fields) {
+        diffs.push(format!(
+            "{id}: request accept: the delta media type differs"
+        ));
+    }
+}
+
 #[test]
-#[ignore = "T-04: the stub navigation sends no RQP field"]
 fn rqp_fixtures_requests() {
     let mut diffs = Vec::new();
+    let mut exact = 0;
+    let mut without_rqp = 0;
     for case in all_cases() {
         let Some(plan) = plan_of(&case) else {
             // No parsed URL: the adapter sends no RQP field (checked in
             // rqp_fixtures_load_all).
             continue;
         };
-        let want = lines(&case.inputs.request_fields);
-        let got = lines(&plan.fields);
-        // A request without RQP fields keeps only the fields that the
-        // fixture lists; the lines are compared byte for byte, in order.
-        if want != got {
-            diffs.push(format!(
-                "{}: request fields: expected {want:?}, got {got:?}",
-                case.fixture.id
-            ));
+        if plan.rqp {
+            exact += 1;
+        } else {
+            without_rqp += 1;
         }
+        request_diffs(
+            &case.fixture.id,
+            &plan,
+            &case.inputs.request_fields,
+            &mut diffs,
+        );
     }
+    assert_eq!(
+        (exact, without_rqp),
+        (149, 2),
+        "the requests with and without RQP fields"
+    );
     assert!(
         diffs.is_empty(),
         "{} differences:\n{}",
@@ -401,9 +496,9 @@ fn rqp_fixtures_requests() {
 }
 
 #[test]
-#[ignore = "T-04: the stub navigation decides every response as a normal page"]
 fn rqp_fixtures_pass() {
     let mut diffs = Vec::new();
+    let mut compared = 0;
     for case in all_cases() {
         if case.fixture.id == IDN_EXCEPTION {
             continue;
@@ -411,7 +506,9 @@ fn rqp_fixtures_pass() {
         let plan = plan_of(&case).unwrap_or_else(plain_plan);
         let got = decision_of(&case, &plan);
         compare(&case, &got, &mut diffs);
+        compared += 1;
     }
+    assert_eq!(compared, CLIENT_FIXTURES - 1, "every fixture but H-159");
     assert!(
         diffs.is_empty(),
         "{} differences:\n{}",

@@ -23,3 +23,4 @@
 #[cfg(feature = "legacy")]
 pub mod legacy;
 pub mod rqp;
+mod vary;

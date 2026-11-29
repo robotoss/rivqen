@@ -62,13 +62,9 @@ use rivqen_model::http::FieldLine;
 use rivqen_model::safe::Secret;
 use sha2::Sha256;
 
-/// The key of the keyed digests of the `Vary` values of the RQP record
-/// (identity section 1, DL-127, H-147): HMAC-SHA256 with a key of the key
-/// port of the adapter. `Debug` writes no byte of it.
-///
-/// The legacy record has a type of the same form
-/// (`legacy::types::VaryKey`); both give the same digests for the same key
-/// bytes.
+/// The key of the keyed digests of the `Vary` values of the legacy record
+/// and of the RQP record (identity section 1, DL-127, H-147): HMAC-SHA256
+/// with a key of the key port of the adapter. `Debug` writes no byte of it.
 #[derive(Clone)]
 pub struct VaryKey(pub Secret<[u8; 32]>);
 

@@ -21,7 +21,6 @@ use rivqen_cache::key::Partition;
 use rivqen_cache::txn::{CacheTransaction, Epoch, StoredEntry, TxnOp};
 use rivqen_model::http::FieldLine;
 use rivqen_model::ids::{CacheKey, PartitionId};
-use rivqen_model::safe::Secret;
 use rivqen_model::time::{Instant, UnixTime};
 use rivqen_proto_legacy::body::BodyLimits;
 use rivqen_proto_legacy::message::ResultCode;
@@ -76,16 +75,8 @@ pub struct LegacyConfig {
 }
 
 /// The key of the keyed digests of the `Vary` values (identity section 1,
-/// DL-127, H-147): HMAC-SHA256 with a key of the key port of the adapter.
-/// `Debug` writes no byte of it.
-#[derive(Clone)]
-pub struct VaryKey(pub Secret<[u8; 32]>);
-
-impl fmt::Debug for VaryKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("VaryKey(..)")
-    }
-}
+/// DL-127, H-147). The legacy record and the RQP record use the same type.
+pub use crate::vary::VaryKey;
 
 /// What the adapter knows when the web view starts a navigation that the
 /// session may serve.

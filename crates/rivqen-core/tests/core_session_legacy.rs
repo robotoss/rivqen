@@ -527,7 +527,11 @@ fn core_session_generation_second_session_for_a_key_does_not_open() {
         [format!("LoadNormally({URL})"), "SessionClosed".to_owned()]
     );
     assert_eq!(adapter.event(second, Event::WebViewReady), Vec::new());
+    // The facade keeps no handle of a session that did not open (the bound
+    // of the handles counts only sessions).
+    assert!(format!("{:?}", adapter.engine).contains("sessions: 1"));
     adapter.cancel(first);
+    assert!(format!("{:?}", adapter.engine).contains("sessions: 0"));
     let (_, actions) = adapter.open();
     assert!(
         matches!(actions.as_slice(), [Action::CacheLookup(_)]),
@@ -633,4 +637,25 @@ fn core_session_partition_memory_pressure_keeps_the_session() {
     }
     let ready = adapter.event(handle, Event::WebViewReady);
     assert_eq!(documents(&ready), vec![page]);
+}
+
+#[test]
+fn core_session_partition_after_a_delivery_gives_no_second_load() {
+    // FSM-06 only adds a normal load when the web view got nothing.
+    let fixture = fixture("FX-LEG-CL-CS01-Q");
+    let mut adapter = Adapter::new(&fixture);
+    let (handle, _) = adapter.open();
+    adapter.pump();
+    let ready = adapter.event(handle, Event::WebViewReady);
+    assert_eq!(documents(&ready).len(), 1);
+    let stopped = adapter
+        .engine
+        .on_partition_changed(adapter.now(), PARTITION);
+    let (stopped_handle, actions) = &stopped[1];
+    assert_eq!(*stopped_handle, handle);
+    assert!(
+        !actions.iter().any(|a| matches!(a, Action::LoadNormally(_))),
+        "{actions:?}"
+    );
+    assert_eq!(actions.last(), Some(&Action::SessionClosed));
 }

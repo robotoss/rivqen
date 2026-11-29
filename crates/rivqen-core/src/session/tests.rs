@@ -245,6 +245,41 @@ fn core_session_outcome_legacy_codes_map_by_the_source_code() {
 }
 
 #[test]
+fn core_session_bounds_a_closed_rqp_session_keeps_no_handle() {
+    let mut config = EngineConfig::default();
+    config.protocols.rqp_allowlist = vec!["https://shop.example.com".to_owned()];
+    let mut engine = Engine::new(config).unwrap();
+    let (_, actions) = engine.open(
+        now(),
+        OpenRequest::new(
+            "https://shop.example.com/".to_owned(),
+            PARTITION,
+            Secret::new([1; 32]),
+        ),
+    );
+    assert_eq!(actions.last(), Some(&Action::SessionClosed));
+    assert_eq!(engine.sessions.len(), 0);
+}
+
+#[test]
+fn core_session_handle_failure_kinds_keep_their_kind() {
+    use crate::event::HttpFailureKind;
+    use rivqen_session::common::TransportError;
+    let cases = [
+        (HttpFailureKind::Refused, TransportError::Refused),
+        (HttpFailureKind::Connection, TransportError::Connection),
+        (HttpFailureKind::Tls, TransportError::Tls),
+        (HttpFailureKind::Read, TransportError::Read),
+    ];
+    for (kind, want) in cases {
+        assert_eq!(rqp::transport(kind), want);
+    }
+    let id = rivqen_model::ids::RequestId::new(41);
+    assert_eq!(rqp::request_id(rqp::exchange(id)), id);
+    assert_eq!(rqp::exchange(id).0, 41);
+}
+
+#[test]
 fn core_session_bounds_ids_are_new_and_never_zero() {
     let mut sessions = Sessions::new();
     let first = sessions.allocate().unwrap();

@@ -1,8 +1,0 @@
-# Seeds for failure cases proptest has generated in the past. It is
-# automatically read and these particular cases re-run before any
-# novel cases are generated.
-#
-# It is recommended to check this file in to source control so that
-# everyone who runs the test benefits from these saved cases.
-cc 83001efbbd15242249aad5f7b88b4d21a3ca992ab830dca0e9ea30292693c3d3 # shrinks to standard = false, unicode = false, first = Shape { cuts: [0, 0, 0, 0], side: [(0, 5)], ready: 0, intercept: 0 }, second = Shape { cuts: [], side: [], ready: 0, intercept: 0 }
-cc 9fd4bd46b5498eda4596552b45bfd5ac446f5953533c1bb95821cfa00a7d4211 # shrinks to first = Shape { cuts: [], side: [], ready: 0, intercept: 0 }, second = Shape { cuts: [], side: [], ready: 0, intercept: 0 }

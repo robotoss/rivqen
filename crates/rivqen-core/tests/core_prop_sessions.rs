@@ -995,12 +995,12 @@ fn run(settings: Settings, ops: &[Op]) -> Result<Trace, TestCaseError> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(96))]
+    #![proptest_config(ProptestConfig::with_cases(192))]
 
     #[test]
     fn core_prop_any_event_sequence_keeps_the_facade_rules(
         settings in settings(),
-        ops in prop::collection::vec(op(), 0..40),
+        ops in prop::collection::vec(op(), 0..48),
     ) {
         let first = run(settings, &ops)?;
         let second = run(settings, &ops)?;

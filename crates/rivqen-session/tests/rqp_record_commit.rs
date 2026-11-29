@@ -31,9 +31,7 @@ use rivqen_model::ids::{CacheKey, PartitionId};
 use rivqen_model::safe::{PageBytes, Secret};
 use rivqen_model::time::UnixTime;
 use rivqen_proto::types::{Limits, Mode, Policy, SnapshotMeta};
-use rivqen_session::rqp::record::{
-    self, Freshness, RequestValues, VaryKey, WriteBasis, entry_key, remove,
-};
+use rivqen_session::rqp::record::{self, Freshness, RequestValues, VaryKey, WriteBasis, entry_key};
 use rivqen_session::rqp::types::NewSnapshot;
 use rivqen_template::limits::TemplateLimits;
 use rivqen_template::rqp::split_rqp;
@@ -59,7 +57,9 @@ fn vary_key() -> VaryKey {
 }
 
 /// [`record::commit`] with no request values (the tests of the `Vary`
-/// entries call it with values).
+/// entries call it with values), for a basis whose target the navigation
+/// may write (DL-233 L-2: else no transaction, see
+/// `rqp_record_commit_gives_no_transaction_for_another_scoped_target`).
 fn commit(
     basis: &WriteBasis,
     snapshot: &NewSnapshot,
@@ -76,6 +76,20 @@ fn commit(
         &NO_VALUES,
         &vary_key(),
     )
+    .expect("a target that the navigation may write")
+}
+
+/// [`record::remove`] for a basis whose target the navigation may write.
+fn remove(basis: &WriteBasis) -> CacheTransaction {
+    record::remove(basis).expect("a target that the navigation may write")
+}
+
+/// The snapshot as the result of a delta (DL-233 L-5).
+fn from_delta(snapshot: NewSnapshot) -> NewSnapshot {
+    NewSnapshot {
+        from_delta: true,
+        ..snapshot
+    }
 }
 
 fn line(name: &str, value: &str) -> FieldLine {
@@ -114,6 +128,7 @@ fn snapshot_with(
         original: PAGE.as_bytes().to_vec(),
         analysis,
         meta,
+        from_delta: false,
     }
 }
 
@@ -169,11 +184,18 @@ fn replaced(txn: CacheTransaction) -> (EntryMeta, SnapshotBody) {
     }
 }
 
+/// The policy of a commit of `snapshot` with `freshness`. The kind of the
+/// snapshot follows the kind of the freshness (DL-233 L-5): a patched
+/// snapshot for `Freshness::Patched`.
 fn policy_of(snapshot: &NewSnapshot, freshness: Freshness<'_>) -> EntryPolicy {
     let target = snapshot.partition;
+    let snapshot = NewSnapshot {
+        from_delta: matches!(freshness, Freshness::Patched { .. }),
+        ..snapshot.clone()
+    };
     let (meta, _) = replaced(commit(
         &basis_for(target, Expect::Any),
-        snapshot,
+        &snapshot,
         HOST,
         &[],
         freshness,
@@ -450,6 +472,234 @@ fn rqp_record_commit_accepts_u_with_the_same_canonical_url() {
     assert_eq!(meta.key, basis(Expect::Any).key);
 }
 
+/// DL-233 L-2: no transaction (not even a removal) for a target that is
+/// neither the request partition nor `public`; also when the commit would
+/// fail closed for another reason.
+#[test]
+fn rqp_record_commit_gives_no_transaction_for_another_scoped_target() {
+    let other = Partition::Scoped(PartitionId::from_bytes([2; 32]));
+    let basis = basis_for(other, Expect::Any);
+    let theirs = snapshot_with(other, None, None);
+    let base = base_entry(base_policy());
+    let call = |snapshot: &NewSnapshot, host: &str, freshness: Freshness<'_>| {
+        record::commit(
+            &basis,
+            snapshot,
+            host,
+            &[],
+            freshness,
+            &NO_VALUES,
+            &vary_key(),
+        )
+    };
+    assert_eq!(call(&theirs, HOST, response(&[])), None);
+    assert_eq!(
+        call(
+            &from_delta(theirs.clone()),
+            HOST,
+            patched(&base, &[], NOW, NOW)
+        ),
+        None
+    );
+    assert_eq!(call(&theirs, "other.example", response(&[])), None);
+    // A snapshot in the request partition, for the basis of another one.
+    assert_eq!(call(&snapshot(), HOST, response(&[])), None);
+    assert_eq!(record::remove(&basis), None);
+    // The request partition and `public` give a transaction.
+    for target in [Partition::Scoped(me()), Partition::Public] {
+        let basis = basis_for(target, Expect::Any);
+        assert!(record::remove(&basis).is_some());
+        let snapshot = snapshot_with(target, Some(public_policy()), None);
+        assert!(
+            record::commit(
+                &basis,
+                &snapshot,
+                HOST,
+                &[],
+                response(&[]),
+                &NO_VALUES,
+                &vary_key()
+            )
+            .is_some()
+        );
+    }
+}
+
+/// DL-233 L-3: `host` is the host of U, byte for byte (lower case, no
+/// port, no trailing dot); else the removal.
+#[test]
+fn rqp_record_commit_removes_when_host_is_not_the_host_of_u() {
+    let basis = basis(Expect::Any);
+    for host in [
+        "other.example",
+        "SHOP.example",
+        "Shop.Example",
+        "shop.example:443",
+        "shop.example.",
+        "hop.example",
+        "shop.exampl",
+        "shop.example.attacker.net",
+        "example",
+        "",
+        "https://shop.example",
+    ] {
+        let txn = commit(&basis, &snapshot(), host, &[], response(&[]));
+        assert_eq!(
+            txn.op,
+            TxnOp::Remove {
+                partition: basis.target,
+                key: basis.key,
+            },
+            "{host:?}"
+        );
+    }
+    // U with an upper-case host and a port gives the lower-case host.
+    let mut upper = snapshot();
+    upper.url = "https://SHOP.example:443/catalog?id=7#top".to_owned();
+    let (meta, _) = replaced(commit(&basis, &upper, HOST, &[], response(&[])));
+    assert_eq!(meta.host, HOST);
+}
+
+/// DL-233 L-3: the host of U with another port, with `http`, and of an
+/// IPv6 literal (with its brackets).
+#[test]
+fn rqp_record_commit_host_of_u_without_scheme_and_port() {
+    for (text, host, other) in [
+        (
+            "https://shop.example:8443/catalog",
+            "shop.example",
+            "shop.example:8443",
+        ),
+        (
+            "http://shop.example:8080/catalog",
+            "shop.example",
+            "http://shop.example",
+        ),
+        (
+            "https://[2001:DB8::1]:8443/x",
+            "[2001:db8::1]",
+            "2001:db8::1",
+        ),
+        ("https://[::1]/x", "[::1]", "[::1]:443"),
+        ("https://192.0.2.1:8443/x", "192.0.2.1", "192.0.2.1:8443"),
+    ] {
+        let parsed = url(text);
+        let basis = WriteBasis {
+            key: entry_key(Partition::Scoped(me()), &parsed),
+            ..basis(Expect::Any)
+        };
+        let mut snapshot = snapshot();
+        snapshot.url = parsed.binding_url().to_owned();
+        let (meta, _) = replaced(commit(&basis, &snapshot, host, &[], response(&[])));
+        assert_eq!(meta.host, host, "{text}");
+        let txn = commit(&basis, &snapshot, other, &[], response(&[]));
+        assert!(matches!(txn.op, TxnOp::Remove { .. }), "{text} {other}");
+    }
+}
+
+/// A change of a stored base entry.
+type BaseChange = fn(&mut StoredEntry);
+
+/// DL-233 L-5 and CR-2: the kind of the snapshot and the freshness agree,
+/// and the base of a patched snapshot is the RQP entry of U in its own
+/// partition, which is the target or `public`.
+#[test]
+fn rqp_record_commit_removes_when_the_kind_or_the_base_differs() {
+    let removal = |basis: &WriteBasis| TxnOp::Remove {
+        partition: basis.target,
+        key: basis.key,
+    };
+    let mine = basis(Expect::Any);
+    let base = base_entry(base_policy());
+    // A patched snapshot with the freshness of a full document, and a full
+    // document with the freshness of a patched snapshot.
+    let txn = commit(&mine, &from_delta(snapshot()), HOST, &[], response(&[]));
+    assert_eq!(txn.op, removal(&mine));
+    let txn = commit(&mine, &snapshot(), HOST, &[], patched(&base, &[], NOW, NOW));
+    assert_eq!(txn.op, removal(&mine));
+    // The base as it is: a replace.
+    let txn = commit(
+        &mine,
+        &from_delta(snapshot()),
+        HOST,
+        &[],
+        patched(&base, &[], NOW, NOW),
+    );
+    assert!(matches!(txn.op, TxnOp::Replace { .. }));
+
+    // A base that is not an RQP entry, the entry of another URL, the key of
+    // another partition, or an entry of another scoped partition.
+    let changes: [(&str, BaseChange); 5] = [
+        ("legacy", |b| b.meta.protocol = Protocol::Legacy),
+        ("another url", |b| {
+            b.meta.key = entry_key(
+                Partition::Scoped(me()),
+                &url("https://shop.example/catalog?id=8"),
+            );
+        }),
+        ("key of public", |b| {
+            b.meta.key = entry_key(Partition::Public, &url(URL));
+        }),
+        ("another partition, its key", |b| {
+            b.meta.partition = Partition::Scoped(PartitionId::from_bytes([2; 32]));
+            b.meta.key = entry_key(b.meta.partition, &url(URL));
+        }),
+        ("public, the scoped key", |b| {
+            b.meta.partition = Partition::Public;
+        }),
+    ];
+    for (name, change) in changes {
+        let mut edited = base.clone();
+        change(&mut edited);
+        let txn = commit(
+            &mine,
+            &from_delta(snapshot()),
+            HOST,
+            &[],
+            patched(&edited, &[], NOW, NOW),
+        );
+        assert_eq!(txn.op, removal(&mine), "{name}");
+    }
+
+    // A base in `public` for a result in the request partition (a public S
+    // whose delta goes to the request partition, H-65): a replace.
+    let mut public_base = base.clone();
+    public_base.meta.partition = Partition::Public;
+    public_base.meta.key = entry_key(Partition::Public, &url(URL));
+    let txn = commit(
+        &mine,
+        &from_delta(snapshot()),
+        HOST,
+        &[],
+        patched(&public_base, &[], NOW, NOW),
+    );
+    assert!(matches!(txn.op, TxnOp::Replace { .. }));
+    // A scoped base for a result in `public`: never (a scoped S never moves
+    // to `public`, `delta_partition`).
+    let public = basis_for(Partition::Public, Expect::Any);
+    let public_snapshot = from_delta(snapshot_with(
+        Partition::Public,
+        Some(public_policy()),
+        None,
+    ));
+    let txn = commit(
+        &public,
+        &public_snapshot,
+        HOST,
+        &[],
+        patched(&base, &[], NOW, NOW),
+    );
+    assert_eq!(txn.op, removal(&public));
+    let txn = commit(
+        &public,
+        &public_snapshot,
+        HOST,
+        &[],
+        patched(&public_base, &[], NOW, NOW),
+    );
+    assert!(matches!(txn.op, TxnOp::Replace { .. }));
+}
+
 // ---- freshness of a patched snapshot (H-157, DL-231 (d)) ----
 
 /// The stored policy of S: directives, Expires, Date and Age of a full
@@ -543,7 +793,7 @@ fn rqp_record_freshness_patched_keeps_the_directives_and_expires_of_s() {
     ];
     let txn = commit(
         &basis(Expect::Version(base.version)),
-        &snapshot,
+        &from_delta(snapshot),
         HOST,
         &page_fields(),
         patched(&base, &fields, NOW.plus(100), NOW.plus(101)),
@@ -848,7 +1098,13 @@ fn rqp_record_writes_name_the_request_partition() {
         let base = base_entry(base_policy());
         for txn in [
             commit(&basis, &snapshot, HOST, &[], response(&[])),
-            commit(&basis, &snapshot, HOST, &[], patched(&base, &[], NOW, NOW)),
+            commit(
+                &basis,
+                &from_delta(snapshot.clone()),
+                HOST,
+                &[],
+                patched(&base, &[], NOW, NOW),
+            ),
             commit(
                 &basis,
                 &snapshot_with(target, None, None),

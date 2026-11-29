@@ -74,7 +74,8 @@ cache_key = SHA-256(partition ‖ origin ‖ canonical_url ‖ method ‖ vary_v
 | Key | `entry_key`: the protocol `rqp`, the target partition (the request partition or `public`), no `Vary` entry |
 | Names that never count | `accept`, `if-none-match` and every `rq-*` name: `plan_request` sets these fields, they change with the snapshot that the client holds, and F does not depend on them (RQP-08). The legacy names are normal names |
 | Request values | `RequestValues`: the request fields of the navigation that the app or the adapter sets (with `cookie`), then the platform fields |
-| Commit | A full document stores the entries of its response; `Vary: *` gives the removal of the entry of the key. A patched snapshot keeps the entries of S (the `Vary` of the delta is not read); entries of S that do not have the stored form or are not the entries of the request values give the removal |
+| Commit | A full document stores the entries of its response; `Vary: *` gives the removal of the entry of the key. A patched snapshot keeps the entries of S; a `Vary` of the delta that is `*`, or that names a field other than the RQP names that S has no entry for, gives the removal (DL-233 L-1; `Vary: Rq-Nonce` keeps S); entries of S that do not have the stored form or are not the entries of the request values give the removal |
+| Target and host | No transaction for a target that is neither the request partition nor `public`; the removal when `host` is not the host of U (DL-233 L-2, L-3) |
 | Read | `stored_snapshot` gives S only when the stored entries have the stored form and each digest equals the digest of the request values; else `None` (a miss) |
 
 Tests: `crates/rivqen-session/tests/rqp_record_vary.rs` (`rqp_record_vary_*`; one test checks that the RQP entries equal the legacy entries for the same names, values and key bytes).

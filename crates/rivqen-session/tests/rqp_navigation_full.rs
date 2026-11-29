@@ -504,3 +504,38 @@ fn rqp_navigation_full_on_the_fallback_load() {
     assert_eq!(d.outcome, RqpOutcome::Stored);
     assert!(d.snapshot.is_some() && d.stored);
 }
+
+/// DL-233 L-4 (H-67): a final U that is not U of the request is a redirect,
+/// also when the adapter does not say so; the snapshot goes to the request
+/// partition. A final URL with the same U (another form, a fragment) is no
+/// redirect. L-5: the snapshot of a full document is not from a delta.
+#[test]
+fn rqp_navigation_full_final_u_other_than_the_request_u_is_a_redirect() {
+    let (body, fields) = (body(PUBLIC), fields(PUBLIC));
+    let config = public_config();
+    let at = |final_url| ResponseView {
+        final_url,
+        redirected: false,
+        ..view(200, &fields, &body)
+    };
+    for final_url in [
+        "https://shop.example.com/catalog?b=2",
+        "https://shop.example.com/catalog?",
+    ] {
+        let d = run(&config, &at(final_url));
+        assert_eq!(d.outcome, RqpOutcome::Stored, "{final_url}");
+        let new = d.snapshot.unwrap();
+        assert_eq!(new.partition, Partition::Scoped(P), "{final_url}");
+        assert!(!new.from_delta);
+    }
+    for final_url in [URL, "https://SHOP.example.com:443/catalog#frag"] {
+        let new = run(&config, &at(final_url)).snapshot.unwrap();
+        assert_eq!(new.partition, Partition::Public, "{final_url}");
+        assert!(!new.from_delta, "a full document");
+    }
+    // The U of the plan is the input of the comparison.
+    let mut plan = plan_request(&config, &url(URL), P, None, Some(nonce()), false);
+    plan.url = "https://shop.example.com/other".to_owned();
+    let d = decide(&config, &plan, P, None, &view(200, &fields, &body));
+    assert_eq!(d.snapshot.unwrap().partition, Partition::Scoped(P));
+}

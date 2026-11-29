@@ -8,7 +8,8 @@
 //!   when it is patched, and the metric only for `PATCH_CONTENT_REJECTED`.
 //! - A snapshot of a decision is in a partition that the request may write:
 //!   its own partition, or `public` with the setting on and every condition
-//!   of RQP-25 (H-61 to H-65, H-67).
+//!   of RQP-25 (H-61 to H-65, H-67; a final U that is not U of the
+//!   request is a redirect, DL-233 L-4).
 //! - A credentialed exchange is stored only with the consent of H-150.
 //! - A request without RQP fields never leads to a stored, patched or kept
 //!   outcome; a partition change never does either.
@@ -311,6 +312,11 @@ proptest! {
             if new.partition == Partition::Public {
                 prop_assert!(config.public_enabled && input.origin_public);
                 prop_assert!(!input.redirected && input.fields_visible && !set_cookie);
+                // DL-233 L-4: no redirect also means the final U is U of the
+                // request.
+                let final_url = FINAL_URLS.get(input.final_url).copied().unwrap();
+                let final_u = rivqen_url::parse(final_url).map(|u| u.binding_url().to_owned());
+                prop_assert_eq!(final_u.as_deref(), Ok(plan.url.as_str()));
                 prop_assert!(!has_line(&fields, "cache-control", "private"));
                 if d.outcome == RqpOutcome::Patched {
                     prop_assert_eq!(credentials, Credentials::Absent);

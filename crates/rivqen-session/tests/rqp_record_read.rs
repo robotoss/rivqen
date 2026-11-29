@@ -77,6 +77,7 @@ fn commit(
         &NO_VALUES,
         &vary_key(),
     )
+    .expect("a target that the navigation may write")
 }
 
 fn me() -> PartitionId {
@@ -124,6 +125,7 @@ fn snapshot_with(page: &str, partition: Partition, policy: Option<Policy>) -> Ne
         original: page.as_bytes().to_vec(),
         analysis: split_rqp(page.as_bytes(), &TemplateLimits::default()).unwrap(),
         meta: meta_of(page.as_bytes(), policy, limits),
+        from_delta: false,
     }
 }
 
@@ -247,7 +249,10 @@ fn rqp_record_read_round_trip_of_a_patched_snapshot() {
         .unwrap();
 
     let patched_page = PAGE.replace("120.00", "99.00");
-    let patched = snapshot_with(&patched_page, mine(), None);
+    let patched = NewSnapshot {
+        from_delta: true,
+        ..snapshot_with(&patched_page, mine(), None)
+    };
     let basis = basis_of(&mut store, mine(), Expect::Version(base.version));
     applied(
         &mut store,

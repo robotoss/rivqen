@@ -122,7 +122,9 @@ fn all_cases() -> Vec<Case> {
 }
 
 /// The plan of a request that carries no RQP field: the adapter makes it
-/// when the core cannot parse the URL (IDN host, user information).
+/// when the core cannot parse the URL (IDN host, user information). Such a
+/// URL has no U, so `url` is empty: `decide` reads no response of a plan
+/// without RQP fields.
 fn plain_plan() -> RequestPlan {
     RequestPlan {
         fields: Vec::new(),
@@ -131,6 +133,7 @@ fn plain_plan() -> RequestPlan {
         nonce: None,
         if_none_match: None,
         fallback: false,
+        url: String::new(),
     }
 }
 
@@ -156,17 +159,15 @@ fn credentials_of(value: Option<bool>) -> Credentials {
     }
 }
 
-/// H-67 as the reference model reads it (`redirected` of
-/// `tools/rqp-protocol/src/client.mjs`, DL-231 (h)): a redirect when the
-/// context says so or when the final URL is not the URL (the same string).
-fn redirected(inputs: &ClientInputs) -> bool {
-    inputs.redirected || inputs.final_url != inputs.url
-}
-
+/// The response of the fixture as the adapter gives it. `redirected` is
+/// only the flag of the context: `decide` itself counts a final U that is
+/// not U of the request as a redirect (H-67, DL-233 L-4), so the run checks
+/// that rule of the core (the reference model compares the two URL
+/// strings, `redirected` of `tools/rqp-protocol/src/client.mjs`).
 fn decision_of(case: &Case, plan: &RequestPlan) -> Decision {
     let view = ResponseView {
         final_url: &case.inputs.final_url,
-        redirected: redirected(&case.inputs),
+        redirected: case.inputs.redirected,
         status: case.inputs.status,
         fields: &case.inputs.response_fields,
         body: &case.inputs.body,
@@ -402,18 +403,65 @@ fn combined(fields: &[FieldLine], name: &str) -> Option<String> {
 
 /// The `Accept` lines list the delta media type (the harness question
 /// "does `Accept` list the delta media type"). The test reads the media
-/// ranges of the combined value and ignores their parameters: it is used
-/// only for the requests without RQP fields, whose expected `Accept` is
-/// `text/html`.
+/// ranges of the combined value: a range of the delta media type counts
+/// unless a parameter `q` has the weight 0 (`q=0`, `q=0.0`, `q=0.00`,
+/// `q=0.000`, ASCII case-insensitive name; RFC 9110 section 12.4.2: "not
+/// acceptable"). It is used only for the requests without RQP fields,
+/// whose expected `Accept` is `text/html`.
 fn accepts_delta(fields: &[FieldLine]) -> bool {
     combined(fields, "accept").is_some_and(|value| {
         value.split(',').any(|range| {
-            range
-                .split(';')
+            let mut parts = range.split(';');
+            parts
                 .next()
                 .is_some_and(|t| t.trim().eq_ignore_ascii_case(DELTA_MEDIA_TYPE))
+                && !parts.any(is_zero_weight)
         })
     })
+}
+
+/// A media range parameter `q` with the weight 0 (RFC 9110 section
+/// 12.4.2: `"0" [ "." 0*3("0") ]`).
+fn is_zero_weight(parameter: &str) -> bool {
+    let Some((name, value)) = parameter.split_once('=') else {
+        return false;
+    };
+    let value = value.trim();
+    name.trim().eq_ignore_ascii_case("q")
+        && value.strip_prefix('0').is_some_and(|rest| {
+            rest.is_empty()
+                || rest
+                    .strip_prefix('.')
+                    .is_some_and(|zeros| zeros.len() <= 3 && zeros.bytes().all(|b| b == b'0'))
+        })
+}
+
+#[test]
+fn rqp_fixtures_accept_with_weight_0_is_not_acceptable() {
+    let accept = |value: &str| [FieldLine::new("Accept", value)];
+    for value in [
+        "application/vnd.rivqen.delta+json",
+        "text/html, application/vnd.rivqen.delta+json",
+        "Application/Vnd.Rivqen.Delta+Json;q=0.5",
+        "application/vnd.rivqen.delta+json;q=0.001",
+        "application/vnd.rivqen.delta+json; q=1",
+        "application/vnd.rivqen.delta+json;q=0.0000",
+        "application/vnd.rivqen.delta+json;x=0",
+    ] {
+        assert!(accepts_delta(&accept(value)), "{value}");
+    }
+    for value in [
+        "text/html",
+        "application/vnd.rivqen.delta+json;q=0",
+        "application/vnd.rivqen.delta+json;q=0.",
+        "application/vnd.rivqen.delta+json;q=0.0",
+        "application/vnd.rivqen.delta+json;q=0.00",
+        "application/vnd.rivqen.delta+json; Q=0.000",
+        "text/html, application/vnd.rivqen.delta+json;level=1;q=0",
+    ] {
+        assert!(!accepts_delta(&accept(value)), "{value}");
+    }
+    assert!(!accepts_delta(&[]));
 }
 
 /// Every difference between the request of `plan` and the expected

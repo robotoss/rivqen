@@ -8,10 +8,14 @@
 //!   only when `Decision::stored` is true, with `Freshness::Response` or
 //!   `Freshness::Patched` (the base is the stored entry of S).
 //! - A `304` that confirmed S: the refresh of S (`Freshness::NotModified`)
-//!   when the store rules allow the `304` (`no-store`, `Vary: *`, the
-//!   consent of H-150), else the removal of S (fail closed). For S in
-//!   `public`, only a `304` that meets the conditions of RQP-25 writes
-//!   (DL-040 I-3): another `304` writes nothing, and S stays as it is.
+//!   when the store rules allow the `304`. A `304` with `no-store` (its own
+//!   `Cache-Control`, or the stored one of S when it has none) or `Vary: *`
+//!   gives the removal of S (fail closed: the server no longer allows the
+//!   store). A credentialed `304` without the consent of H-150 writes
+//!   nothing: S keeps the metadata of the exchange that stored it, and a
+//!   `304` has no content that could need a consent. For S in `public`,
+//!   only a `304` that meets the conditions of RQP-25 writes (DL-040 I-3):
+//!   another `304` writes nothing, and S stays as it is.
 //! - Every other decision writes nothing.
 //!
 //! Every write names the request partition and the epochs of the opening
@@ -23,7 +27,7 @@
 use rivqen_cache::header::{CacheControl, Vary, parse_cache_control, parse_vary};
 use rivqen_cache::key::{Partition, Protocol};
 use rivqen_cache::partition::{StoreFacts, store_partition};
-use rivqen_cache::policy::{StoreDecision, StoreInput, store_decision};
+use rivqen_cache::policy::{SkipReason, StoreDecision, StoreInput, store_decision};
 use rivqen_cache::txn::{CacheTransaction, Expect};
 use rivqen_model::http::FieldLine;
 use rivqen_model::time::UnixTime;
@@ -163,8 +167,12 @@ fn refresh(
         site_epoch: opening.site_epoch,
         expect: Expect::Version(base.version),
     };
-    if !refresh_stored(config, head, &s.stored_cache_control) {
-        return record::remove(&basis);
+    match refresh_decision(config, head, &s.stored_cache_control) {
+        StoreDecision::Store => {}
+        StoreDecision::Skip(SkipReason::NoStore | SkipReason::VaryAny) => {
+            return record::remove(&basis);
+        }
+        StoreDecision::Skip(_) => return None,
     }
     let snapshot = NewSnapshot {
         partition: s.partition,
@@ -241,7 +249,11 @@ fn public_refresh_allowed(
 /// `record::commit` against the entries of S); the credentials and the
 /// `Set-Cookie` of the `304` exchange (a hidden field set counts as a
 /// `Set-Cookie`, H-64).
-fn refresh_stored(config: &RqpEngineConfig, head: &RqpResponseHead, stored: &CacheControl) -> bool {
+fn refresh_decision(
+    config: &RqpEngineConfig,
+    head: &RqpResponseHead,
+    stored: &CacheControl,
+) -> StoreDecision {
     let fields = head.fields.as_slice();
     let response = if fields.iter().any(|line| line.is("cache-control")) {
         parse_cache_control(fields)
@@ -262,7 +274,7 @@ fn refresh_stored(config: &RqpEngineConfig, head: &RqpResponseHead, stored: &Cac
         authenticated_cache: config.navigation.authenticated_cache,
         protocol: Protocol::Rqp,
     };
-    store_decision(&input) == StoreDecision::Store
+    store_decision(&input)
 }
 
 /// The host of `url`: its serialized origin without the scheme and the

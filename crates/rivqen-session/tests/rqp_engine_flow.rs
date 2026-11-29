@@ -373,7 +373,7 @@ fn rqp_engine_response_full_document_shows_f() {
     assert_eq!(shown(&effects), Some(body.as_slice()), "F as it arrived");
     closed_with(&effects, RqpOutcome::Stored, None);
     assert!(!effects.contains(&RqpEffect::LoadUrl));
-    assert!(sends(&effects).is_empty());
+    assert_eq!(sends(&effects).len(), 0);
 }
 
 #[test]
@@ -450,7 +450,7 @@ fn rqp_engine_response_body_over_the_document_limit_loads_normally() {
                     RqpEffect::Closed,
                 ]
             );
-            assert!(writes(&effects).is_empty());
+            assert_eq!(writes(&effects).len(), 0);
         }
     }
 }
@@ -504,7 +504,7 @@ fn rqp_engine_response_normal_page_and_invalid_manifest_load_normally() {
         let effects = respond(&mut engine, id, 1, 0, 200, &fields, &body);
         assert!(effects.contains(&RqpEffect::LoadUrl), "{effects:?}");
         assert!(shown(&effects).is_none());
-        assert!(writes(&effects).is_empty());
+        assert_eq!(writes(&effects).len(), 0);
         closed_with(&effects, result.0, result.1);
     }
 }
@@ -551,7 +551,7 @@ fn rqp_engine_response_rejected_delta_does_one_fallback_load() {
     // A delta on the fallback load: `PATCH_INVALID`, a web view load, no
     // third send.
     let effects = respond(&mut engine, id, 400, 1, 200, &delta_fields, &delta_body);
-    assert!(sends(&effects).is_empty());
+    assert_eq!(sends(&effects).len(), 0);
     assert_eq!(
         effects[1..],
         [
@@ -670,7 +670,7 @@ fn rqp_engine_cache_no_write_when_the_store_rules_refuse() {
     let effects = respond(&mut engine, id, 1, 0, 200, &no_store, &body(STORED));
     closed_with(&effects, RqpOutcome::Stored, None);
     assert!(shown(&effects).is_some());
-    assert!(writes(&effects).is_empty());
+    assert_eq!(writes(&effects).len(), 0);
 }
 
 #[test]
@@ -780,6 +780,27 @@ fn rqp_engine_cache_304_that_the_store_rules_refuse_removes_s() {
 }
 
 #[test]
+fn rqp_engine_cache_credentialed_304_without_consent_writes_nothing() {
+    let s = scoped(NOT_MODIFIED);
+    let answer = lookup(Some(entry_of(&s, &[])), None);
+    let (mut engine, id, _) = sent(config(), Some(nonce()), answer);
+    let input = RqpInput::ResponseHead(Box::new(RqpResponseHead {
+        exchange: ExchangeId(0),
+        status: 304,
+        fields: confirm(NOT_MODIFIED),
+        final_url: URL.to_owned(),
+        redirected: false,
+        fields_visible: true,
+        credentials: Credentials::Unknown,
+    }));
+    engine.handle(at(1), id, input);
+    let effects = engine.handle(at(1), id, end(0));
+    assert_eq!(shown(&effects), Some(s.original.as_slice()));
+    closed_with(&effects, RqpOutcome::NotModified, None);
+    assert_eq!(writes(&effects).len(), 0, "S stays as it is");
+}
+
+#[test]
 fn rqp_engine_cache_304_on_a_public_s_writes_only_under_rqp25() {
     let shared = snapshot(PUBLIC_304, Partition::Public);
     let etag = format!("\"{}\"", shared.meta.page_revision);
@@ -831,7 +852,7 @@ fn rqp_engine_cache_304_on_a_public_s_after_a_redirect_writes_nothing() {
     engine.handle(at(1), id, input);
     let effects = engine.handle(at(1), id, end(0));
     closed_with(&effects, RqpOutcome::NotModified, None);
-    assert!(writes(&effects).is_empty());
+    assert_eq!(writes(&effects).len(), 0);
 }
 
 // --- deadlines ------------------------------------------------------------
@@ -1074,7 +1095,7 @@ fn rqp_engine_partition_changed_stops_every_session_of_the_partition() {
         respond(&mut engine, c, 2, 0, 200, &fields(STORED), &body(STORED)),
         []
     );
-    assert!(engine.partition_changed(at(3), P).is_empty());
+    assert_eq!(engine.partition_changed(at(3), P), []);
     // The session of Q goes on.
     let effects = engine.handle(at(2), b, lookup(None, None));
     assert_eq!(sends(&effects).len(), 1);

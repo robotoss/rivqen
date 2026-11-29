@@ -156,7 +156,12 @@ mod debug_texts {
             ),
             (Input::GetDiff, "GetDiff"),
             (Input::PageFinished, "PageFinished"),
-            (Input::Refresh, "Refresh"),
+            (
+                Input::Refresh {
+                    network_valid: true,
+                },
+                "Refresh { network_valid: true }",
+            ),
             (Input::Destroy, "Destroy"),
             (Input::Tick, "Tick"),
         ];

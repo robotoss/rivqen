@@ -57,6 +57,15 @@
 //!   inputs; RFC 9111 section 4.3.4 updates the stored fields of a
 //!   revalidated response with the fields of the response, so the age of
 //!   the patched snapshot counts from the delta.
+//! - [`Freshness::NotModified`] (S after a `304` that confirmed it, DL-233
+//!   CR-1; RFC 9111 section 4.3.4): the `Cache-Control` directives of the
+//!   `304` when it has a `Cache-Control` field line, else the stored
+//!   directives of S; the `Expires` of the `304` when it has an `Expires`
+//!   field line, else the stored `Expires` of S; `Date` and `Age` of the
+//!   `304` (with the rule of [`rivqen_cache::policy::from_response_fields`]);
+//!   the request time and the response time of the `304`. The entry keeps
+//!   its page, its page fields, its `Vary` entries and its snapshot values:
+//!   a `304` has no content.
 //!
 //! # Fail closed
 //!
@@ -78,11 +87,17 @@
 //! - for [`Freshness::Patched`], the base entry S is not an RQP entry, its
 //!   key is not [`entry_key`] of its partition and U, or its partition is
 //!   neither the target nor `public` (DL-233 L-5);
+//! - for [`Freshness::NotModified`], the snapshot is a patched snapshot, or
+//!   the base entry S is not the entry of the basis: not an RQP entry, not
+//!   in the target partition (a `304` never moves S), not under the key of
+//!   the basis, another host, a precondition other than the version of S,
+//!   or a page or snapshot values other than the ones of the snapshot;
 //! - the full document has `Vary: *`;
-//! - for [`Freshness::Patched`], the `Vary` of the delta is `*` or names a
-//!   field, other than the RQP names below, that S has no entry for
-//!   (DL-233 L-1), or the `Vary` entries of S do not have the stored form
-//!   or are not the entries of the request values.
+//! - for [`Freshness::Patched`] and [`Freshness::NotModified`], the `Vary`
+//!   of the delta or of the `304` is `*` or names a field, other than the
+//!   RQP names below, that S has no entry for (DL-233 L-1), or the `Vary`
+//!   entries of S do not have the stored form or are not the entries of the
+//!   request values.
 //!
 //! # Resource limits
 //!
@@ -241,6 +256,20 @@ pub enum Freshness<'a> {
         /// When the delta response head arrived.
         response_time: UnixTime,
     },
+    /// The stored snapshot S after a `304` that confirmed it (DL-233 CR-1;
+    /// RFC 9111 section 4.3.4): the entry keeps its content; its policy
+    /// takes `Date`, `Age` and the times of the `304`, and its
+    /// `Cache-Control` and `Expires` when the `304` has these fields.
+    NotModified {
+        /// The stored entry of S (the entry that the `304` confirmed).
+        base: &'a StoredEntry,
+        /// The field lines of the `304`.
+        fields: &'a [FieldLine],
+        /// When the conditional request was sent.
+        request_time: UnixTime,
+        /// When the `304` arrived.
+        response_time: UnixTime,
+    },
 }
 
 impl core::fmt::Debug for Freshness<'_> {
@@ -255,6 +284,11 @@ impl core::fmt::Debug for Freshness<'_> {
                 .field("base", &base.version)
                 .field("fields", &fields.len())
                 .finish_non_exhaustive(),
+            Self::NotModified { base, fields, .. } => f
+                .debug_struct("NotModified")
+                .field("base", &base.version)
+                .field("fields", &fields.len())
+                .finish_non_exhaustive(),
         }
     }
 }
@@ -264,7 +298,9 @@ impl core::fmt::Debug for Freshness<'_> {
 /// in `Validators::rqp`, the policy of `freshness` and the `Vary` entries
 /// (module documentation): of the full document fields with `values` and
 /// `key` ([`Freshness::Response`]), or of the base entry S
-/// ([`Freshness::Patched`]).
+/// ([`Freshness::Patched`], [`Freshness::NotModified`]). For
+/// [`Freshness::NotModified`] the page fields are the stored page fields of
+/// S, and `page_fields` is not read.
 ///
 /// `None` (no transaction) when the target of `basis` is neither the
 /// request partition nor `public` (DL-233 L-2): the navigation never writes
@@ -307,11 +343,15 @@ pub fn commit(
         stored_at: policy.response_time,
         last_used_at: policy.response_time,
     };
+    let fields = match freshness {
+        Freshness::NotModified { base, .. } => base.body.fields.clone(),
+        Freshness::Response { .. } | Freshness::Patched { .. } => page_fields.to_vec(),
+    };
     let body = SnapshotBody {
         page: PageBytes::new(snapshot.original.clone()),
         template: None,
         data: Vec::new(),
-        fields: page_fields.to_vec(),
+        fields,
     };
     Some(CacheTransaction {
         op: TxnOp::Replace {
@@ -384,7 +424,7 @@ fn writable(
         && partition_allowed(basis.target, &snapshot.meta)
         && entry_key(basis.target, &url) == basis.key
         && is_host_of(host, &url)
-        && kind_matches(basis, snapshot, freshness, &url)
+        && kind_matches(basis, snapshot, host, freshness, &url)
 }
 
 /// DL-233 L-3: `host` is the host of `url`, byte for byte: the serialized
@@ -418,10 +458,15 @@ fn is_host_of(host: &str, url: &ParsedUrl) -> bool {
 /// [`Freshness::Patched`] only for a patched snapshot whose base S is an
 /// RQP entry with the key of U (`url`) in its own partition, and that
 /// partition is the target or `public` (a delta on a scoped S never moves
-/// to `public`, `delta_partition`).
+/// to `public`, `delta_partition`). DL-233 CR-1:
+/// [`Freshness::NotModified`] only for a snapshot that is S itself (its
+/// page and its snapshot values), whose base is the RQP entry of the basis
+/// (the target partition, the key, the host and the version of the
+/// precondition).
 fn kind_matches(
     basis: &WriteBasis,
     snapshot: &NewSnapshot,
+    host: &str,
     freshness: Freshness<'_>,
     url: &ParsedUrl,
 ) -> bool {
@@ -434,6 +479,17 @@ fn kind_matches(
                 && (stored.partition == basis.target || stored.partition == Partition::Public)
                 && stored.key == entry_key(stored.partition, url)
         }
+        Freshness::NotModified { base, .. } => {
+            let stored = &base.meta;
+            !snapshot.from_delta
+                && stored.protocol == Protocol::Rqp
+                && stored.partition == basis.target
+                && stored.key == basis.key
+                && stored.host == host
+                && basis.expect == Expect::Version(base.version)
+                && stored.validators.rqp.as_ref() == Some(&snapshot.meta)
+                && base.body.page.as_slice() == snapshot.original.as_slice()
+        }
     }
 }
 
@@ -444,9 +500,10 @@ fn is_rqp_request_name(name: &str) -> bool {
 }
 
 /// The `Vary` entries of a commit, or `None` (fail closed): `Vary: *` of a
-/// full document; for a patched snapshot, a `Vary` of the delta that
-/// [`delta_vary_allowed`] refuses, or entries of S that do not have the
-/// stored form or are not the entries of `values`.
+/// full document; for a patched snapshot or S after a `304`, a `Vary` of
+/// the delta or of the `304` that [`delta_vary_allowed`] refuses, or
+/// entries of S that do not have the stored form or are not the entries of
+/// `values`.
 fn vary_of(
     freshness: Freshness<'_>,
     values: &RequestValues<'_>,
@@ -456,7 +513,7 @@ fn vary_of(
         Freshness::Response { fields, .. } => {
             vary::vary_entries(fields, values, &key.0, is_rqp_request_name)
         }
-        Freshness::Patched { base, fields, .. } => {
+        Freshness::Patched { base, fields, .. } | Freshness::NotModified { base, fields, .. } => {
             let stored = &base.meta.vary;
             (delta_vary_allowed(fields, stored)
                 && vary::stored_form(stored, is_rqp_request_name)
@@ -508,12 +565,41 @@ fn policy_of(freshness: Freshness<'_>, meta: &SnapshotMeta) -> EntryPolicy {
             expires: base.meta.policy.expires,
             ..from_response_fields(fields, request_time, response_time)
         },
+        Freshness::NotModified {
+            base,
+            fields,
+            request_time,
+            response_time,
+        } => {
+            let update = from_response_fields(fields, request_time, response_time);
+            let stored = &base.meta.policy;
+            EntryPolicy {
+                cache_control: if has_line(fields, "cache-control") {
+                    update.cache_control
+                } else {
+                    stored.cache_control
+                },
+                expires: if has_line(fields, "expires") {
+                    update.expires
+                } else {
+                    stored.expires
+                },
+                ..update
+            }
+        }
     };
     EntryPolicy {
         ttl_seconds: Some(ttl_of(meta)),
         offline: offline_of(meta),
         ..policy
     }
+}
+
+/// True when `fields` has a line of the lower-case `name` (ASCII
+/// case-insensitive; RFC 9111 section 4.3.4 updates only the fields that
+/// the `304` has).
+fn has_line(fields: &[FieldLine], name: &str) -> bool {
+    fields.iter().any(|line| line.is(name))
 }
 
 /// Checks 1 to 5 of [`stored_snapshot`]: the form of the entry, the `Vary`

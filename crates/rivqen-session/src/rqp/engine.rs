@@ -31,8 +31,41 @@
 //! [`Deadlines`]; the engine gives [`RqpEffect::ScheduleTimer`] for it, and
 //! a [`RqpInput::Tick`] at or after the deadline ends the wait as a
 //! transport failure of that exchange.
+//!
+//! # Effects of a session (session FSM section 6)
+//!
+//! - The lookup answer: `Send` of the request (also for a fresh S,
+//!   DL-234 (b)) and `ScheduleTimer` of its head deadline.
+//! - The first head of the current exchange: `ScheduleTimer` of its total
+//!   deadline. An input of another exchange gives no effect.
+//! - The end of the body: `Show` or `LoadUrl`, then at most one `Cache`,
+//!   `Metric` when the decision counts, `Result`, `Closed`. A delta that
+//!   fails on the request gives `Metric` (when it counts), `Result` of the
+//!   rejected delta, then `Send` of the fallback load and its deadline.
+//! - A failure (transport, deadline, the document limit): `LoadUrl`,
+//!   `Result` with the code, `Closed`. A stop (a partition change, a later
+//!   lookup with other epochs, DL-229 (a)): `LoadUrl` when nothing was
+//!   shown, `Result` with `AUTH_PARTITION_CHANGED`, `Closed`, no write.
+//! - `Destroy`: `Result` (outcome `Normal`, no code) when the session gave
+//!   none, then `Closed`.
+//!
+//! The last `Result` before `Closed` is the result of the navigation.
+//!
+//! # Bounds
+//!
+//! At most `max_sessions` open sessions; a closed session is dropped at
+//! once. A session holds its URL, its platform fields, the entry of S and
+//! S (each at most the size that the store gives), the head of its current
+//! exchange and its body, at most `max_document_bytes` (the check is before
+//! the copy, with checked arithmetic). At most two exchanges per session.
+//! Every walk is over a `BTreeMap` in id order, so the effects are
+//! deterministic.
+
+mod session;
+mod write;
 
 use core::fmt;
+use std::collections::BTreeMap;
 
 use rivqen_cache::key::Partition;
 use rivqen_cache::partition::Credentials;
@@ -44,9 +77,11 @@ use rivqen_model::time::Instant;
 use rivqen_proto::types::Nonce;
 use rivqen_url::ParsedUrl;
 
-use super::record::VaryKey;
+use super::navigation::plan_request;
+use super::record::{VaryKey, entry_key};
 use super::types::{RqpConfig, RqpOutcome};
 use crate::common::{Deadlines, ExchangeId, Now, SessionId, TransportError};
+use session::{Fate, NewSession, Session};
 
 /// The configuration of the RQP engine of one app.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -312,13 +347,19 @@ impl fmt::Debug for RqpEffect {
 pub struct RqpEngine {
     config: RqpEngineConfig,
     next_id: u64,
+    /// The open sessions, in id order (the walks are deterministic).
+    sessions: BTreeMap<SessionId, Session>,
 }
 
 impl RqpEngine {
     /// An engine with no session.
     #[must_use]
     pub const fn new(config: RqpEngineConfig) -> Self {
-        Self { config, next_id: 0 }
+        Self {
+            config,
+            next_id: 0,
+            sessions: BTreeMap::new(),
+        }
     }
 
     /// The configuration.
@@ -331,34 +372,79 @@ impl RqpEngine {
     /// the session does not open; then the effects end with
     /// [`RqpEffect::Closed`].
     ///
-    /// Stub (contract): no session opens; the web view loads normally.
+    /// No session opens (the effects are [`RqpEffect::LoadUrl`] and
+    /// [`RqpEffect::Closed`], no lookup) when `plan_request` would send no
+    /// RQP field to the URL (the allowlist, the scheme of the build),
+    /// when the engine has `max_sessions` open sessions, or when the ids
+    /// are used up. Else the one effect is [`RqpEffect::Lookup`] of the
+    /// request key and, with `public_enabled`, of the `public` key.
     pub fn open(&mut self, now: Now, open: RqpOpen) -> (SessionId, Vec<RqpEffect>) {
-        let _ = (now, open);
+        let _ = now; // the open reads no time; the send takes the time of its call
         let id = SessionId(self.next_id);
-        self.next_id = self.next_id.saturating_add(1);
-        (id, vec![RqpEffect::LoadUrl, RqpEffect::Closed])
+        // Ids are never used again: the last id opens no session.
+        let Some(next) = self.next_id.checked_add(1) else {
+            return (id, vec![RqpEffect::LoadUrl, RqpEffect::Closed]);
+        };
+        self.next_id = next;
+        let navigation = &self.config.navigation;
+        let rqp = plan_request(navigation, &open.url, open.partition, None, None, false).rqp;
+        if !rqp || self.sessions.len() >= self.config.max_sessions {
+            return (id, vec![RqpEffect::LoadUrl, RqpEffect::Closed]);
+        }
+        let request = Partition::Scoped(open.partition);
+        let public_asked = navigation.public_enabled;
+        let lookup = RqpEffect::Lookup {
+            request: (request, entry_key(request, &open.url)),
+            public: public_asked
+                .then(|| (Partition::Public, entry_key(Partition::Public, &open.url))),
+        };
+        let session = Session::new(NewSession {
+            url: open.url,
+            partition: open.partition,
+            nonce: open.nonce,
+            platform_fields: open.platform_fields,
+            vary_key: open.vary_key,
+            public_asked,
+        });
+        self.sessions.insert(id, session);
+        (id, vec![lookup])
     }
 
     /// One input of the session `session`. An input of a closed or unknown
     /// session gives no effect.
-    ///
-    /// Stub (contract): no effect.
     pub fn handle(&mut self, now: Now, session: SessionId, input: RqpInput) -> Vec<RqpEffect> {
-        let _ = (now, session, input);
-        Vec::new()
+        let Some(state) = self.sessions.get_mut(&session) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if state.handle(&self.config, now, input, &mut out) == Fate::Ends {
+            self.sessions.remove(&session);
+        }
+        out
     }
 
     /// The account of `partition` changed (cache identity rule 4): every
     /// session of the partition stops (`AUTH_PARTITION_CHANGED`, a web view
-    /// load) and closes. Gives the effects per session.
-    ///
-    /// Stub (contract): no session is open.
+    /// load) and closes. Gives the effects per session, in id order.
     pub fn partition_changed(
         &mut self,
         now: Now,
         partition: PartitionId,
     ) -> Vec<(SessionId, Vec<RqpEffect>)> {
-        let _ = (now, partition);
-        Vec::new()
+        let _ = now; // the stop reads no time
+        let mut stopped = Vec::new();
+        for (id, session) in &mut self.sessions {
+            if session.partition != partition {
+                continue;
+            }
+            let mut effects = Vec::new();
+            // A stop always ends the session.
+            let _fate = session.stop(ErrorCode::AuthPartitionChanged, &mut effects);
+            stopped.push((*id, effects));
+        }
+        for (id, _) in &stopped {
+            self.sessions.remove(id);
+        }
+        stopped
     }
 }

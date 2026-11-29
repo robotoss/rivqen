@@ -279,3 +279,38 @@ fn rqp_navigation_request_debug_has_no_field_value() {
         assert!(!text.contains(&secret), "{text}");
     }
 }
+
+/// DL-233 L-4: the plan keeps U of the request URL (without the
+/// fragment), also for a request without RQP fields and for the fallback
+/// load; `Debug` does not write it.
+#[test]
+fn rqp_navigation_request_plan_keeps_u_of_the_request() {
+    let config = config();
+    let s = snapshot("FX-RQ-C32-NONCE-ACCEPTED", Partition::Scoped(P));
+    for (text, u) in [
+        (URL, URL),
+        (
+            "https://SHOP.example.com:443/catalog?b=2#frag",
+            "https://shop.example.com/catalog?b=2",
+        ),
+        ("https://pay.example.net/a#f", "https://pay.example.net/a"),
+        (
+            "http://shop.example.com/catalog",
+            "http://shop.example.com/catalog",
+        ),
+    ] {
+        for fallback in [false, true] {
+            let plan = plan_request(&config, &url(text), P, Some(&s), Some(nonce()), fallback);
+            assert_eq!(plan.url, u, "{text} {fallback}");
+            assert!(!format!("{plan:?}").contains("example"), "{text}");
+        }
+    }
+    // A snapshot that breaks its invariant gives a request without RQP
+    // fields, with U.
+    let mut broken = s;
+    let block = broken.meta.blocks.first().cloned().unwrap();
+    broken.meta.blocks = vec![block; 257];
+    let plan = plan(Some(&broken), Some(nonce()), false);
+    assert!(!plan.rqp);
+    assert_eq!(plan.url, URL);
+}

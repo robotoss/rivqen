@@ -159,17 +159,15 @@ fn credentials_of(value: Option<bool>) -> Credentials {
     }
 }
 
-/// H-67 as the reference model reads it (`redirected` of
-/// `tools/rqp-protocol/src/client.mjs`, DL-231 (h)): a redirect when the
-/// context says so or when the final URL is not the URL (the same string).
-fn redirected(inputs: &ClientInputs) -> bool {
-    inputs.redirected || inputs.final_url != inputs.url
-}
-
+/// The response of the fixture as the adapter gives it. `redirected` is
+/// only the flag of the context: `decide` itself counts a final U that is
+/// not U of the request as a redirect (H-67, DL-233 L-4), so the run checks
+/// that rule of the core (the reference model compares the two URL
+/// strings, `redirected` of `tools/rqp-protocol/src/client.mjs`).
 fn decision_of(case: &Case, plan: &RequestPlan) -> Decision {
     let view = ResponseView {
         final_url: &case.inputs.final_url,
-        redirected: redirected(&case.inputs),
+        redirected: case.inputs.redirected,
         status: case.inputs.status,
         fields: &case.inputs.response_fields,
         body: &case.inputs.body,

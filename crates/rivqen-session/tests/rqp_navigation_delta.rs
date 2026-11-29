@@ -545,3 +545,27 @@ fn rqp_navigation_delta_scoped_snapshot_never_moves_to_public() {
     let d = run(&public_config(), &c, |v| v);
     assert_eq!(d.snapshot.unwrap().partition, Partition::Scoped(P));
 }
+
+/// DL-233 L-4 (H-67) and L-5: the result of a delta says that it is one;
+/// a final U that is not U of the plan is a redirect, so the result goes to
+/// the request partition.
+#[test]
+fn rqp_navigation_delta_final_u_other_than_the_plan_u_is_a_redirect() {
+    let (c, config) = public_case();
+    let new = run(&config, &c, |v| v).snapshot.unwrap();
+    assert!(new.from_delta);
+    assert_eq!(new.partition, Partition::Public);
+    let mut plan = c.plan.clone();
+    plan.url = "https://shop.example.com/catalog?b=2".to_owned();
+    let d = decide(
+        &config,
+        &plan,
+        P,
+        Some(&c.s),
+        &view(200, &c.fields, &c.body),
+    );
+    assert_eq!(d.outcome, RqpOutcome::Patched);
+    let new = d.snapshot.unwrap();
+    assert!(new.from_delta);
+    assert_eq!(new.partition, Partition::Scoped(P));
+}

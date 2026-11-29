@@ -47,14 +47,13 @@
 //!
 //! # Freshness inputs of a commit
 //!
-//! The policy of a commit comes from the response fields with the parsers
-//! of `rivqen-cache`: `Cache-Control` ([`parse_cache_control`]), `Age`
-//! ([`parse_age`]), `Expires` and `Date` ([`parse_http_date`]). For
-//! `Expires` and `Date`, every line of the name must give the same valid
-//! date; else `Expires` is not valid (already expired, RFC 9111 section
-//! 5.3) and the `Date` is absent (RFC 9111 section 4.2.1: two values make
-//! the response stale). Legacy mode has no manifest: no `ttl_seconds`, no
-//! `offline`.
+//! The policy of a commit comes from the response fields with
+//! [`from_response_fields`] of `rivqen-cache`: `Cache-Control`, `Age`,
+//! `Expires` and `Date`. For `Expires` and `Date`, every line of the name
+//! must give the same valid date; else `Expires` is not valid (already
+//! expired, RFC 9111 section 5.3) and the `Date` is absent (RFC 9111
+//! section 4.2.1: two values make the response stale). Legacy mode has no
+//! manifest: no `ttl_seconds`, no `offline`.
 //!
 //! `Debug` of the types of this module writes no URL, field value, digest,
 //! key byte or page byte: only versions, counts and lengths.
@@ -64,9 +63,9 @@ use core::fmt;
 
 use hmac::digest::Key;
 use hmac::{Hmac, KeyInit, Mac};
-use rivqen_cache::header::{Vary, parse_age, parse_cache_control, parse_http_date, parse_vary};
+use rivqen_cache::header::{Vary, parse_vary};
 use rivqen_cache::key::{KeyParts, Partition, Protocol, VaryDigest, VaryEntry, cache_key};
-use rivqen_cache::policy::{EntryPolicy, Expires};
+use rivqen_cache::policy::from_response_fields;
 use rivqen_cache::txn::{
     CacheTransaction, EntryMeta, EntryVersion, Epoch, Expect, Preconditions, SnapshotBody,
     StoredEntry, TxnOp, Validators, Writer,
@@ -416,7 +415,11 @@ pub fn commit(basis: &WriteBasis, record: &NewRecord<'_>) -> CacheTransaction {
             template_tag: Some(record.template_tag.as_str().to_owned()),
             rqp: None,
         },
-        policy: policy_of(record),
+        policy: from_response_fields(
+            record.response_fields,
+            record.request_time,
+            record.response_time,
+        ),
         stored_at: record.response_time,
         last_used_at: record.response_time,
     };
@@ -623,46 +626,4 @@ fn new_mac(key: &VaryKey) -> HmacSha256 {
 /// bits, so the fallback is never used.
 fn len_prefix(n: usize) -> [u8; 8] {
     u64::try_from(n).unwrap_or(u64::MAX).to_be_bytes()
-}
-
-/// The date of every line of `name`: absent without a line; not valid when
-/// a line is not a valid date or two lines differ.
-enum DateField {
-    Absent,
-    Invalid,
-    At(UnixTime),
-}
-
-fn date_field(fields: &[FieldLine], name: &str) -> DateField {
-    let mut found = DateField::Absent;
-    for line in fields.iter().filter(|line| line.is(name)) {
-        match (parse_http_date(&line.value), &found) {
-            (Some(at), DateField::Absent) => found = DateField::At(at),
-            (Some(at), DateField::At(first)) if at == *first => {}
-            _ => return DateField::Invalid,
-        }
-    }
-    found
-}
-
-/// The freshness inputs of a commit (module documentation).
-fn policy_of(record: &NewRecord<'_>) -> EntryPolicy {
-    let fields = record.response_fields;
-    EntryPolicy {
-        cache_control: parse_cache_control(fields),
-        expires: match date_field(fields, "expires") {
-            DateField::Absent => Expires::Absent,
-            DateField::Invalid => Expires::Invalid,
-            DateField::At(at) => Expires::At(at),
-        },
-        date: match date_field(fields, "date") {
-            DateField::At(at) => Some(at),
-            DateField::Absent | DateField::Invalid => None,
-        },
-        age: parse_age(fields),
-        request_time: record.request_time,
-        response_time: record.response_time,
-        ttl_seconds: None,
-        offline: false,
-    }
 }

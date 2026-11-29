@@ -455,21 +455,17 @@ fn core_session_bounds_closed_legacy_slots_are_freed_when_full() {
 #[test]
 fn core_session_bounds_closed_legacy_slots_are_freed_oldest_first() {
     let mut engine = mixed_engine(3);
-    let mut handles = Vec::new();
-    for path in ["a", "b", "c"] {
+    let [oldest, second, third] = ["a", "b", "c"].map(|path| {
         let url = format!("https://legacy.example.com/{path}");
-        let (handle, _) = engine.open(now(), open_request(&url));
-        handles.push(handle);
-    }
-    let _ = engine.on_partition_changed(now(), PARTITION);
+        engine.open(now(), open_request(&url)).0
+    });
+    let stopped = engine.on_partition_changed(now(), PARTITION);
+    assert_eq!(stopped.len(), 4, "the revoke and three stopped sessions");
     assert_eq!(engine.sessions.len(), 3);
     let (_, actions) = engine.open(now(), open_request("https://legacy.example.com/d"));
     assert!(matches!(actions.as_slice(), [Action::CacheLookup(_)]));
-    assert!(
-        engine.sessions.get_mut(handles[0]).is_none(),
-        "the oldest goes"
-    );
-    assert!(engine.sessions.get_mut(handles[1]).is_some());
-    assert!(engine.sessions.get_mut(handles[2]).is_some());
+    assert!(engine.sessions.get_mut(oldest).is_none(), "the oldest goes");
+    assert!(engine.sessions.get_mut(second).is_some());
+    assert!(engine.sessions.get_mut(third).is_some());
     assert_eq!(engine.sessions.len(), 3, "only one slot is freed");
 }

@@ -12,7 +12,7 @@ This page defines the main data structures of the Rust core. Adapters, fixtures 
 |---|---|---|---|
 | `SessionId` | 128-bit random, opaque | One navigation session | Never reused. Not derived from the URL. |
 | `Generation` | `u64`, monotonic per session | Version of the session state | Increments on reload, account change, cancel. Events with an old generation are ignored. |
-| `RequestId` | `u64`, monotonic per engine | One HTTP request or channel message | Correlates actions and events. |
+| `RequestId` | `u64`, monotonic per engine | One HTTP request or channel message | Correlates actions and events. Never reused in one engine. |
 | `NavigationId` | opaque string | One navigation as seen by the page | Sent to the web SDK in bridge messages. |
 | `PartitionId` | 256-bit keyed hash | Account / tenant / environment scope | Computed by the adapter from non-secret IDs and a device key. Never a token. |
 | `CacheKey` | 256-bit hash | One cache entry | See [Cache identity](/engineering/cache/identity). |
@@ -35,6 +35,8 @@ This page defines the main data structures of the Rust core. Adapters, fixtures 
 | `SafeUrl` | `safe` | `new(Scheme, host, port, path)`, `with_query(Secret<String>)` | `Display` and `Debug`: origin and path only |
 | `PageBytes` | `safe` | `new(Vec<u8>)` | `PageBytes(len=N)` (no hash: the crate has no dependency) |
 | `ResourceLimits` | `limits` | `Default`: the initial values of [resource limits §1](/engineering/core/resource-limits#_1-limits-table). `memoryL1Bytes` and `diskL2Bytes` use the lowest device class (8 MiB, 64 MiB). `Limit`, `LimitRange` and `get(limit)` give the safe ranges of §1.1 (DL-155); the limits fixed by `rqp/1` (`Rq-Have`, `Rq-Capabilities`, `Rq-Nonce`) are constants of `rivqen-proto`, not fields | fields |
+
+<Badge type="tip" text="FACT" /> The facade of `rivqen-core` gives each `SendHttpRequest` a `RequestId` from one checked counter of the engine (starts at `FIRST`, then `next()`): two sessions never get the same id, and an id is never given twice. Each handle maps its ids to the requests of its session; an HTTP event with an id that its handle did not give gives no action. When the counter runs out, the session gets a normal load and closes (DL-238 M-2; tests `core_session_handle_request_ids_*`).
 
 DESIGN: a `Revision` is 1 to 128 bytes of visible ASCII (0x21 to 0x7E: no space, no control byte). The RQP forms (`t1.…`, `r1.…`) and the legacy lowercase hex values fit. `SafeUrl` host is `[A-Za-z0-9.-]` (lowercased); the path starts with `/` and has no control byte, space, `?` or `#`; the query is kept as a `Secret`. `NavigationId` and `V1SessionKey` are not in the code.
 
@@ -126,7 +128,7 @@ The core is an event-driven state machine. The adapter sends **events**. The cor
 | `BridgeReady` | The web SDK in the page connected. |
 | `PageRendered` | The page reported first useful render. |
 | `NavigationCancelled` | The user or app left the page. |
-| `PartitionChanged` | The account changed (logout, switch). |
+| `PartitionChanged` | The account of this session changed (logout, switch): this session stops. The account change itself is `on_partition_changed`. |
 | `MemoryPressure(level)` | The OS asked to reduce memory. |
 | `Tick(now)` | Timer event from the adapter's clock. |
 
@@ -161,7 +163,7 @@ New events and changed payloads:
 | `Intercept(InterceptId)` (legacy) | The web view asks for the main document (CL-20 item 4) |
 | `PageMessageRequest` (legacy) | The page asks for its message (CL-23 item 2) |
 
-`WebViewReady` is the legacy `bind_client` and `client_ready`; `PageRendered` is the legacy `page_finished` (CL-36). `BridgeReady`, `MemoryPressure` and `Tick` give no session input except `Tick` (FSM-05). `NavigationCancelled` and `PartitionChanged` end the session as `cancel`.
+`WebViewReady` is the legacy `bind_client` and `client_ready`; `PageRendered` is the legacy `page_finished` (CL-36). `BridgeReady`, `MemoryPressure` and `Tick` give no session input except `Tick` (FSM-05). `NavigationCancelled` ends the session as `cancel`. `PartitionChanged` stops the session of its handle as a partition change does: its result (RQP: `AUTH_PARTITION_CHANGED`), `LoadNormally` when nothing was delivered, `SessionClosed` (DL-238 L-1). It gives no revoke and stops no other session: the revoke of the partition and the stop of the other sessions come only from `Engine::on_partition_changed`. The HTTP events reach the session only with a `RequestId` that its handle gave (§1).
 
 New actions and payloads:
 

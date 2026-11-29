@@ -32,7 +32,10 @@
 //! - After [`Action::SessionClosed`] no action names the session. An RQP
 //!   session is dropped at its close. A legacy session keeps its handle
 //!   until [`Engine::cancel`], because the legacy engine keeps the key of a
-//!   stopped session until its destroy (CL-07).
+//!   stopped session until its destroy (CL-07); the adapter calls `cancel`
+//!   after `SessionClosed` to free it. A legacy session that
+//!   `Event::PartitionChanged` stops gets its destroy at once, so its
+//!   handle goes.
 //! - An effect that the facade does not know (a variant that a later
 //!   version of a session engine adds) is a defect: the facade gives
 //!   [`Action::LoadNormally`] and destroys the session (fail closed).

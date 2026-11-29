@@ -140,11 +140,16 @@ fn core_session_open_url_over_the_size_limit_loads_normally() {
 
 #[test]
 fn core_session_open_allowlisted_origin_goes_to_the_rqp_session() {
-    // The RQP session opens with the lookup of S (DL-039).
+    // The RQP session opens with the lookup of S (DL-039) and the deadline
+    // of the lookup (DL-238 L-2): connect + first byte, at most the total.
     let mut engine = rqp_engine();
     let (_, actions) = engine.open(now(0), request(URL));
-    assert_eq!(actions.len(), 1);
+    let limits = rivqen_model::limits::ResourceLimits::default();
+    let head =
+        (limits.timeout_connect_ms + limits.timeout_first_byte_ms).min(limits.timeout_total_ms);
+    assert_eq!(actions.len(), 2);
     assert!(matches!(actions.first(), Some(Action::CacheLookup(_))));
+    assert_eq!(actions.get(1), Some(&Action::ScheduleTimer(Instant(head))));
 }
 
 #[test]
@@ -156,7 +161,10 @@ fn core_session_open_origin_match_is_exact() {
     ] {
         let (_, actions) = engine.open(now(0), request(url));
         assert!(
-            matches!(actions.as_slice(), [Action::CacheLookup(_)]),
+            matches!(
+                actions.as_slice(),
+                [Action::CacheLookup(_), Action::ScheduleTimer(_)]
+            ),
             "{url}"
         );
     }
@@ -288,7 +296,7 @@ fn core_session_flow_rqp_first_visit_then_stored_snapshot() {
     let mut open = request(&inputs.url);
     open.nonce = Some(inputs.nonce.0);
     let (handle, actions) = engine.open(now(0), open);
-    let [Action::CacheLookup(lookup)] = actions.as_slice() else {
+    let [Action::CacheLookup(lookup), Action::ScheduleTimer(_)] = actions.as_slice() else {
         panic!("{actions:?}");
     };
     assert_eq!(lookup.request.partition, Partition::Scoped(PARTITION));
@@ -369,7 +377,7 @@ fn core_session_flow_rqp_first_visit_then_stored_snapshot() {
 
     // The second navigation reads the stored snapshot.
     let (_, actions) = engine.open(now(10), request(&inputs.url));
-    let [Action::CacheLookup(lookup)] = actions.as_slice() else {
+    let [Action::CacheLookup(lookup), Action::ScheduleTimer(_)] = actions.as_slice() else {
         panic!("{actions:?}");
     };
     assert_eq!(lookup.request, key);

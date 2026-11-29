@@ -830,7 +830,7 @@ Catalog rows ([fixtures](/engineering/protocol/fixtures) §3): `FX-LEG-INTERRUPT
 
 - **Partition race (CL-06, CL-26, CL-45).** Every cache write, the field update of CL-17 included, checks inside its cache transaction that its partition is not revoked, that its site is not cleared since the session started, and that its generation is current (INV-12). A revoke or a site clear aborts the writes of the affected partition or site that are in flight, or runs after them. A write that loses the race writes nothing. A property test covers the `PartitionChanged` row of the FSM.
 - **Record integrity (CL-40).** Every legacy record is stored with the integrity and encryption of the cache (SEC-19, ADR-011) over all its members (page, template, data map, page fields, etag, template tag, Vary digests). A mismatch removes the record (R-CACHE-06).
-- **Deadline (CL-20 item 8).** FSM-05 applies: a deadline gives `Fallback` and a normal load (INV-05, ERR-07).
+- **Deadline (CL-20 item 8).** FSM-05 applies: a deadline gives `Fallback` and a normal load (INV-05, ERR-07). <Badge type="tip" text="FACT" /> WP-08 S4: section 9.14.
 - **Transport.** Legacy sessions use `https` only in release builds (identity §2, SEC-01). The legacy request does not follow redirects (CL-44).
 - **`Cache-Control` parse (CL-15, CL-39).** As DL-088 rules 3 and 5: directive names ASCII case-insensitive, comma-separated, `no-store` with an argument counts.
 - **Delivery encoding (CL-16, CL-20).** The document goes to the web view as UTF-8 bytes with an explicit encoding; a leading BOM is removed (T-16, SEC-17).
@@ -853,6 +853,16 @@ The crate `rivqen-proto-legacy` (WP-08 S1 T-01) gives the wire parts of the rule
 - CL-24: <Badge type="tip" text="FACT" /> `message::message` with `message::MessageInput` and `message::ResultCode`: the 25 `message` function fixtures pass, the two `null` cases included (`legacy_fn_message`, `legacy_message_*`).
 - CL-29 (body form): <Badge type="tip" text="FACT" /> `body::read_data_body` with `body::BodyLimits` reads the body with the strict JSON reader of `rivqen-proto`: `data` (string values in text order) and `html-sha1` are required, `template-tag` and `diff` are strings when present. A duplicate member, a value that is not a string, a text that is not UTF-8, a depth or a size over the limit is a `body::BodyError` without body bytes (tests `legacy_body_*`). The rebuild and the SHA-1 checks are `rivqen-diff` (T-02).
 - Properties and fuzz: <Badge type="tip" text="FACT" /> `legacy_prop_*` (no panic for any field list or body; a head that passes CL-14 has the four fields with one value each and follows the field rules of DL-226; page fields and a merge have only token names and values without a control byte other than HTAB, and keep every valid `Content-Type` and protected line; the body and the message keep the content and the order). The fuzz target `legacy_response` checks the same invariants.
+
+### 9.14 Rust core: the legacy session (WP-08 S4)
+
+The session of `rivqen-session` (feature `legacy`) gets the deadlines and the follow-ups of DL-228 and DL-233 L-3. The model of this section has none of them, so no fixture changes; all 106 canonical client fixtures still pass (`legacy_client_fixtures_pass`). Details: [session FSM](/engineering/core/session-fsm) §5.
+
+- CL-03: <Badge type="tip" text="FACT" /> `support_local_server` is `LegacyConfig::support_local_server` (default `false`); the fixture runner gives the value of the case. `connect_timeout_ms` and `read_timeout_ms` stay without a canonical effect: the session takes its deadlines from the resource limits (`LegacyConfig::deadlines`), and the runner uses the defaults, which no fixture reaches. The engine bound of sessions is `LegacyConfig::max_sessions` (`maxActiveSessions`, default 8); over it a session does not open (a normal load).
+- CL-10, CL-35: <Badge type="tip" text="FACT" /> `Input::Refresh { network_valid }` gives the network state of the refresh; the runner gives the state of the case at the `refresh` step, as the model reads it. Without a network the new generation sends no request and reads no cookie (tests `legacy_engine_refresh_*`).
+- CL-37: <Badge type="tip" text="FACT" /> only the switch: no rule reads it, so with `true` a `200` that is not a legacy response is still CL-14 (test `legacy_engine_local_server_switch_keeps_the_normal_load`). The local computation of the etag and the template tag is not implemented.
+- CL-38 host (DL-233 L-3): <Badge type="tip" text="FACT" /> the host of a record is `rivqen_url::ParsedUrl::host` of the session URL; `record::commit_for` gives the removal when the host or the key is not the one of that URL (tests `legacy_record_commit_for_*`).
+- FSM-05: <Badge type="tip" text="FACT" /> a missed deadline is a read error that is not a TLS error: before the head CL-18 item 1, after it CL-33 (tests `legacy_engine_deadline_*`).
 
 ## Related
 

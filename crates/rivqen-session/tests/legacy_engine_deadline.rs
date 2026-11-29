@@ -15,7 +15,6 @@
     clippy::arithmetic_side_effects
 )]
 
-use rivqen_cache::key::Partition;
 use rivqen_cache::txn::{EntryVersion, Epoch, Expect, StoredEntry, TxnOp};
 use rivqen_model::http::FieldLine;
 use rivqen_model::ids::PartitionId;
@@ -262,9 +261,12 @@ fn legacy_engine_deadline_no_timer_without_a_network_wait() {
     let (id, _) = run.engine.open(run.now(), context);
     run.id = id;
     assert_eq!(run.tick_at(10_000), Vec::new());
-    assert!(timers(&run.step(lookup(Some(committed_entry())))).is_empty());
+    assert_eq!(
+        timers(&run.step(lookup(Some(committed_entry())))),
+        Vec::new()
+    );
     assert_eq!(run.tick_at(20_000), Vec::new());
-    assert!(timers(&run.step(Input::ClientReady)).is_empty());
+    assert_eq!(timers(&run.step(Input::ClientReady)), Vec::new());
 }
 
 #[test]
@@ -522,19 +524,51 @@ fn legacy_engine_deadline_data_update_body_deadline_keeps_the_cached_page() {
 }
 
 #[test]
-fn legacy_engine_deadline_writes_keep_the_request_partition() {
-    // A Tick never writes by itself; the session writes after it keep
-    // the partition and the epochs of the opening lookup.
+fn legacy_engine_deadline_late_head_after_the_deadline_gives_no_effect() {
+    // After its deadline the exchange is over: its late head gives no
+    // effect, not even `StoreCookies`, and removes nothing (a 404 would
+    // remove the entry, CL-18 item 2).
     let mut run = Run::new(Presentation::Quick);
-    let (_, exchange) = run.start(None, 0);
-    assert!(no_cache(&run.tick_at(HEAD_MS)));
-    let effects = run.head(exchange, 404, Vec::new());
-    for effect in &effects {
-        if let Effect::Cache(txn) = effect {
-            assert_eq!(txn.pre.partition_epoch, EPOCH);
-            if let TxnOp::Remove { partition, .. } = txn.op {
-                assert_eq!(partition, Partition::Scoped(PARTITION));
-            }
-        }
-    }
+    let (_, exchange) = run.start(Some(committed_entry()), 0);
+    assert_eq!(run.tick_at(HEAD_MS), Vec::new());
+    assert_eq!(
+        run.head(exchange, 404, vec![line("set-cookie", "a=1")]),
+        Vec::new()
+    );
+}
+
+#[test]
+fn legacy_engine_deadline_older_generation_request_has_no_head_deadline() {
+    // A refresh before the head of the first request: that request is of
+    // an older generation, nothing waits for its head, so it has no
+    // deadline; its late head still gives its cookies (CL-11 item 2).
+    let mut run = Run::new(Presentation::Standard);
+    let (_, old) = run.start(None, 0);
+    let effects = run.step(Input::Refresh {
+        network_valid: true,
+    });
+    assert!(
+        matches!(effects.as_slice(), [Effect::Lookup { .. }]),
+        "{effects:?}"
+    );
+    assert_eq!(run.tick_at(HEAD_MS), Vec::new());
+    assert_eq!(
+        run.head(old, 200, vec![line("set-cookie", "a=1")]),
+        vec![Effect::StoreCookies(vec!["a=1".to_owned()])]
+    );
+    // The new request of the refresh gets its own head deadline.
+    assert_eq!(run.step(lookup(None)), vec![Effect::ReadCookie]);
+    let effects = run.step(Input::Cookie(None));
+    let new = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Send(spec) => Some(spec.exchange),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(timers(&effects), vec![Instant(HEAD_MS + HEAD_MS)]);
+    // No client yet: the normal load has no web view call. The request is
+    // over, so its late head gives no effect (no timer of a body wait).
+    assert_eq!(run.tick_at(HEAD_MS + HEAD_MS), Vec::new());
+    assert_eq!(run.head(new, 200, legacy_head()), Vec::new());
 }

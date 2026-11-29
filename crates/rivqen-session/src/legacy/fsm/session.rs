@@ -479,13 +479,11 @@ impl Session {
 
     /// A deadline passed: each wait whose deadline is at or before now
     /// fails as a read error (CL-18 item 1 before the head, CL-33 after
-    /// it, DL-229 (c) for an older generation). The adapter gave the
-    /// scheduled timer, so a wait that remains gets a new one.
+    /// it, DL-229 (c) for an older generation). A wait that remains has a
+    /// later deadline than the scheduled one, so [`Self::schedule`] gives
+    /// it a new timer.
     fn on_tick(&mut self, env: &Env<'_>, out: &mut Vec<Effect>) {
         let now = env.now.mono;
-        if self.timer.is_some_and(|at| at <= now) {
-            self.timer = None;
-        }
         let due: Vec<ExchangeId> = self
             .exchanges
             .iter()

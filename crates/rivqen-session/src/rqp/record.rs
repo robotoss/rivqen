@@ -90,15 +90,17 @@ pub fn entry_key(partition: Partition, url: &ParsedUrl) -> CacheKey {
     })
 }
 
-/// The snapshot of a stored entry, or `None`: another protocol, no snapshot
-/// values, an original document whose markup analysis does not give the
-/// stored values (the page revision with the policy line of the manifest),
-/// or another partition or key than asked.
+/// The snapshot S of a stored entry for a request to `url` in
+/// `partition`, or `None`: another protocol, no snapshot values, an
+/// original document whose markup analysis does not give the stored values
+/// (the page revision with the policy line of the manifest), or another
+/// partition or key than the ones of `url`.
 ///
 /// The checks, in this order; the first one that fails gives `None`:
 ///
-/// 1. The protocol is RQP, and the stored partition and key are
-///    `partition` and `key`.
+/// 1. The protocol is RQP, the stored partition is `partition`, and the
+///    stored key is [`entry_key`] of `partition` and `url` (DL-231 (c)): a
+///    caller cannot read the entry of another URL as S of `url`.
 /// 2. The entry has the form of a commit (module documentation): snapshot
 ///    values, no `Vary` entry, no etag, no template tag, no template, no
 ///    data block; `ttl_seconds` and `offline` of the policy are the values
@@ -109,20 +111,21 @@ pub fn entry_key(partition: Partition, url: &ParsedUrl) -> CacheKey {
 /// 4. The page revision of that analysis with the stored `policy` and
 ///    `limits` members is the stored page revision.
 ///
-/// The contract gives no URL, and the record does not store one:
-/// [`StoredRqp::url`] is empty, and the caller sets it to U of the URL whose
-/// key it read (a question of the T-02 report).
+/// [`StoredRqp::url`] is U of `url` (`ParsedUrl::binding_url`): the key
+/// and U come from the same parsed URL. The record stores no URL. [`StoredRqp::stored_cache_control`] is the `Cache-Control`
+/// of the stored policy (DL-231 (b)).
 #[must_use]
 pub fn stored_snapshot(
     entry: &StoredEntry,
     partition: Partition,
-    key: CacheKey,
+    url: &ParsedUrl,
     limits: &TemplateLimits,
 ) -> Option<StoredRqp> {
+    let key = entry_key(partition, url);
     let (analysis, meta) = checked_record(entry, partition, key, limits)?;
     Some(StoredRqp {
         partition,
-        url: String::new(),
+        url: url.binding_url().to_owned(),
         original: entry.body.page.as_slice().to_vec(),
         analysis,
         meta: meta.clone(),

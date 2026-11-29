@@ -30,10 +30,13 @@
 //! Every state that waits for the network has a deadline from
 //! [`Deadlines`]; the engine gives [`RqpEffect::ScheduleTimer`] for it, and
 //! a [`RqpInput::Tick`] at or after the deadline ends the wait as a
-//! transport failure of that exchange.
+//! transport failure of that exchange. The lookup has a deadline too
+//! (DL-238 L-2): the time of the open plus `head_ms`; a `Tick` at or after
+//! it ends the session with `STORAGE_UNAVAILABLE`.
 //!
 //! # Effects of a session (session FSM section 6)
 //!
+//! - The open: `Lookup` and `ScheduleTimer` of the lookup deadline.
 //! - The lookup answer: `Send` of the request (also for a fresh S,
 //!   DL-234 (b)) and `ScheduleTimer` of its head deadline.
 //! - The first head of the current exchange: `ScheduleTimer` of its total
@@ -42,7 +45,12 @@
 //!   `Metric` when the decision counts, `Result`, `Closed`. A delta that
 //!   fails on the request gives `Metric` (when it counts), `Result` of the
 //!   rejected delta, then `Send` of the fallback load and its deadline.
-//! - A failure (transport, deadline, the document limit): `LoadUrl`,
+//! - A full document F is shown only when the final URL of its head
+//!   parses to the U of the request and of the session and the response
+//!   did not come through a redirect (DL-238 M-1); else `LoadUrl`, and the
+//!   web view follows the redirect itself. The result does not change.
+//! - A failure (transport, deadline, the document limit, the lookup
+//!   deadline): `LoadUrl`,
 //!   `Result` with the code, `Closed`. A stop (a partition change, a later
 //!   lookup with other epochs, DL-229 (a)): `LoadUrl` when nothing was
 //!   shown, `Result` with `AUTH_PARTITION_CHANGED`, `Closed`, no write.
@@ -54,10 +62,13 @@
 //! # Bounds
 //!
 //! At most `max_sessions` open sessions; a closed session is dropped at
-//! once. A session holds its URL, its platform fields, the entry of S and
-//! S (each at most the size that the store gives), the head of its current
-//! exchange and its body, at most `max_document_bytes` (the check is before
-//! the copy, with checked arithmetic). At most two exchanges per session.
+//! once. A session holds its URL, its platform fields, S (at most the size
+//! that the store gives) and the metadata of its stored entry (the page of
+//! S once, DL-238 L-3), the head of its current exchange and its body, at
+//! most `max_document_bytes` (the check is before the copy, with checked
+//! arithmetic). At most two exchanges per session. The body moves into
+//! `Show` (no copy); at the decision, a write that needs the stored entry
+//! of S gets one copy of its page.
 //! Every walk is over a `BTreeMap` in id order, so the effects are
 //! deterministic.
 
@@ -376,10 +387,14 @@ impl RqpEngine {
     /// [`RqpEffect::Closed`], no lookup) when `plan_request` would send no
     /// RQP field to the URL (the allowlist, the scheme of the build),
     /// when the engine has `max_sessions` open sessions, or when the ids
-    /// are used up. Else the one effect is [`RqpEffect::Lookup`] of the
-    /// request key and, with `public_enabled`, of the `public` key.
+    /// are used up. Else the effects are [`RqpEffect::Lookup`] of the
+    /// request key and, with `public_enabled`, of the `public` key, then
+    /// [`RqpEffect::ScheduleTimer`] of the lookup deadline: `now` plus
+    /// `Deadlines::head_ms` (DL-238 L-2). A [`RqpInput::Tick`] at or after
+    /// it while the session waits for the lookup ends the session with
+    /// [`RqpEffect::LoadUrl`], [`RqpEffect::Result`] (`Rejected`,
+    /// `STORAGE_UNAVAILABLE`) and [`RqpEffect::Closed`].
     pub fn open(&mut self, now: Now, open: RqpOpen) -> (SessionId, Vec<RqpEffect>) {
-        let _ = now; // the open reads no time; the send takes the time of its call
         let id = SessionId(self.next_id);
         // Ids are never used again: the last id opens no session.
         let Some(next) = self.next_id.checked_add(1) else {
@@ -398,16 +413,20 @@ impl RqpEngine {
             public: public_asked
                 .then(|| (Partition::Public, entry_key(Partition::Public, &open.url))),
         };
-        let session = Session::new(NewSession {
-            url: open.url,
-            partition: open.partition,
-            nonce: open.nonce,
-            platform_fields: open.platform_fields,
-            vary_key: open.vary_key,
-            public_asked,
-        });
+        let (session, deadline) = Session::new(
+            &self.config,
+            NewSession {
+                url: open.url,
+                partition: open.partition,
+                nonce: open.nonce,
+                platform_fields: open.platform_fields,
+                vary_key: open.vary_key,
+                public_asked,
+                opened: now,
+            },
+        );
         self.sessions.insert(id, session);
-        (id, vec![lookup])
+        (id, vec![lookup, deadline])
     }
 
     /// One input of the session `session`. An input of a closed or unknown

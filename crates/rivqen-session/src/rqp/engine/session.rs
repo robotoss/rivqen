@@ -7,9 +7,11 @@
 //!
 //! A session is in one of two states:
 //!
-//! - [`State::Lookup`]: it waits for the answer to its `Lookup` effect.
-//!   There is no deadline: the store answers, or the app destroys the
-//!   session.
+//! - [`State::Lookup`]: it waits for the answer to its `Lookup` effect,
+//!   with the lookup deadline (DL-238 L-2): the time of the open plus
+//!   `Deadlines::head_ms`. A `Tick` at or after it ends the session with a
+//!   normal load and `STORAGE_UNAVAILABLE`, so a store that never answers
+//!   does not hold the navigation.
 //! - [`State::Network`]: it waits for the head, the body or the end of its
 //!   current exchange, with the deadline of FSM-05.
 //!
@@ -20,10 +22,11 @@
 use core::fmt;
 
 use rivqen_cache::key::Partition;
-use rivqen_cache::txn::{EntryVersion, Epoch, StoredEntry};
+use rivqen_cache::txn::{EntryVersion, Epoch, SnapshotBody, StoredEntry};
 use rivqen_model::error::ErrorCode;
 use rivqen_model::http::FieldLine;
 use rivqen_model::ids::PartitionId;
+use rivqen_model::safe::PageBytes;
 use rivqen_model::time::{Instant, UnixTime};
 use rivqen_proto::types::Nonce;
 use rivqen_url::ParsedUrl;
@@ -63,8 +66,22 @@ pub(super) struct Opening {
     /// asked for it and one existed.
     pub(super) public_version: Option<EntryVersion>,
     /// S and the stored entry that it came from (DL-039: the request
-    /// partition first).
+    /// partition first). The page of S is kept once (DL-238 L-3): in
+    /// `StoredRqp::original`; the page of the stored entry is empty until
+    /// [`Opening::restore_base`] puts a copy back for the write of a
+    /// decision that needs the base entry.
     pub(super) snapshot: Option<(StoredRqp, StoredEntry)>,
+}
+
+impl Opening {
+    /// The stored entry of S with its page again (the base of
+    /// `Freshness::Patched` and `Freshness::NotModified`, whose checks
+    /// compare the page). Called once, when the decision is final.
+    fn restore_base(&mut self) {
+        if let Some((s, entry)) = self.snapshot.as_mut() {
+            entry.body.page = PageBytes::new(s.original.clone());
+        }
+    }
 }
 
 /// The current network exchange.
@@ -83,8 +100,11 @@ pub(super) struct Exchange {
 
 /// The state of a session.
 enum State {
-    /// Waiting for the answer to `Lookup`.
-    Lookup,
+    /// Waiting for the answer to `Lookup` until `deadline` (DL-238 L-2).
+    Lookup {
+        /// The lookup deadline.
+        deadline: Instant,
+    },
     /// Waiting for the network.
     Network {
         /// The opening lookup.
@@ -120,7 +140,7 @@ pub(super) struct Session {
 impl fmt::Debug for Session {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let state = match self.state {
-            State::Lookup => "Lookup",
+            State::Lookup { .. } => "Lookup",
             State::Network { .. } => "Network",
         };
         f.debug_struct("Session")
@@ -140,6 +160,8 @@ pub(super) struct NewSession {
     pub(super) platform_fields: Vec<FieldLine>,
     pub(super) vary_key: VaryKey,
     pub(super) public_asked: bool,
+    /// The time of the open.
+    pub(super) opened: Now,
 }
 
 /// The deadline `ms` milliseconds after `at` (saturating: a deadline past
@@ -159,20 +181,23 @@ const fn transport_code(error: TransportError) -> ErrorCode {
 }
 
 impl Session {
-    /// A session that waits for its lookup.
-    pub(super) fn new(parts: NewSession) -> Self {
-        Self {
+    /// A session that waits for its lookup, and the `ScheduleTimer` effect
+    /// of the lookup deadline (DL-238 L-2).
+    pub(super) fn new(config: &RqpEngineConfig, parts: NewSession) -> (Self, RqpEffect) {
+        let deadline = after(parts.opened.mono, config.deadlines.head_ms);
+        let session = Self {
             url: parts.url,
             partition: parts.partition,
             nonce: parts.nonce,
             platform_fields: parts.platform_fields,
             vary_key: parts.vary_key,
             public_asked: parts.public_asked,
-            state: State::Lookup,
+            state: State::Lookup { deadline },
             sends: 0,
             shown: false,
             result_given: false,
-        }
+        };
+        (session, RqpEffect::ScheduleTimer(deadline))
     }
 
     /// The request values of the `Vary` digests (DL-232 (a)): the engine
@@ -213,7 +238,7 @@ impl Session {
     fn current(&self, id: ExchangeId) -> Option<&Exchange> {
         match &self.state {
             State::Network { exchange, .. } if exchange.id == id => Some(exchange),
-            State::Lookup | State::Network { .. } => None,
+            State::Lookup { .. } | State::Network { .. } => None,
         }
     }
 
@@ -256,9 +281,11 @@ impl Session {
         let public = lookup.public.as_ref().filter(|_| self.public_asked);
         let limits = config.navigation.limits.template();
         let values = self.values();
+        // DL-238 L-3: the page of S stays once, in `StoredRqp::original`;
+        // the kept entry has no page (`Opening::restore_base`).
         let read = |entry: &StoredEntry, partition: Partition| {
             record::stored_snapshot(entry, partition, &self.url, &values, &self.vary_key, limits)
-                .map(|s| (s, entry.clone()))
+                .map(|s| (s, without_page(entry)))
         };
         let snapshot = lookup
             .request
@@ -364,12 +391,21 @@ impl Session {
         Fate::Stays
     }
 
-    /// A `Tick` at or after the deadline of the current wait is a transport
-    /// failure of the current exchange (FSM-05): `TIMEOUT_FIRST_BYTE` before
-    /// the head, `TIMEOUT_TOTAL` after it.
+    /// A `Tick` at or after the deadline of the current wait ends it: a
+    /// lookup that the store did not answer is `STORAGE_UNAVAILABLE`
+    /// (DL-238 L-2); in the network state it is a transport failure of the
+    /// current exchange (FSM-05): `TIMEOUT_FIRST_BYTE` before the head,
+    /// `TIMEOUT_TOTAL` after it.
     fn on_tick(&mut self, config: &RqpEngineConfig, now: Now, out: &mut Vec<RqpEffect>) -> Fate {
-        let State::Network { exchange, .. } = &self.state else {
-            return Fate::Stays;
+        let exchange = match &self.state {
+            State::Lookup { deadline } => {
+                return if now.mono >= *deadline {
+                    self.fail(ErrorCode::StorageUnavailable, out)
+                } else {
+                    Fate::Stays
+                };
+            }
+            State::Network { exchange, .. } => exchange,
         };
         let (deadline, code) = if exchange.head.is_none() {
             (
@@ -390,7 +426,8 @@ impl Session {
     }
 
     /// The end of the body of the current exchange after its head: the
-    /// decision and its effects.
+    /// decision and its effects. An end of another exchange or before the
+    /// head gives no effect.
     fn on_end(
         &mut self,
         config: &RqpEngineConfig,
@@ -398,13 +435,33 @@ impl Session {
         id: ExchangeId,
         out: &mut Vec<RqpEffect>,
     ) -> Fate {
-        let state = core::mem::replace(&mut self.state, State::Lookup);
-        let State::Network { opening, exchange } = state else {
-            return Fate::Stays;
+        // The placeholder state never stays: every path below puts the
+        // state back, ends the session or puts the fallback exchange in
+        // place (`send`).
+        let placeholder = State::Lookup {
+            deadline: Instant(0),
         };
-        let Some((head, at)) = exchange.head.as_ref().filter(|_| exchange.id == id) else {
-            self.state = State::Network { opening, exchange };
-            return Fate::Stays;
+        let (mut opening, exchange) = match core::mem::replace(&mut self.state, placeholder) {
+            State::Network { opening, exchange }
+                if exchange.id == id && exchange.head.is_some() =>
+            {
+                (opening, exchange)
+            }
+            other => {
+                self.state = other;
+                return Fate::Stays;
+            }
+        };
+        let Exchange {
+            plan,
+            sent,
+            head,
+            body,
+            ..
+        } = *exchange;
+        let Some((head, at)) = head else {
+            // Not reached: the match above checked the head. Fail closed.
+            return self.fail(ErrorCode::TransportDisconnected, out);
         };
         let snapshot = opening.snapshot.as_ref().map(|(s, _)| s);
         let view = ResponseView {
@@ -412,7 +469,7 @@ impl Session {
             redirected: head.redirected,
             status: head.status,
             fields: &head.fields,
-            body: &exchange.body,
+            body: &body,
             fields_visible: head.fields_visible,
             credentials: head.credentials,
             // A change of the account stops the session first
@@ -420,14 +477,8 @@ impl Session {
             // has the partition of its request.
             partition_changed: false,
         };
-        let decision = decide(
-            &config.navigation,
-            &exchange.plan,
-            self.partition,
-            snapshot,
-            &view,
-        );
-        if decision.next == Next::FallbackLoad && !exchange.plan.fallback {
+        let mut decision = decide(&config.navigation, &plan, self.partition, snapshot, &view);
+        if decision.next == Next::FallbackLoad && !plan.fallback {
             push_metric(&decision, out);
             self.push_result(decision.outcome, decision.error, out);
             let plan = plan_request(
@@ -440,14 +491,31 @@ impl Session {
             );
             return self.send(config, now, opening, plan, out);
         }
+        // The decision is final: the base entry of a write that needs it
+        // gets its page again (DL-238 L-3).
+        if matches!(
+            decision.outcome,
+            RqpOutcome::Patched | RqpOutcome::NotModified
+        ) {
+            opening.restore_base();
+        }
         let response = write::Response {
-            head,
-            at: *at,
-            sent: exchange.sent.wall,
-            plan: &exchange.plan,
+            head: &head,
+            at,
+            sent: sent.wall,
+            plan: &plan,
         };
         let txn = write::transaction(config, self, &opening, &response, &decision);
-        self.deliver(&decision, &opening, &exchange.body, out);
+        // DL-238 L-3: the document moves into `Show`; no copy.
+        let document = match (decision.outcome, decision.next) {
+            (RqpOutcome::Stored, Next::Show) if self.shows_full(&head, &plan) => Some(body),
+            (RqpOutcome::Patched, Next::Show) => decision.snapshot.take().map(|p| p.original),
+            (RqpOutcome::NotModified, Next::Keep) => {
+                opening.snapshot.take().map(|(s, _)| s.original)
+            }
+            _ => None,
+        };
+        self.deliver(document, out);
         if let Some(txn) = txn {
             out.push(RqpEffect::Cache(Box::new(txn)));
         }
@@ -455,27 +523,22 @@ impl Session {
         self.end(decision.outcome, decision.error, out)
     }
 
-    /// The delivery of a decision (H-66, DL-234 (a)): F (the response
-    /// body), P (the patched document) or S after a `304`; every other
-    /// decision is a normal load by the web view.
-    fn deliver(
-        &mut self,
-        decision: &Decision,
-        opening: &Opening,
-        body: &[u8],
-        out: &mut Vec<RqpEffect>,
-    ) {
-        let document = match (decision.outcome, decision.next) {
-            (RqpOutcome::Stored, Next::Show) => Some(body.to_vec()),
-            (RqpOutcome::Patched, Next::Show) => decision
-                .snapshot
-                .as_ref()
-                .map(|snapshot| snapshot.original.clone()),
-            (RqpOutcome::NotModified, Next::Keep) => {
-                opening.snapshot.as_ref().map(|(s, _)| s.original.clone())
-            }
-            _ => None,
-        };
+    /// DL-238 M-1: the web view shows F with the URL of the session as its
+    /// base URL, so F is shown only when it is the page of that URL: the
+    /// final URL of the head parses, its U is the U of the request and of
+    /// the session, and the response did not come through a redirect.
+    /// Else the web view loads the URL itself and follows the redirect with
+    /// the real origin; the result of the decision does not change.
+    fn shows_full(&self, head: &RqpResponseHead, plan: &RequestPlan) -> bool {
+        let session_u = self.url.binding_url();
+        !head.redirected
+            && plan.url == session_u
+            && rivqen_url::parse(&head.final_url).is_ok_and(|url| url.binding_url() == session_u)
+    }
+
+    /// The delivery of a decision (H-66, DL-234 (a)): `Show` of `document`
+    /// (F, P or S after a `304`), or a normal load by the web view.
+    fn deliver(&mut self, document: Option<Vec<u8>>, out: &mut Vec<RqpEffect>) {
         match document {
             Some(document) => {
                 self.shown = true;
@@ -540,5 +603,20 @@ fn push_metric(decision: &Decision, out: &mut Vec<RqpEffect>) {
         && let Some(code) = decision.error
     {
         out.push(RqpEffect::Metric(code));
+    }
+}
+
+/// A copy of `entry` without its page (DL-238 L-3): the page of S is kept
+/// once, in `StoredRqp::original`.
+fn without_page(entry: &StoredEntry) -> StoredEntry {
+    StoredEntry {
+        meta: entry.meta.clone(),
+        version: entry.version,
+        body: SnapshotBody {
+            page: PageBytes::new(Vec::new()),
+            template: entry.body.template.clone(),
+            data: entry.body.data.clone(),
+            fields: entry.body.fields.clone(),
+        },
     }
 }

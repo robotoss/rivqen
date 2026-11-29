@@ -427,31 +427,12 @@ fn writable(
         && kind_matches(basis, snapshot, host, freshness, &url)
 }
 
-/// DL-233 L-3: `host` is the host of `url`, byte for byte: the serialized
-/// origin without the scheme and the port, in ASCII lower case (an IPv6
-/// literal keeps its brackets). `rivqen_url::ParsedUrl` has no host
-/// accessor; its origin has no user information.
+/// DL-233 L-3: `host` is the host of `url`, byte for byte:
+/// [`ParsedUrl::host`] (ASCII lower case; an IPv6 literal keeps its
+/// brackets; CR-4 of DL-238). An empty host never matches (fail closed;
+/// `rivqen_url::parse` gives no URL without a host).
 fn is_host_of(host: &str, url: &ParsedUrl) -> bool {
-    let origin = url.origin();
-    let Some(authority) = origin
-        .strip_prefix("https://")
-        .or_else(|| origin.strip_prefix("http://"))
-    else {
-        return false;
-    };
-    let url_host = if authority.starts_with('[') {
-        authority
-            .find(']')
-            .and_then(|end| authority.get(..=end))
-            .unwrap_or(authority)
-    } else {
-        authority.split(':').next().unwrap_or(authority)
-    };
-    host.len() == url_host.len()
-        && host
-            .bytes()
-            .zip(url_host.bytes())
-            .all(|(a, b)| a == b.to_ascii_lowercase())
+    !host.is_empty() && host == url.host()
 }
 
 /// DL-233 L-5: [`Freshness::Response`] only for a full document;

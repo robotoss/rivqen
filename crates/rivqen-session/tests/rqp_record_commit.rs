@@ -597,6 +597,9 @@ fn rqp_record_commit_host_of_u_without_scheme_and_port() {
     }
 }
 
+/// A change of a stored base entry.
+type BaseChange = fn(&mut StoredEntry);
+
 /// DL-233 L-5 and CR-2: the kind of the snapshot and the freshness agree,
 /// and the base of a patched snapshot is the RQP entry of U in its own
 /// partition, which is the target or `public`.
@@ -626,7 +629,7 @@ fn rqp_record_commit_removes_when_the_kind_or_the_base_differs() {
 
     // A base that is not an RQP entry, the entry of another URL, the key of
     // another partition, or an entry of another scoped partition.
-    let changes: [(&str, fn(&mut StoredEntry)); 5] = [
+    let changes: [(&str, BaseChange); 5] = [
         ("legacy", |b| b.meta.protocol = Protocol::Legacy),
         ("another url", |b| {
             b.meta.key = entry_key(
@@ -642,18 +645,18 @@ fn rqp_record_commit_removes_when_the_kind_or_the_base_differs() {
             b.meta.key = entry_key(b.meta.partition, &url(URL));
         }),
         ("public, the scoped key", |b| {
-            b.meta.partition = Partition::Public
+            b.meta.partition = Partition::Public;
         }),
     ];
     for (name, change) in changes {
-        let mut changed = base.clone();
-        change(&mut changed);
+        let mut edited = base.clone();
+        change(&mut edited);
         let txn = commit(
             &mine,
             &from_delta(snapshot()),
             HOST,
             &[],
-            patched(&changed, &[], NOW, NOW),
+            patched(&edited, &[], NOW, NOW),
         );
         assert_eq!(txn.op, removal(&mine), "{name}");
     }

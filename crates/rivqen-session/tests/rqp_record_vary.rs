@@ -122,7 +122,7 @@ fn replaced(txn: Option<CacheTransaction>) -> (EntryMeta, SnapshotBody) {
     }
 }
 
-fn is_removal(txn: &Option<CacheTransaction>) -> bool {
+fn is_removal(txn: Option<&CacheTransaction>) -> bool {
     matches!(
         txn,
         Some(CacheTransaction {
@@ -240,7 +240,7 @@ fn rqp_record_vary_star_stores_nothing() {
             &values(&[], &[]),
             &vary_key(),
         );
-        assert!(is_removal(&txn), "{value}");
+        assert!(is_removal(txn.as_ref()), "{value}");
     }
 }
 
@@ -363,7 +363,7 @@ fn rqp_record_vary_patched_snapshot_keeps_the_entries_of_s() {
         &values(&[], &other),
         &vary_key(),
     );
-    assert!(is_removal(&txn));
+    assert!(is_removal(txn.as_ref()));
     let mut damaged = base.clone();
     damaged.meta.vary[0].name = "Accept-Language".to_owned();
     let txn = commit(
@@ -380,7 +380,7 @@ fn rqp_record_vary_patched_snapshot_keeps_the_entries_of_s() {
         &v,
         &vary_key(),
     );
-    assert!(is_removal(&txn));
+    assert!(is_removal(txn.as_ref()));
 }
 
 /// The commit of a patched snapshot on `base` with the delta response
@@ -426,11 +426,14 @@ fn rqp_record_vary_delta_vary_needs_an_entry_of_s() {
         "accept-diff",
     ] {
         let fields = [line("vary", value)];
-        assert!(is_removal(&commit_delta(&base, &fields, &v)), "{value}");
+        assert!(
+            is_removal(commit_delta(&base, &fields, &v).as_ref()),
+            "{value}"
+        );
     }
     // Two lines: one of them names a field without an entry of S.
     let two = [line("vary", "rq-nonce"), line("Vary", "x-other")];
-    assert!(is_removal(&commit_delta(&base, &two, &v)));
+    assert!(is_removal(commit_delta(&base, &two, &v).as_ref()));
     for value in [
         "rq-nonce",
         "Rq-Nonce, RQ-HAVE",
@@ -448,11 +451,11 @@ fn rqp_record_vary_delta_vary_needs_an_entry_of_s() {
     assert_eq!(meta.vary, base.meta.vary);
     // S without entries: only the RQP names keep it.
     let plain = stored_for(&[], &v);
-    assert!(plain.meta.vary.is_empty());
+    assert_eq!(plain.meta.vary, Vec::new());
     let rq = [line("vary", "rq-nonce, accept")];
-    assert!(!is_removal(&commit_delta(&plain, &rq, &v)));
+    assert!(!is_removal(commit_delta(&plain, &rq, &v).as_ref()));
     let other = [line("vary", "accept-language")];
-    assert!(is_removal(&commit_delta(&plain, &other, &v)));
+    assert!(is_removal(commit_delta(&plain, &other, &v).as_ref()));
 }
 
 #[cfg(feature = "legacy")]

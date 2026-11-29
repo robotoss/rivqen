@@ -100,7 +100,7 @@ pub fn plan_request(
     let snapshot = if fallback {
         None
     } else {
-        snapshot.filter(|s| usable(config, request_partition, s) && s.url == url.binding_url())
+        snapshot.filter(|s| usable(config, request_partition, s) && same_key(url, s))
     };
     let (basis, offered) = match snapshot {
         None if fallback => (RequestBasis::FallbackLoad, None),

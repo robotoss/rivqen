@@ -412,6 +412,21 @@ The client handles the response in this order:
 3. A server ignores unknown capability tokens and unknown `Rq-Have` members.
 4. Moves to legacy mode or to normal HTTPS follow [versioning](/engineering/protocol/versioning) (DG-01 to DG-05).
 
+### 6.5 The Rust core (WP-08 S3)
+
+<Badge type="tip" text="FACT" /> The module `rivqen_session::rqp::navigation` has two pure functions. The event loop around them is WP-08 S4.
+
+| Function | What it does |
+|---|---|
+| `plan_request` | Section 6.1 rules 1 and 5 (`checks::rqp_allowed`: exact match of `ParsedUrl::origin` with an allowlist entry; `https`, or `http` in a debug build with `allow_http`); rule 6 and H-159 by the type `ParsedUrl` (no user information, no IDN host). Rule 3 and H-81: validators only from a snapshot whose partition `rivqen_cache::partition::readable` accepts and whose U is the U of the request. The fields come from `rivqen_proto::fields::request_fields` (section 6.2); a delta offer only with a nonce; the fallback load (item 5) has no validators. An error of `request_fields` gives a request without RQP fields |
+| `decide` | Section 6.3. A request without RQP fields: a normal page. The head gate of DL-153 (the top of the safe range of `maxHeaderBytes`): `DOCUMENT_TOO_LARGE`. One `rivqen_url::parse` of the final URL (DL-040). Item 1: sub-items 1 to 3, then 4 (`AUTH_PARTITION_CHANGED`). Item 2: checks 1 to 3 of the diff engine, then `rivqen_diff::rqp::validate`; the partition by `delta_partition` with the policy of S (DL-196). Item 3: a partition change gives `AUTH_PARTITION_CHANGED` (cache identity rule 4), then the UTF-8 check, then `read_full_document` (DL-177); the partition by `store_partition`. Item 4: a normal page |
+
+<Badge type="tip" text="FACT" /> The store decision (`store_decision` with `Protocol::Rqp`, H-150, DL-207) decides only whether the decision carries the new snapshot; the outcome does not change. A full document uses its `Cache-Control` and `Vary`. A patched snapshot does not use the `Cache-Control` of D (DL-199); the navigation does not get the stored directives of S, so a credentialed delta exchange gets no consent and is not stored. A hidden response field set counts as a `Set-Cookie` field (H-64).
+
+<Badge type="tip" text="FACT" /> `metric` is true only for `PATCH_CONTENT_REJECTED` of a delta, as in the reference client. `next` is `show` for a full document, a patched snapshot and a normal page, `keep` for a kept S, `webview-load` for a `304` that does not belong to S, a partition change and every failure on the fallback load, and `fallback-load` for every other rejected delta.
+
+<Badge type="tip" text="FACT" /> Tests in `crates/rivqen-session/tests/`: `rqp_navigation_request_*`, `rqp_navigation_304_*`, `rqp_navigation_delta_*`, `rqp_navigation_full_*`, `rqp_navigation_other_*` (inputs from the RQP client fixtures), and the property tests `rqp_navigation_prop_*` (no panic for any status, field lines, body and final URL; the partition of a snapshot is one that the request may write, `public` only under RQP-25; a credentialed exchange is stored only with the consent of H-150; a request without RQP fields and a partition change never give a stored, patched or kept outcome). The run of the client fixtures of the ledger is `rqp_fixtures.rs` (T-03, T-04).
+
 ## 7. Limits
 
 | Item | Limit | On violation |

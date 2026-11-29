@@ -126,7 +126,7 @@ fn input() -> impl Strategy<Value = Input> {
         (0_u64..3).prop_map(|id| Input::Intercept(InterceptId(id))),
         Just(Input::GetDiff),
         Just(Input::PageFinished),
-        Just(Input::Refresh),
+        any::<bool>().prop_map(|network_valid| Input::Refresh { network_valid }),
         Just(Input::Tick),
         Just(Input::Destroy),
     ]
@@ -155,6 +155,8 @@ fn config(quick: bool) -> LegacyConfig {
         template: TemplateLimits::default(),
         body: BodyLimits::new(4096, DATA_BODY_DEPTH),
         deadlines: Deadlines::from_limits(&rivqen_model::limits::ResourceLimits::default()),
+        max_sessions: 8,
+        support_local_server: false,
     }
 }
 

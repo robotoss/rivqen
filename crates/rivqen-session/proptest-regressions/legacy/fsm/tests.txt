@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc d3f0b1986e5cc449901762a8e629e8d2330155d4c4e53d84023ca25fc4fa001a # shrinks to quick = false, inputs = [(0, Lookup(LookupResult { entry: None, disabled: false, partition_epoch: Epoch(3), site_epoch: Epoch(4) })), (0, Cookie(None))]

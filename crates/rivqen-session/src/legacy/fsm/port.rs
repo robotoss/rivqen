@@ -11,6 +11,7 @@ use rivqen_cache::key::VaryEntry;
 use rivqen_cache::txn::{CacheTransaction, StoredEntry};
 use rivqen_model::http::FieldLine;
 use rivqen_model::ids::{CacheKey, PartitionId};
+use rivqen_url::ParsedUrl;
 
 use crate::legacy::record::{self, LegacyRecord, NewRecord, NotVisible, RequestValues, WriteBasis};
 use crate::legacy::types::VaryKey;
@@ -26,8 +27,8 @@ pub(crate) type CheckVisible = fn(
 /// [`record::vary_entries`].
 pub(crate) type VaryEntries =
     fn(&[FieldLine], &RequestValues<'_>, &VaryKey) -> Option<Vec<VaryEntry>>;
-/// [`record::commit`].
-pub(crate) type Commit = fn(&WriteBasis, &NewRecord<'_>) -> CacheTransaction;
+/// [`record::commit_for`].
+pub(crate) type Commit = fn(&WriteBasis, &ParsedUrl, &NewRecord<'_>) -> CacheTransaction;
 
 /// The record functions of a session. The removal and the disable of a key
 /// always use `record::remove` and `record::disable`.
@@ -38,7 +39,8 @@ pub(crate) struct RecordPort {
     pub(crate) check_visible: CheckVisible,
     /// The `Vary` entries of a commit (CL-12).
     pub(crate) vary_entries: VaryEntries,
-    /// The commit transaction (CL-26, CL-17 field update).
+    /// The commit transaction for the session URL (CL-26, CL-17 field
+    /// update, DL-233 L-3).
     pub(crate) commit: Commit,
 }
 
@@ -47,6 +49,6 @@ impl RecordPort {
     pub(crate) const RECORD: Self = Self {
         check_visible: record::check_visible_in,
         vary_entries: record::vary_entries,
-        commit: record::commit,
+        commit: record::commit_for,
     };
 }

@@ -12,6 +12,21 @@
 //! ([`Step`]), the current document and its delivery (CL-20), the result
 //! (CL-22) and the exchanges. Each part changes only by the rules that name
 //! it. Session FSM section 5 maps these parts to the 13 states of section 1.
+//!
+//! # Deadlines (FSM-05)
+//!
+//! A network wait has a deadline from the send of its request
+//! (`LegacyConfig::deadlines`): the head of the current request by
+//! `send + head_ms`, and the body of a buffered response (a page or a data
+//! body that an outcome or a stream still reads) by `send + total_ms`. At
+//! the end of each input the session gives [`Effect::ScheduleTimer`] for
+//! the earliest deadline when it is not the one already scheduled; with no
+//! wait it gives no timer. A [`Input::Tick`] at or after the deadline of a
+//! wait is a read error of that exchange (not TLS): before the head CL-18
+//! item 1, after it CL-33, for an older generation DL-229 (c). A `Tick`
+//! before every deadline gives no effect. A timer never writes to the
+//! cache by itself: the failure removes or keeps entries as the rule of
+//! the failure says, with the epochs of the opening lookup (DL-229).
 
 use core::fmt;
 use std::collections::VecDeque;
@@ -29,6 +44,7 @@ use rivqen_url::ParsedUrl;
 use super::exchange::{End, Exchange, Head};
 use super::head::Kind;
 use super::port::RecordPort;
+use crate::common::Deadlines;
 use crate::legacy::record::{self, LegacyRecord, NotVisible, RequestValues, WriteBasis};
 use crate::legacy::types::{
     Effect, ExchangeId, Input, InterceptId, LegacyConfig, LookupResult, Now, OpenContext,
@@ -149,11 +165,13 @@ pub(crate) struct Session {
     pub(super) key: CacheKey,
     /// The request target: path and query (CL-09).
     target: String,
-    /// The host of the URL (the site of a commit).
-    pub(super) host: String,
+    /// The URL of the session: the host of a commit (`ParsedUrl::host`)
+    /// and the URL of the host check of `record::commit_for` (DL-233 L-3).
+    pub(super) url: ParsedUrl,
     /// The account is `null` (CL-25).
     pub(super) anonymous: bool,
-    /// The network was valid at the open (CL-10).
+    /// The network is valid (CL-10): at the open, then at each refresh
+    /// (`Input::Refresh`).
     network_valid: bool,
     /// The fields that the platform adds to the request (CL-12).
     pub(super) platform_fields: Vec<FieldLine>,
@@ -184,6 +202,9 @@ pub(crate) struct Session {
     pub(super) current: Option<ExchangeId>,
     /// The number of requests sent: the last exchange id.
     sent: u64,
+    /// The deadline of the last [`Effect::ScheduleTimer`], while a wait
+    /// has it (FSM-05).
+    timer: Option<Instant>,
     /// The dropped exchanges whose head did not arrive yet, oldest first
     /// (at most [`MAX_AWAITED_HEADS`]): their head gives only
     /// `StoreCookies` (CL-11 item 2, DL-229 (e)).
@@ -231,16 +252,6 @@ impl fmt::Debug for Session {
             .field("waiting", &self.waiting.len())
             .finish_non_exhaustive()
     }
-}
-
-/// The host of a serialized origin (`scheme://host[:port]`).
-fn host_of(origin: &str) -> String {
-    let rest = origin.split_once("://").map_or(origin, |(_, rest)| rest);
-    let host = match rest.rsplit_once(':') {
-        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => host,
-        _ => rest,
-    };
-    host.to_ascii_lowercase()
 }
 
 /// The request target of a URL: path and query (CL-09).
@@ -291,7 +302,7 @@ impl Session {
             url_id,
             key,
             target: target_of(&context.url),
-            host: host_of(context.url.origin()),
+            url: context.url,
             anonymous: context.anonymous,
             network_valid: context.network_valid,
             platform_fields: context.platform_fields,
@@ -308,6 +319,7 @@ impl Session {
             exchanges: Vec::new(),
             current: None,
             sent: 0,
+            timer: None,
             awaited_heads: VecDeque::new(),
             generation: 0,
             refreshed: false,
@@ -416,16 +428,76 @@ impl Session {
                 self.callback = true;
                 self.send_message(env, out);
             }
-            Input::Refresh => self.refresh(out),
+            Input::Refresh { network_valid } => {
+                self.network_valid = network_valid;
+                self.refresh(out);
+            }
             Input::Destroy => {
                 self.close(out);
                 return Fate::Gone;
             }
-            // CL-36; FSM-05 deadlines are S3.
-            Input::PageFinished | Input::Tick => {}
+            Input::Tick => self.on_tick(env, out),
+            Input::PageFinished => {} // CL-36
         }
         self.prune(out);
+        self.schedule(env.config.deadlines, out);
         Fate::Stays
+    }
+
+    // --- deadlines (FSM-05) ---
+
+    /// The deadline of the network wait of `exchange`, if it has one: the
+    /// head of the request of the current generation, or the end of a
+    /// buffered body (an outcome or a stream reads it).
+    fn deadline_of(&self, deadlines: Deadlines, exchange: &Exchange) -> Option<Instant> {
+        if exchange.has_ended() {
+            return None;
+        }
+        let ms = match exchange.head {
+            None if self.is_fresh(exchange.id) => deadlines.head_ms,
+            Some(_) if exchange.is_buffered() => deadlines.total_ms,
+            _ => return None,
+        };
+        Some(Instant(exchange.sent_at.0.saturating_add(ms)))
+    }
+
+    /// The timer of the earliest deadline, when it is not the one already
+    /// scheduled (at most [`MAX_EXCHANGES`] exchanges to read).
+    fn schedule(&mut self, deadlines: Deadlines, out: &mut Vec<Effect>) {
+        let next = self
+            .exchanges
+            .iter()
+            .filter_map(|exchange| self.deadline_of(deadlines, exchange))
+            .min();
+        if let Some(at) = next
+            && self.timer != next
+        {
+            out.push(Effect::ScheduleTimer(at));
+        }
+        self.timer = next;
+    }
+
+    /// A deadline passed: each wait whose deadline is at or before now
+    /// fails as a read error (CL-18 item 1 before the head, CL-33 after
+    /// it, DL-229 (c) for an older generation). The adapter gave the
+    /// scheduled timer, so a wait that remains gets a new one.
+    fn on_tick(&mut self, env: &Env<'_>, out: &mut Vec<Effect>) {
+        let now = env.now.mono;
+        if self.timer.is_some_and(|at| at <= now) {
+            self.timer = None;
+        }
+        let due: Vec<ExchangeId> = self
+            .exchanges
+            .iter()
+            .filter(|exchange| {
+                self.deadline_of(env.config.deadlines, exchange)
+                    .is_some_and(|at| at <= now)
+            })
+            .map(|exchange| exchange.id)
+            .collect();
+        for id in due {
+            self.on_failed(id, TransportError::Read, out);
+        }
     }
 
     // --- request flow (CL-08 to CL-12) ---
@@ -462,18 +534,27 @@ impl Session {
             };
             out.push(Effect::ReadCookie);
         } else {
-            // CL-10: no request and no cookie call; the cached page or a
-            // normal load. Without a cookie read the `Vary` match uses no
-            // cookie.
-            self.step = Step::Done;
-            self.choose_entry(env, result.entry.as_ref(), None, out);
-            self.decided = true;
-            if self.entry.is_none() {
-                self.normal_load(false, out);
-            }
-            self.resolve_waiting(out);
+            self.without_network(env, result.entry.as_ref(), out);
         }
         Fate::Stays
+    }
+
+    /// CL-10: no request and no cookie call; the cached page or a normal
+    /// load. Without a cookie read the `Vary` match uses no cookie
+    /// (DL-228 item 3).
+    fn without_network(
+        &mut self,
+        env: &Env<'_>,
+        stored: Option<&StoredEntry>,
+        out: &mut Vec<Effect>,
+    ) {
+        self.step = Step::Done;
+        self.choose_entry(env, stored, None, out);
+        self.decided = true;
+        if self.entry.is_none() {
+            self.normal_load(false, out);
+        }
+        self.resolve_waiting(out);
     }
 
     /// The visible entry of the generation (CL-12, CL-40). A damaged entry
@@ -540,6 +621,12 @@ impl Session {
         let Step::Cookie { stored } = core::mem::replace(&mut self.step, Step::Done) else {
             return;
         };
+        if !self.network_valid {
+            // A refresh without a network came while the cookie read of an
+            // earlier generation ran (CL-35): CL-10 for the new generation.
+            self.without_network(env, stored.as_deref(), out);
+            return;
+        }
         self.choose_entry(env, stored.as_deref(), cookie, out);
         let request = LegacyRequest {
             accept_diff: env.config.accept_diff,
@@ -560,7 +647,8 @@ impl Session {
         let id = ExchangeId(self.sent);
         self.request_fields.clone_from(&fields);
         self.request_time = env.now.wall;
-        self.exchanges.push(Exchange::new(id, self.generation));
+        self.exchanges
+            .push(Exchange::new(id, self.generation, env.now.mono));
         self.current = Some(id);
         out.push(Effect::Send(RequestSpec {
             exchange: id,
@@ -846,18 +934,5 @@ impl Doc {
             Source::Response(id) => Some(id),
             Source::Bytes(_) => None,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::host_of;
-
-    #[test]
-    fn host_of_removes_the_scheme_and_the_port() {
-        assert_eq!(host_of("https://Shop.Example.com"), "shop.example.com");
-        assert_eq!(host_of("https://a.example:8443"), "a.example");
-        assert_eq!(host_of("http://[::1]:8080"), "[::1]");
-        assert_eq!(host_of("http://[::1]"), "[::1]");
     }
 }

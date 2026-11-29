@@ -65,6 +65,18 @@ pub struct LegacyConfig {
     pub body: BodyLimits,
     /// The deadlines of the network waits (FSM-05, WP-08 S4).
     pub deadlines: Deadlines,
+    /// The most open sessions of the engine (WP-08 S4, DL-228): the
+    /// facade sets `maxActiveSessions` of the checked `ResourceLimits`
+    /// (resource limits section 1: 1 to 16, default 8). Over it `open`
+    /// gives `Closed` (fail closed: a normal load). The engine never opens
+    /// more than 256 sessions, whatever this value; `0` opens none.
+    pub max_sessions: usize,
+    /// CL-37 (D-39, DL-109): the app turns the local server mode on.
+    /// Default `false` (D-38); the facade sets `false`. WP-08 S4 adds the
+    /// switch only: no rule reads it yet, so with `true` a `200` that is
+    /// not a legacy response is still a normal load (CL-14), as in the
+    /// reference client model.
+    pub support_local_server: bool,
 }
 
 /// The key of the keyed digests of the `Vary` values (identity section 1,
@@ -84,7 +96,8 @@ pub struct OpenContext {
     /// The account is `null` (CL-05): a credentialed exchange never commits
     /// (CL-25, DL-123); a first load without credentials commits.
     pub anonymous: bool,
-    /// The network is valid (CL-10).
+    /// The network is valid at the open (CL-10); a refresh gives its own
+    /// state ([`Input::Refresh`]).
     pub network_valid: bool,
     /// The request field lines that the platform adds to the request
     /// (for example `accept-encoding`, `accept-language`): the values of
@@ -191,8 +204,13 @@ pub enum Input {
     GetDiff,
     /// The page finished loading (CL-36: no effect).
     PageFinished,
-    /// The app reloads the session (CL-35).
-    Refresh,
+    /// The app reloads the session (CL-35). `network_valid`: the network
+    /// is valid at the refresh (CL-10): without it the new generation sends
+    /// no request and reads no cookie (WP-08 S4, DL-228).
+    Refresh {
+        /// The network is valid now (CL-10).
+        network_valid: bool,
+    },
     /// The app destroys the session (CL-34).
     Destroy,
     /// A deadline of an [`Effect::ScheduleTimer`] passed (FSM-05).
@@ -236,7 +254,10 @@ impl fmt::Debug for Input {
             Self::Intercept(id) => f.debug_tuple("Intercept").field(id).finish(),
             Self::GetDiff => f.write_str("GetDiff"),
             Self::PageFinished => f.write_str("PageFinished"),
-            Self::Refresh => f.write_str("Refresh"),
+            Self::Refresh { network_valid } => f
+                .debug_struct("Refresh")
+                .field("network_valid", network_valid)
+                .finish(),
             Self::Destroy => f.write_str("Destroy"),
             Self::Tick => f.write_str("Tick"),
         }

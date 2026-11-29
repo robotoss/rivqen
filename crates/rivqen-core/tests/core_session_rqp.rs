@@ -389,6 +389,80 @@ fn core_session_flow_rqp_first_visit_then_stored_snapshot() {
     );
 }
 
+/// A first visit of `FX-RQ-C05-TYPE-UPPERCASE` stores its page in `store`;
+/// then a navigation to the same URL with the nonce of
+/// `FX-RQ-C08-SCRIPT` gets a delta with a script (`PATCH_CONTENT_REJECTED`).
+/// The actions of the end of that response.
+#[test]
+fn core_session_flow_rqp_rejected_delta_content_emits_the_metric() {
+    let first = client_inputs(client_fixture("FX-RQ-C05-TYPE-UPPERCASE").unwrap()).unwrap();
+    let script = client_inputs(client_fixture("FX-RQ-C08-SCRIPT").unwrap()).unwrap();
+    assert_eq!(first.url, script.url, "one cache key");
+    let mut config = EngineConfig::default();
+    config.protocols.rqp_allowlist = first.allowlist.clone();
+    let mut engine = Engine::new(config).unwrap();
+    let mut store = FakeStore::new();
+    store.recover(UnixTime(WALL)).unwrap();
+
+    let navigate = |engine: &mut Engine,
+                    store: &mut FakeStore,
+                    inputs: &rivqen_testkit::rqp_client::ClientInputs,
+                    mono: u64| {
+        let mut open = request(&inputs.url);
+        open.nonce = Some(inputs.nonce.0);
+        let (handle, actions) = engine.open(now(mono), open);
+        let [Action::CacheLookup(lookup), Action::ScheduleTimer(_)] = actions.as_slice() else {
+            panic!("{actions:?}");
+        };
+        let key = lookup.request;
+        let answer = LookupResult::new(
+            store
+                .read(key.partition, &key.key, UnixTime(WALL))
+                .unwrap()
+                .map(Snapshot::new),
+            store.partition_epoch(key.partition).unwrap(),
+            store.site_epoch().unwrap(),
+        );
+        let actions = engine.handle(now(mono + 1), handle, Event::CacheResult(answer));
+        let Some(Action::SendHttpRequest(spec)) = actions.first() else {
+            panic!("{actions:?}");
+        };
+        let id = spec.request;
+        let mut head = ResponseMeta::new(
+            id,
+            inputs.status,
+            inputs.response_fields.clone(),
+            inputs.final_url.clone(),
+        );
+        head.fields_visible = true;
+        head.credentials = Credentials::Absent;
+        engine.handle(now(mono + 2), handle, Event::HttpResponseHead(head));
+        let chunk = BodyChunk::new(id, inputs.body.clone());
+        engine.handle(now(mono + 3), handle, Event::HttpBodyChunk(chunk));
+        let actions = engine.handle(now(mono + 4), handle, Event::HttpCompleted(id));
+        for action in &actions {
+            if let Action::CommitCache(txn) = action {
+                store.apply(txn.clone().into_transaction()).unwrap();
+            }
+        }
+        actions
+    };
+    navigate(&mut engine, &mut store, &first, 0);
+    let actions = navigate(&mut engine, &mut store, &script, 100);
+    let metrics: Vec<_> = actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::EmitMetric(metric) => Some(metric.code),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        metrics,
+        vec![rivqen_model::error::ErrorCode::PatchContentRejected],
+        "{actions:?}"
+    );
+}
+
 /// Opens an RQP session for `url` and answers its lookup with nothing
 /// found: the handle and the id of its request.
 fn open_and_send(engine: &mut Engine, url: &str) -> (SessionHandle, RequestId) {

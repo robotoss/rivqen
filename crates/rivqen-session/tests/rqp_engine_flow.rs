@@ -867,6 +867,96 @@ fn rqp_engine_cache_304_that_the_store_rules_refuse_removes_s() {
     assert_request_writer(txn, Partition::Scoped(P));
 }
 
+/// The whole response of exchange 0 with the facts `visible` and
+/// `credentials`: the effects of the head, the body and the end.
+fn respond_facts(
+    engine: &mut RqpEngine,
+    id: rivqen_session::common::SessionId,
+    status: u16,
+    fields: &[rivqen_model::http::FieldLine],
+    body: &[u8],
+    visible: bool,
+    credentials: Credentials,
+) -> Vec<RqpEffect> {
+    let input = RqpInput::ResponseHead(Box::new(RqpResponseHead {
+        exchange: ExchangeId(0),
+        status,
+        fields: fields.to_vec(),
+        final_url: URL.to_owned(),
+        redirected: false,
+        fields_visible: visible,
+        credentials,
+    }));
+    let mut out = engine.handle(at(1), id, input);
+    if !body.is_empty() {
+        out.extend(engine.handle(at(1), id, chunk(0, body)));
+    }
+    out.extend(engine.handle(at(1), id, end(0)));
+    out
+}
+
+#[test]
+fn rqp_engine_cache_patched_result_that_the_store_rules_refuse_writes_nothing() {
+    let s = scoped(DELTA);
+    let answer = lookup(Some(entry_of(&s, &[])), None);
+    let (mut engine, id, _) = sent(config(), Some(nonce_of(DELTA)), answer);
+    // Credentials of an unknown kind and no consent of the app: P is shown
+    // but not stored.
+    let effects = respond_facts(
+        &mut engine,
+        id,
+        200,
+        &fields(DELTA),
+        &body(DELTA),
+        true,
+        Credentials::Unknown,
+    );
+    assert!(shown(&effects).is_some(), "{effects:?}");
+    closed_with(&effects, RqpOutcome::Patched, None);
+    assert_eq!(writes(&effects).len(), 0, "{effects:?}");
+}
+
+#[test]
+fn rqp_engine_cache_304_with_set_cookie_writes_nothing() {
+    let s = scoped(NOT_MODIFIED);
+    let answer = lookup(Some(entry_of(&s, &[])), None);
+    let (mut engine, id, _) = sent(config(), Some(nonce()), answer);
+    let mut fields = confirm(NOT_MODIFIED);
+    fields.push(rivqen_model::http::FieldLine::new("set-cookie", "a=1"));
+    let effects = respond_facts(
+        &mut engine,
+        id,
+        304,
+        &fields,
+        b"",
+        true,
+        Credentials::Absent,
+    );
+    assert_eq!(shown(&effects), Some(s.original.as_slice()));
+    closed_with(&effects, RqpOutcome::NotModified, None);
+    assert_eq!(writes(&effects).len(), 0, "{effects:?}");
+}
+
+#[test]
+fn rqp_engine_cache_304_with_hidden_fields_writes_nothing() {
+    let s = scoped(NOT_MODIFIED);
+    let answer = lookup(Some(entry_of(&s, &[])), None);
+    let (mut engine, id, _) = sent(config(), Some(nonce()), answer);
+    let fields = confirm(NOT_MODIFIED);
+    let effects = respond_facts(
+        &mut engine,
+        id,
+        304,
+        &fields,
+        b"",
+        false,
+        Credentials::Absent,
+    );
+    assert_eq!(shown(&effects), Some(s.original.as_slice()));
+    closed_with(&effects, RqpOutcome::NotModified, None);
+    assert_eq!(writes(&effects).len(), 0, "{effects:?}");
+}
+
 #[test]
 fn rqp_engine_cache_credentialed_304_without_consent_writes_nothing() {
     let s = scoped(NOT_MODIFIED);

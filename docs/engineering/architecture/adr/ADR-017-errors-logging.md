@@ -35,7 +35,7 @@ Option 1: no ignored error; every error is typed, carries a stable code with a c
 
 | Check | Evidence |
 |---|---|
-| Catalog in code | `rivqen-model::error`: `ErrorCode` (19 codes with `as_str`, `category`, `fallback`), `Category`, `FallbackHint`, trait `HasErrorCode`; every error type of `rivqen-proto` and `rivqen-core` implements it |
+| Catalog in code | `rivqen-model::error`: `ErrorCode` (19 codes at WP-05, 20 since `STORAGE_UNAVAILABLE` of WP-07 S1, H-148; with `as_str`, `category`, `fallback`), `Category`, `FallbackHint`, trait `HasErrorCode`; every error type of `rivqen-proto` and `rivqen-core` implements it |
 | Context without data | `RivqenError` with a safe `Context` (operation name, no value); `Engine::new` gives `CONFIG_INVALID` and names the limit, never the value (DL-155, H-141) |
 | Panic paths forbidden | Workspace lints deny `unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`, `indexing_slicing`, `arithmetic_side_effects`, `let_underscore_must_use`, `print_stdout`, `print_stderr`; `unused_must_use` is an error |
 | Redaction | Hand-written `Debug` for `FieldLine`, `Nonce`, `PatchOp`, digests and identifiers (8-character prefix), JSON values and events, `ResponseHead` errors; marker scan tests plant secrets and check that no `Debug` or `Display` shows them (`model_debug.rs`, `core_types.rs` and the text tests of `rivqen-proto`) |

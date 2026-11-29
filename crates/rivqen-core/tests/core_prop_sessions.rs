@@ -115,9 +115,10 @@ struct Canned {
     body: Vec<u8>,
 }
 
-/// The responses of the RQP fixtures, then of the legacy fixtures.
+/// The responses of the RQP fixtures and of the legacy fixtures.
 struct Menu {
-    responses: Vec<Canned>,
+    rqp: Vec<Canned>,
+    legacy: Vec<Canned>,
     /// The nonce of [`RQP_DELTA`] (the delta is bound to it).
     delta_nonce: [u8; 16],
 }
@@ -167,7 +168,7 @@ fn menu() -> &'static Menu {
             .unwrap()
             .nonce
             .unwrap();
-        let responses = vec![
+        let rqp = vec![
             full,
             rqp(RQP_DELTA),
             Canned {
@@ -192,6 +193,8 @@ fn menu() -> &'static Menu {
                 fields: Vec::new(),
                 body: b"error".to_vec(),
             },
+        ];
+        let legacy = vec![
             // CS03: a first load, then a `304`.
             legacy_response("FX-LEG-CL-CS03-Q", 0),
             legacy_response("FX-LEG-CL-CS03-Q", 1),
@@ -202,7 +205,8 @@ fn menu() -> &'static Menu {
             legacy_response("FX-LEG-CL-CS08-Q", 1),
         ];
         Menu {
-            responses,
+            rqp,
+            legacy,
             delta_nonce: rqp_client::nonce(&nonce).unwrap().0,
         }
     })
@@ -215,6 +219,21 @@ enum Proto {
     Legacy,
     None,
 }
+
+/// The response `kind` for a session of `proto`: below
+/// [`OWN_KINDS`] one of its own protocol, else one of the other protocol.
+fn canned(proto: Proto, kind: u8) -> &'static Canned {
+    let menu = menu();
+    let (own, other) = match proto {
+        Proto::Legacy => (&menu.legacy, &menu.rqp),
+        Proto::Rqp | Proto::None => (&menu.rqp, &menu.legacy),
+    };
+    let list = if kind < OWN_KINDS { own } else { other };
+    &list[usize::from(kind) % list.len()]
+}
+
+/// The kinds below this one are responses of the protocol of the session.
+const OWN_KINDS: u8 = 12;
 
 /// One step of a run. Indexes pick modulo the number of items.
 #[derive(Debug, Clone)]
@@ -236,14 +255,14 @@ enum Op {
     Head {
         h: usize,
         req: u8,
-        kind: usize,
+        kind: u8,
         credentials: u8,
         redirected: bool,
     },
     Chunk {
         h: usize,
         req: u8,
-        kind: usize,
+        kind: u8,
         part: u8,
     },
     End {
@@ -253,7 +272,7 @@ enum Op {
     Respond {
         h: usize,
         req: u8,
-        kind: usize,
+        kind: u8,
         credentials: u8,
         pieces: u8,
     },
@@ -278,12 +297,24 @@ enum Op {
         other: bool,
     },
     Pressure,
+    /// A whole navigation: the open, the lookup answer, the cookie
+    /// answer, the response in `pieces` chunks with `WebViewReady` at the
+    /// position `ready`, then (with `leave`) the cancel.
+    Flow {
+        legacy: bool,
+        other: bool,
+        nonce: bool,
+        kind: u8,
+        pieces: u8,
+        ready: u8,
+        leave: bool,
+    },
 }
 
 fn op() -> impl Strategy<Value = Op> {
     let h = 0_usize..6;
     let req = 0_u8..4;
-    let kind = 0_usize..13;
+    let kind = 0_u8..16;
     prop_oneof![
         3 => (0_u8..5, any::<bool>(), any::<bool>(), prop::bool::weighted(0.9)).prop_map(
             |(target, other, nonce, network)| Op::Open { target, other, nonce, network }
@@ -300,11 +331,29 @@ fn op() -> impl Strategy<Value = Op> {
             |(h, req, kind, credentials, pieces)| Op::Respond { h, req, kind, credentials, pieces }
         ),
         1 => (h.clone(), req, 0_u8..4).prop_map(|(h, req, kind)| Op::Fail { h, req, kind }),
-        2 => (h.clone(), 0_u8..5).prop_map(|(h, advance)| Op::Tick { h, advance }),
+        2 => (h.clone(), 0_u8..7).prop_map(|(h, advance)| Op::Tick { h, advance }),
         3 => (h.clone(), 0_u8..7).prop_map(|(h, which)| Op::View { h, which }),
         1 => (h, 0_u8..3).prop_map(|(h, how)| Op::Cancel { h, how }),
         1 => any::<bool>().prop_map(|other| Op::PartitionChanged { other }),
         1 => Just(Op::Pressure),
+        4 => (
+            any::<bool>(),
+            any::<bool>(),
+            any::<bool>(),
+            0_u8..OWN_KINDS,
+            1_u8..5,
+            0_u8..7,
+            prop::bool::weighted(0.7),
+        )
+            .prop_map(|(legacy, other, nonce, kind, pieces, ready, leave)| Op::Flow {
+                legacy,
+                other,
+                nonce,
+                kind,
+                pieces,
+                ready,
+                leave,
+            }),
     ]
 }
 
@@ -529,25 +578,26 @@ impl Run {
         self.event(index, Event::CacheResult(answer))
     }
 
-    /// The request id `req` of the track: a sent one, or one that was
-    /// never sent.
+    /// The request id `req` of the track: the last sent one (0, 1), the
+    /// first (2), or one that was never sent (3, or no request yet).
     fn request(&self, index: usize, req: u8) -> RequestId {
         let sends = &self.tracks[index].sends;
-        if sends.is_empty() || req == 3 {
-            return RequestId::new(7);
+        match (req, sends.first(), sends.last()) {
+            (0 | 1, _, Some(last)) => *last,
+            (2, Some(first), _) => *first,
+            _ => RequestId::new(7),
         }
-        sends[usize::from(req) % sends.len()]
     }
 
     fn head(
         &mut self,
         index: usize,
         id: RequestId,
-        kind: usize,
+        kind: u8,
         credentials: u8,
         redirected: bool,
     ) -> TestCaseResult {
-        let canned = &menu().responses[kind];
+        let canned = canned(self.tracks[index].proto, kind);
         let url = self.tracks[index].url.clone();
         let mut head = ResponseMeta::new(id, canned.status, canned.fields.clone(), url);
         head.redirected = redirected;
@@ -609,7 +659,7 @@ impl Run {
             Op::Chunk { h, req, kind, part } => {
                 let index = pick(h);
                 let id = self.request(index, req);
-                let body = &menu().responses[kind].body;
+                let body = &canned(self.tracks[index].proto, kind).body;
                 let bytes = part_of(body, part).to_vec();
                 self.event(index, Event::HttpBodyChunk(BodyChunk::new(id, bytes)))
             }
@@ -628,7 +678,7 @@ impl Run {
                 let index = pick(h);
                 let id = self.request(index, req);
                 self.head(index, id, kind, credentials, false)?;
-                let body = &menu().responses[kind].body;
+                let body = &canned(self.tracks[index].proto, kind).body;
                 for piece in split(body, usize::from(pieces)) {
                     self.event(index, Event::HttpBodyChunk(BodyChunk::new(id, piece)))?;
                 }
@@ -646,7 +696,8 @@ impl Run {
                 self.event(index, Event::HttpFailed(HttpFailure::new(id, kind)))
             }
             Op::Tick { h, advance } => {
-                self.mono += [0, 1_000, 15_000, 30_000, PAST_EVERY_DEADLINE][usize::from(advance)];
+                self.mono +=
+                    [0, 0, 1_000, 1_000, 15_000, 30_000, PAST_EVERY_DEADLINE][usize::from(advance)];
                 let at = Instant(self.mono);
                 self.event(pick(h), Event::Tick(at))
             }
@@ -669,8 +720,76 @@ impl Run {
                     _ => self.event(index, Event::PartitionChanged),
                 }
             }
+            Op::Flow {
+                legacy,
+                other,
+                nonce,
+                kind,
+                pieces,
+                ready,
+                leave,
+            } => self.flow(legacy, other, nonce, kind, pieces, ready, leave),
             Op::Open { .. } | Op::PartitionChanged { .. } | Op::Pressure => Ok(()),
         }
+    }
+
+    /// The steps of [`Op::Flow`].
+    #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+    fn flow(
+        &mut self,
+        legacy: bool,
+        other: bool,
+        nonce: bool,
+        kind: u8,
+        pieces: u8,
+        ready: u8,
+        leave: bool,
+    ) -> TestCaseResult {
+        self.open(if legacy { 2 } else { 0 }, other, nonce, true)?;
+        let index = self.tracks.len() - 1;
+        while !self.tracks[index].lookups.is_empty() {
+            self.mono += 1;
+            self.answer(index, 0)?;
+        }
+        if self.tracks[index].cookie {
+            self.tracks[index].cookie = false;
+            self.event(index, Event::Cookie(None))?;
+        }
+        let ready = usize::from(ready);
+        let id = self.request(index, 0);
+        let body = &canned(self.tracks[index].proto, kind).body;
+        let parts = split(body, usize::from(pieces));
+        let mut position = 0;
+        let mut step = |run: &mut Self, event: Event| -> TestCaseResult {
+            if position == ready && legacy {
+                run.event(index, Event::WebViewReady)?;
+            }
+            position += 1;
+            run.mono += 1;
+            run.event(index, event)
+        };
+        // The head, then the chunks, then the end.
+        let head = canned(self.tracks[index].proto, kind);
+        let mut meta = ResponseMeta::new(
+            id,
+            head.status,
+            head.fields.clone(),
+            self.tracks[index].url.clone(),
+        );
+        meta.fields_visible = true;
+        meta.credentials = Credentials::Absent;
+        step(self, Event::HttpResponseHead(meta))?;
+        for part in parts {
+            step(self, Event::HttpBodyChunk(BodyChunk::new(id, part)))?;
+        }
+        step(self, Event::HttpCompleted(id))?;
+        if legacy && ready >= position {
+            self.event(index, Event::WebViewReady)?;
+        }
+        if leave {
+            self.cancel(index)?;
+        }
+        Ok(())
     }
 
     fn partition_changed(&mut self, partition: PartitionId) -> TestCaseResult {

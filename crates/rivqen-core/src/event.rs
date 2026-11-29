@@ -276,9 +276,13 @@ pub enum Event {
     /// The user or app left the page: the same as
     /// [`crate::config::Engine::cancel`].
     NavigationCancelled,
-    /// The account of this session changed: the session stops as with
-    /// [`crate::config::Engine::cancel`]. The revoke of the partition and the
-    /// stop of the other sessions come from
+    /// The account of this session changed: the session stops as a
+    /// partition change stops it (DL-238 L-1), not as
+    /// [`crate::config::Engine::cancel`]: its result (RQP:
+    /// `AUTH_PARTITION_CHANGED`), a normal load when the web view got
+    /// nothing (FSM-06), and `SessionClosed`. This event does not do the
+    /// account change: the revoke of the partition and the stop of the other
+    /// sessions come only from
     /// [`crate::config::Engine::on_partition_changed`].
     PartitionChanged,
     /// The OS asked to reduce memory. No action for one session.

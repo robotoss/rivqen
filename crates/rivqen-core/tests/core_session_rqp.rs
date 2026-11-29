@@ -388,3 +388,154 @@ fn core_session_flow_rqp_first_visit_then_stored_snapshot() {
             .is_some()
     );
 }
+
+/// Opens an RQP session for `url` and answers its lookup with nothing
+/// found: the handle and the id of its request.
+fn open_and_send(engine: &mut Engine, url: &str) -> (SessionHandle, RequestId) {
+    let (handle, _) = engine.open(now(0), request(url));
+    let answer = LookupResult::new(
+        None,
+        rivqen_cache::txn::Epoch(0),
+        rivqen_cache::txn::Epoch(0),
+    );
+    let actions = engine.handle(now(1), handle, Event::CacheResult(answer));
+    let Some(Action::SendHttpRequest(spec)) = actions.first() else {
+        panic!("{actions:?}");
+    };
+    (handle, spec.request)
+}
+
+/// The HTTP events of the request `request`.
+fn http_events(request: RequestId) -> Vec<Event> {
+    vec![
+        Event::HttpResponseHead(ResponseMeta::new(request, 200, Vec::new(), URL.to_owned())),
+        Event::HttpBodyChunk(BodyChunk::new(request, b"<p>".to_vec())),
+        Event::HttpCompleted(request),
+        Event::HttpFailed(HttpFailure::new(request, HttpFailureKind::Read)),
+    ]
+}
+
+/// The failure of the request `request` of `handle` ends the session with
+/// a normal load (FSM-06): the id reaches the session.
+fn assert_own_id_reaches_the_session(engine: &mut Engine, handle: SessionHandle, id: RequestId) {
+    let failure = HttpFailure::new(id, HttpFailureKind::Connection);
+    let actions = engine.handle(now(3), handle, Event::HttpFailed(failure));
+    assert_eq!(shape(&actions).first(), Some(&load(URL)), "{actions:?}");
+    assert_eq!(actions.last(), Some(&Action::SessionClosed));
+}
+
+#[test]
+fn core_session_handle_request_ids_two_sessions_get_different_ids() {
+    // Data model section 1, DL-238 M-2: one counter for the engine.
+    let mut engine = rqp_engine();
+    let (_, first) = open_and_send(&mut engine, URL);
+    let (_, second) = open_and_send(&mut engine, "https://shop.example.com/other");
+    assert_ne!(first, second);
+}
+
+#[test]
+fn core_session_handle_request_ids_event_with_the_id_of_another_session_gives_no_action() {
+    let mut engine = rqp_engine();
+    let (mine, my_id) = open_and_send(&mut engine, URL);
+    let (theirs, their_id) = open_and_send(&mut engine, "https://shop.example.com/other");
+    for event in http_events(their_id) {
+        let what = format!("{event:?}");
+        assert_eq!(engine.handle(now(2), mine, event), Vec::new(), "{what}");
+    }
+    for event in http_events(my_id) {
+        let what = format!("{event:?}");
+        assert_eq!(engine.handle(now(2), theirs, event), Vec::new(), "{what}");
+    }
+    assert_own_id_reaches_the_session(&mut engine, mine, my_id);
+}
+
+#[test]
+fn core_session_handle_request_ids_unknown_id_gives_no_action() {
+    let mut engine = rqp_engine();
+    let (handle, id) = open_and_send(&mut engine, URL);
+    for unknown in [
+        RequestId::new(id.get().wrapping_add(1)),
+        RequestId::new(u64::MAX),
+    ] {
+        for event in http_events(unknown) {
+            let what = format!("{event:?}");
+            assert_eq!(engine.handle(now(2), handle, event), Vec::new(), "{what}");
+        }
+    }
+    assert_own_id_reaches_the_session(&mut engine, handle, id);
+}
+
+/// The actions of the session `handle` in the stop of
+/// `on_partition_changed`.
+fn stop_by_call(engine: &mut Engine, handle: SessionHandle) -> Vec<Action> {
+    let stopped = engine.on_partition_changed(now(2), PARTITION);
+    stopped
+        .into_iter()
+        .find(|(h, _)| *h == handle)
+        .map(|(_, actions)| actions)
+        .expect("the session stops")
+}
+
+#[test]
+fn core_session_partition_event_stops_an_rqp_session_as_a_partition_change() {
+    // DL-238 L-1, CR-2: the stop, not the cancel: the normal load (nothing
+    // was delivered), the result with AUTH_PARTITION_CHANGED, the close; no
+    // revoke (that stays with `on_partition_changed`).
+    for sent in [false, true] {
+        let mut by_event = rqp_engine();
+        let mut by_call = rqp_engine();
+        let (one, two) = if sent {
+            (
+                open_and_send(&mut by_event, URL).0,
+                open_and_send(&mut by_call, URL).0,
+            )
+        } else {
+            (
+                by_event.open(now(0), request(URL)).0,
+                by_call.open(now(0), request(URL)).0,
+            )
+        };
+        let actions = by_event.handle(now(2), one, Event::PartitionChanged);
+        assert_eq!(actions, stop_by_call(&mut by_call, two), "sent={sent}");
+        let [
+            Action::LoadNormally(LoadUrl { url, .. }),
+            Action::Result(result),
+            Action::SessionClosed,
+        ] = actions.as_slice()
+        else {
+            panic!("{actions:?}");
+        };
+        assert_eq!(url, URL);
+        assert_eq!(
+            result.error,
+            Some(rivqen_model::error::ErrorCode::AuthPartitionChanged)
+        );
+        let Outcome::Fallback(reason) = result.outcome else {
+            panic!("{result:?}");
+        };
+        assert_eq!(
+            reason.code,
+            Some(rivqen_model::error::ErrorCode::AuthPartitionChanged)
+        );
+        assert_no_action(&mut by_event, one);
+    }
+}
+
+#[test]
+fn core_session_partition_event_stops_only_its_session() {
+    let mut engine = rqp_engine();
+    let (mine, _) = open_and_send(&mut engine, URL);
+    let (theirs, their_id) = open_and_send(&mut engine, "https://shop.example.com/other");
+    let actions = engine.handle(now(2), mine, Event::PartitionChanged);
+    assert_eq!(actions.last(), Some(&Action::SessionClosed));
+    assert!(
+        !actions.iter().any(|a| matches!(a, Action::CommitCache(_))),
+        "{actions:?}"
+    );
+    let failure = HttpFailure::new(their_id, HttpFailureKind::Connection);
+    let goes_on = engine.handle(now(3), theirs, Event::HttpFailed(failure));
+    assert_eq!(
+        shape(&goes_on).first(),
+        Some(&load("https://shop.example.com/other"))
+    );
+}

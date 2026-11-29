@@ -16,8 +16,8 @@ use rivqen_session::legacy::types::{
     Effect, Input, InterceptId as LegacyInterceptId, LookupResult,
 };
 
-use super::rqp::{exchange, request_id, transport};
-use super::{Kind, Out, Sessions};
+use super::rqp::transport;
+use super::{Kind, Out, Sessions, Slot};
 use crate::action::{
     Action, CacheKey, CacheTxn, Document, FallbackReason, InterceptAnswer, LegacyCodes, LookupSpec,
     NavigationResult, Outcome, PageMessage, RequestSpec,
@@ -25,12 +25,13 @@ use crate::action::{
 use crate::event::{Event, InterceptId, Snapshot};
 
 /// The inputs of a legacy session for `event`, in order (none, one or
-/// two).
+/// two). An HTTP event with a request id that the handle `slot` did not
+/// give has no input (DL-238 M-2).
 ///
 /// `WebViewReady` is the step `bind_client`, then the step `client_ready`:
 /// the session presents at the state where both hold (CL-20 items 2, 3 and
 /// 7). `PageRendered` is the step `page_finished` (CL-36).
-pub(super) fn inputs(event: Event) -> Vec<Input> {
+pub(super) fn inputs(event: Event, slot: &Slot) -> Vec<Input> {
     match event {
         Event::CacheResult(result) => vec![Input::Lookup(Box::new(LookupResult {
             entry: result.request.map(Snapshot::into_entry),
@@ -38,30 +39,44 @@ pub(super) fn inputs(event: Event) -> Vec<Input> {
             partition_epoch: result.request_epoch,
             site_epoch: result.site_epoch,
         }))],
-        Event::HttpResponseHead(meta) => vec![Input::ResponseHead {
-            exchange: exchange(meta.request),
-            status: meta.status,
-            fields: meta.fields,
-        }],
-        Event::HttpBodyChunk(chunk) => vec![Input::BodyChunk {
-            exchange: exchange(chunk.request),
-            bytes: chunk.bytes,
-        }],
-        Event::HttpCompleted(request) => vec![Input::BodyEnd {
-            exchange: exchange(request),
-        }],
-        Event::HttpFailed(failure) => vec![Input::TransportFailed {
-            exchange: exchange(failure.request),
-            error: transport(failure.kind),
-        }],
+        Event::HttpResponseHead(meta) => slot
+            .exchange(meta.request)
+            .map(|exchange| Input::ResponseHead {
+                exchange,
+                status: meta.status,
+                fields: meta.fields,
+            })
+            .into_iter()
+            .collect(),
+        Event::HttpBodyChunk(chunk) => slot
+            .exchange(chunk.request)
+            .map(|exchange| Input::BodyChunk {
+                exchange,
+                bytes: chunk.bytes,
+            })
+            .into_iter()
+            .collect(),
+        Event::HttpCompleted(request) => slot
+            .exchange(request)
+            .map(|exchange| Input::BodyEnd { exchange })
+            .into_iter()
+            .collect(),
+        Event::HttpFailed(failure) => slot
+            .exchange(failure.request)
+            .map(|exchange| Input::TransportFailed {
+                exchange,
+                error: transport(failure.kind),
+            })
+            .into_iter()
+            .collect(),
         Event::Tick(_) => vec![Input::Tick],
         Event::WebViewReady => vec![Input::BindClient, Input::ClientReady],
         Event::PageRendered => vec![Input::PageFinished],
         Event::Cookie(cookie) => vec![Input::Cookie(cookie.map(Secret::into_inner))],
         Event::Intercept(InterceptId(id)) => vec![Input::Intercept(LegacyInterceptId(id))],
         Event::PageMessageRequest => vec![Input::GetDiff],
-        // No legacy input; the cancel and the partition change are
-        // `Engine::cancel`.
+        // No legacy input; the cancel is `Engine::cancel` and the partition
+        // change `Engine::stop`.
         Event::BridgeReady
         | Event::NavigationCancelled
         | Event::PartitionChanged
@@ -110,11 +125,15 @@ fn map(out: &mut Out<'_>, effects: Vec<Effect>) {
                 public: None,
             })),
             Effect::ReadCookie => out.push(Action::ReadCookie),
-            Effect::Send(spec) => out.push(Action::SendHttpRequest(RequestSpec {
-                request: request_id(spec.exchange),
-                fields: spec.fields,
-                fallback: false,
-            })),
+            Effect::Send(spec) => match out.request(spec.exchange) {
+                Some(id) => out.push(Action::SendHttpRequest(RequestSpec {
+                    request: id,
+                    fields: spec.fields,
+                    fallback: false,
+                })),
+                // No request id: the session cannot get its answers.
+                None => out.defect(),
+            },
             Effect::StoreCookies(values) => out.push(Action::StoreCookies(
                 values.into_iter().map(Secret::new).collect(),
             )),

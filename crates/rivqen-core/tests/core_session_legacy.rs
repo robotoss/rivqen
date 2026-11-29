@@ -512,9 +512,151 @@ fn core_session_generation_navigation_cancelled_is_cancel() {
     let by_call = adapter.cancel(two);
     assert_eq!(shape(&by_event), shape(&by_call));
     assert_eq!(by_event.last(), Some(&Action::SessionClosed));
-    let (three, _) = adapter.open();
-    let by_partition_event = adapter.event(three, Event::PartitionChanged);
-    assert_eq!(shape(&by_partition_event), shape(&by_call));
+}
+
+/// The actions of the session of `handle` in the stop of
+/// `on_partition_changed` of `adapter`.
+fn stop_by_call(adapter: &mut Adapter, handle: SessionHandle) -> Vec<Action> {
+    let stopped = adapter
+        .engine
+        .on_partition_changed(adapter.now(), PARTITION);
+    let (_, actions) = stopped
+        .into_iter()
+        .find(|(h, _)| *h == handle)
+        .expect("the session stops");
+    actions
+}
+
+#[test]
+fn core_session_partition_event_stops_a_legacy_session_as_a_partition_change() {
+    // DL-238 L-1: not the cancel path: the normal load of FSM-06 (nothing
+    // was delivered), the result, the close; no revoke.
+    let fixture = fixture("FX-LEG-CL-CS01-Q");
+    let mut by_event = Adapter::new(&fixture);
+    let (one, _) = by_event.open();
+    let lookup = by_event.queue.pop_front().unwrap().1;
+    by_event.event(one, lookup);
+    by_event.queue.clear();
+    let actions = by_event.event(one, Event::PartitionChanged);
+
+    let mut by_call = Adapter::new(&fixture);
+    let (two, _) = by_call.open();
+    let lookup = by_call.queue.pop_front().unwrap().1;
+    by_call.event(two, lookup);
+    by_call.queue.clear();
+    let want = stop_by_call(&mut by_call, two);
+
+    assert_eq!(shape(&actions), shape(&want));
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, Action::LoadNormally(LoadUrl { url, .. }) if url == URL)),
+        "{actions:?}"
+    );
+    assert_eq!(results(&actions).len(), 1);
+    assert_eq!(actions.last(), Some(&Action::SessionClosed));
+    assert!(
+        !actions.iter().any(|a| matches!(a, Action::CommitCache(_))),
+        "{actions:?}"
+    );
+    // The session is gone: every event, the cancel and a second partition
+    // event give no action; the engine freed its key, so the key opens
+    // again.
+    assert_eq!(by_event.event(one, Event::Cookie(None)), Vec::new());
+    assert_eq!(by_event.event(one, Event::PartitionChanged), Vec::new());
+    assert_eq!(by_event.cancel(one), Vec::new());
+    let (_, again) = by_event.open();
+    assert!(
+        matches!(again.as_slice(), [Action::CacheLookup(_)]),
+        "{again:?}"
+    );
+}
+
+#[test]
+fn core_session_partition_event_after_a_delivery_gives_no_load() {
+    let fixture = fixture("FX-LEG-CL-CS01-Q");
+    let mut adapter = Adapter::new(&fixture);
+    let (handle, _) = adapter.open();
+    adapter.pump();
+    let ready = adapter.event(handle, Event::WebViewReady);
+    assert_eq!(documents(&ready).len(), 1);
+    let actions = adapter.event(handle, Event::PartitionChanged);
+    assert!(
+        !actions.iter().any(|a| matches!(a, Action::LoadNormally(_))),
+        "{actions:?}"
+    );
+    assert_eq!(results(&actions).len(), 1);
+    assert_eq!(actions.last(), Some(&Action::SessionClosed));
+}
+
+#[test]
+fn core_session_partition_event_stops_only_its_session() {
+    let fixture = fixture("FX-LEG-CL-CS01-Q");
+    let mut adapter = Adapter::new(&fixture);
+    let (mine, _) = adapter.open();
+    adapter.queue.clear();
+    let mut other = OpenRequest::new(
+        "https://shop.example.com/other".to_owned(),
+        PARTITION,
+        Secret::new([1; 32]),
+    );
+    other.platform_fields = vec![platform()];
+    let (theirs, _) = adapter.engine.open(adapter.now(), other);
+    let stopped = adapter.event(mine, Event::PartitionChanged);
+    assert_eq!(stopped.last(), Some(&Action::SessionClosed));
+    // The other session of the same partition goes on.
+    let answer = LookupResult::new(
+        None,
+        rivqen_cache::txn::Epoch(0),
+        rivqen_cache::txn::Epoch(0),
+    );
+    let goes_on = adapter.event(theirs, Event::CacheResult(answer));
+    assert_eq!(shape(&goes_on), ["ReadCookie"]);
+}
+
+/// The request of `handle` after its lookup and an empty cookie.
+fn send(adapter: &mut Adapter, handle: SessionHandle) -> RequestId {
+    let answer = LookupResult::new(
+        None,
+        rivqen_cache::txn::Epoch(0),
+        rivqen_cache::txn::Epoch(0),
+    );
+    adapter.event(handle, Event::CacheResult(answer));
+    let actions = adapter
+        .engine
+        .handle(adapter.now(), handle, Event::Cookie(None));
+    let Some(Action::SendHttpRequest(spec)) = actions.first() else {
+        panic!("{actions:?}");
+    };
+    spec.request
+}
+
+#[test]
+fn core_session_handle_request_ids_legacy_sessions_get_different_ids() {
+    // Data model section 1, DL-238 M-2: one counter for the engine.
+    let fixture = fixture("FX-LEG-CL-CS01-Q");
+    let mut adapter = Adapter::new(&fixture);
+    let (one, _) = adapter.open();
+    let (two, _) = adapter.open_in(OTHER);
+    adapter.queue.clear();
+    let first = send(&mut adapter, one);
+    let second = send(&mut adapter, two);
+    assert_ne!(first, second);
+
+    // The id of the other session gives no action; the own id does.
+    for request in [second, RequestId::new(u64::MAX)] {
+        let failure = HttpFailure::new(request, HttpFailureKind::Connection);
+        assert_eq!(adapter.event(one, Event::HttpFailed(failure)), Vec::new());
+        let head = ResponseMeta::new(request, 200, Vec::new(), URL.to_owned());
+        assert_eq!(
+            adapter.event(one, Event::HttpResponseHead(head)),
+            Vec::new()
+        );
+    }
+    let failure = HttpFailure::new(first, HttpFailureKind::Connection);
+    adapter.event(one, Event::HttpFailed(failure));
+    let ready = adapter.event(one, Event::WebViewReady);
+    assert_eq!(shape(&ready), [format!("LoadNormally({URL})")], "CL-18");
 }
 
 #[test]

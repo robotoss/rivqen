@@ -4,22 +4,72 @@
 //! The cache record of an RQP snapshot (WP-08 S3 contract; cache identity
 //! sections 1 to 4, freshness and store policy, H-157, H-160).
 //!
-//! Owner of the bodies and of the private items: lane L2 (T-02). The public
-//! items are the contract. Until L2 is integrated, no entry is a snapshot
-//! and every write is a removal (fail closed).
-//!
 //! A URL has one entry in a partition (H-160): the key has no `Vary` entry
 //! and the protocol RQP. The entry keeps the original document, the values
 //! of the snapshot (`Validators::rqp`), the page fields and the policy.
+//!
+//! # The record
+//!
+//! A commit writes exactly this form, and a read ([`stored_snapshot`])
+//! accepts only this form:
+//!
+//! - `EntryMeta`: the key and the target partition of the [`WriteBasis`],
+//!   the host, the protocol RQP, no `Vary` entry, no etag, no template tag,
+//!   the snapshot values in `Validators::rqp`, the policy (below), and the
+//!   response time as the store time and the last use.
+//! - `SnapshotBody`: the original document O as the page, no template, no
+//!   data block, the page fields.
+//!
+//! # The policy of a commit
+//!
+//! The manifest members of the snapshot give `ttl_seconds` and `offline`,
+//! with the defaults of manifest and patch section 1.4 for an absent member
+//! (`ttl_seconds` 0, `offline` false). The other members:
+//!
+//! - [`Freshness::Response`] (a full document):
+//!   [`rivqen_cache::policy::from_response_fields`] of the response fields
+//!   and times.
+//! - [`Freshness::Patched`] (the result of a delta, H-157): the
+//!   `Cache-Control` directives, `Expires`, `Date` and `Age` of the stored
+//!   policy of the base entry S, as they were stored; the request time and
+//!   the response time of the delta. The delta has only `no-store` (RQP-01,
+//!   DL-199), so it gives no directive. `Date` and `Age` are not moved and
+//!   not reset: H-157 does not name them, and the stored values make the
+//!   patched snapshot no fresher than another reading does (the apparent
+//!   age still counts from the `Date` of S).
+//!
+//! # Fail closed
+//!
+//! A commit writes nothing that a read would not accept for its key: when
+//! the snapshot is in another partition than the target, when the target is
+//! `public` and the manifest mode is not `public` (H-61), or when U of the
+//! snapshot does not give the key of the basis, [`commit`] gives the
+//! removal of the entry of the basis in place of the replace.
+//!
+//! # Resource limits
+//!
+//! A read runs one markup analysis of the stored page with the limits of
+//! the caller (`split_rqp`: linear, bounded by `max_document_bytes`) and
+//! copies the page once. A commit copies the page, the page fields and the
+//! snapshot values once and parses U once (at most 8 192 bytes,
+//! `rivqen_url::MAX_URL_BYTES`).
+//!
+//! `Debug` of the types of this module writes no URL, field value, digest
+//! or page byte: only versions, counts and lengths.
 
-use rivqen_cache::key::Partition;
+use rivqen_cache::key::{KeyParts, Partition, Protocol, cache_key};
+use rivqen_cache::policy::{EntryPolicy, from_response_fields};
 use rivqen_cache::txn::{
-    CacheTransaction, Epoch, Expect, Preconditions, StoredEntry, TxnOp, Writer,
+    CacheTransaction, EntryMeta, Epoch, Expect, Preconditions, SnapshotBody, StoredEntry, TxnOp,
+    Validators, Writer,
 };
 use rivqen_model::http::FieldLine;
 use rivqen_model::ids::{CacheKey, PartitionId};
+use rivqen_model::safe::PageBytes;
 use rivqen_model::time::UnixTime;
+use rivqen_proto::types::{Mode, SnapshotMeta};
 use rivqen_template::limits::TemplateLimits;
+use rivqen_template::rqp::{RqpDocument, split_rqp};
 use rivqen_url::ParsedUrl;
 
 use super::types::{NewSnapshot, StoredRqp};
@@ -29,14 +79,39 @@ use super::types::{NewSnapshot, StoredRqp};
 /// locale. `partition` is the request partition or `public`.
 #[must_use]
 pub fn entry_key(partition: Partition, url: &ParsedUrl) -> CacheKey {
-    let _ = (partition, url);
-    CacheKey::from_bytes([0; 32])
+    let canonical_url = url.cache_url(&[]);
+    cache_key(&KeyParts {
+        partition,
+        origin: url.origin(),
+        canonical_url: &canonical_url,
+        vary: &[],
+        protocol: Protocol::Rqp,
+        locale: None,
+    })
 }
 
 /// The snapshot of a stored entry, or `None`: another protocol, no snapshot
 /// values, an original document whose markup analysis does not give the
 /// stored values (the page revision with the policy line of the manifest),
 /// or another partition or key than asked.
+///
+/// The checks, in this order; the first one that fails gives `None`:
+///
+/// 1. The protocol is RQP, and the stored partition and key are
+///    `partition` and `key`.
+/// 2. The entry has the form of a commit (module documentation): snapshot
+///    values, no `Vary` entry, no etag, no template tag, no template, no
+///    data block; `ttl_seconds` and `offline` of the policy are the values
+///    of the manifest members; an entry in `public` has the manifest mode
+///    `public` (H-61).
+/// 3. `split_rqp` of the stored page with `limits` succeeds and gives the
+///    stored template revision and the stored block descriptors in order.
+/// 4. The page revision of that analysis with the stored `policy` and
+///    `limits` members is the stored page revision.
+///
+/// The contract gives no URL, and the record does not store one:
+/// [`StoredRqp::url`] is empty, and the caller sets it to U of the URL whose
+/// key it read (a question of the T-02 report).
 #[must_use]
 pub fn stored_snapshot(
     entry: &StoredEntry,
@@ -44,8 +119,15 @@ pub fn stored_snapshot(
     key: CacheKey,
     limits: &TemplateLimits,
 ) -> Option<StoredRqp> {
-    let _ = (entry, partition, key, limits);
-    None
+    let (analysis, meta) = checked_record(entry, partition, key, limits)?;
+    Some(StoredRqp {
+        partition,
+        url: String::new(),
+        original: entry.body.page.as_slice().to_vec(),
+        analysis,
+        meta: meta.clone(),
+        version: entry.version,
+    })
 }
 
 /// Who writes and what it saw (DL-220): the request partition of the
@@ -124,7 +206,13 @@ impl core::fmt::Debug for Freshness<'_> {
 
 /// The transaction that stores `snapshot` under the key of `basis`: a
 /// replace with the original document, the page fields, the snapshot values
-/// in `Validators::rqp` and the policy of `freshness`.
+/// in `Validators::rqp` and the policy of `freshness` (module
+/// documentation).
+///
+/// [`remove`] of `basis` in place of the replace (fail closed) when the
+/// partition of `snapshot` is not the target of `basis`, when the target is
+/// `public` and the manifest mode is not `public`, or when U of `snapshot`
+/// does not parse or does not give the key of `basis` ([`entry_key`]).
 #[must_use]
 pub fn commit(
     basis: &WriteBasis,
@@ -133,8 +221,38 @@ pub fn commit(
     page_fields: &[FieldLine],
     freshness: Freshness<'_>,
 ) -> CacheTransaction {
-    let _ = (snapshot, host, page_fields, freshness);
-    remove(basis)
+    if !writable(basis, snapshot) {
+        return remove(basis);
+    }
+    let policy = policy_of(freshness, &snapshot.meta);
+    let meta = EntryMeta {
+        key: basis.key,
+        partition: basis.target,
+        host: host.to_owned(),
+        protocol: Protocol::Rqp,
+        vary: Vec::new(),
+        validators: Validators {
+            etag: None,
+            template_tag: None,
+            rqp: Some(snapshot.meta.clone()),
+        },
+        policy,
+        stored_at: policy.response_time,
+        last_used_at: policy.response_time,
+    };
+    let body = SnapshotBody {
+        page: PageBytes::new(snapshot.original.clone()),
+        template: None,
+        data: Vec::new(),
+        fields: page_fields.to_vec(),
+    };
+    CacheTransaction {
+        op: TxnOp::Replace {
+            meta: Box::new(meta),
+            body: Box::new(body),
+        },
+        pre: basis.preconditions(),
+    }
 }
 
 /// The transaction that removes the entry of `basis`.
@@ -147,4 +265,102 @@ pub fn remove(basis: &WriteBasis) -> CacheTransaction {
         },
         pre: basis.preconditions(),
     }
+}
+
+/// `ttl_seconds` of a manifest without the member (manifest and patch
+/// section 1.4).
+const DEFAULT_TTL_SECONDS: u32 = 0;
+
+/// The `ttl_seconds` of the manifest members of `meta`, or the default.
+fn ttl_of(meta: &SnapshotMeta) -> u32 {
+    meta.policy
+        .and_then(|policy| policy.ttl_seconds)
+        .unwrap_or(DEFAULT_TTL_SECONDS)
+}
+
+/// The `offline` of the manifest members of `meta`, or the default `false`.
+fn offline_of(meta: &SnapshotMeta) -> bool {
+    meta.policy
+        .and_then(|policy| policy.offline)
+        .unwrap_or(false)
+}
+
+/// True when an entry with the snapshot values `meta` may be in
+/// `partition`: `public` only with the manifest mode `public` (H-61; the
+/// default mode is `private`).
+fn partition_allowed(partition: Partition, meta: &SnapshotMeta) -> bool {
+    partition != Partition::Public
+        || meta.policy.and_then(|policy| policy.mode) == Some(Mode::Public)
+}
+
+/// The checks of [`commit`] before a replace (module documentation, "Fail
+/// closed").
+fn writable(basis: &WriteBasis, snapshot: &NewSnapshot) -> bool {
+    snapshot.partition == basis.target
+        && partition_allowed(basis.target, &snapshot.meta)
+        && rivqen_url::parse(&snapshot.url)
+            .is_ok_and(|url| entry_key(basis.target, &url) == basis.key)
+}
+
+/// The policy of a commit (module documentation).
+fn policy_of(freshness: Freshness<'_>, meta: &SnapshotMeta) -> EntryPolicy {
+    let policy = match freshness {
+        Freshness::Response {
+            fields,
+            request_time,
+            response_time,
+        } => from_response_fields(fields, request_time, response_time),
+        Freshness::Patched {
+            base,
+            request_time,
+            response_time,
+        } => EntryPolicy {
+            request_time,
+            response_time,
+            ..base.meta.policy
+        },
+    };
+    EntryPolicy {
+        ttl_seconds: Some(ttl_of(meta)),
+        offline: offline_of(meta),
+        ..policy
+    }
+}
+
+/// Checks 1 to 4 of [`stored_snapshot`]: the form of the entry, the markup
+/// analysis of the stored page and the stored snapshot values.
+fn checked_record<'e>(
+    entry: &'e StoredEntry,
+    partition: Partition,
+    key: CacheKey,
+    limits: &TemplateLimits,
+) -> Option<(RqpDocument, &'e SnapshotMeta)> {
+    let stored = &entry.meta;
+    if stored.protocol != Protocol::Rqp || stored.partition != partition || stored.key != key {
+        return None;
+    }
+    let meta = stored.validators.rqp.as_ref()?;
+    let body = &entry.body;
+    let commit_form = stored.vary.is_empty()
+        && stored.validators.etag.is_none()
+        && stored.validators.template_tag.is_none()
+        && body.template.is_none()
+        && body.data.is_empty()
+        && stored.policy.ttl_seconds == Some(ttl_of(meta))
+        && stored.policy.offline == offline_of(meta)
+        && partition_allowed(partition, meta);
+    if !commit_form {
+        return None;
+    }
+    let analysis = split_rqp(body.page.as_slice(), limits).ok()?;
+    let same_blocks = analysis.blocks.len() == meta.blocks.len()
+        && analysis
+            .blocks
+            .iter()
+            .zip(&meta.blocks)
+            .all(|(block, stored_block)| block.descriptor == *stored_block);
+    let same_values = analysis.template_revision == meta.template_revision
+        && same_blocks
+        && analysis.page_revision(meta.policy.as_ref(), meta.limits.as_ref()) == meta.page_revision;
+    same_values.then_some((analysis, meta))
 }

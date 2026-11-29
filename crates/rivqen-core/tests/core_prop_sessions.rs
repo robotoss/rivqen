@@ -35,6 +35,8 @@
 //!   partition with the epoch of its opening lookup (DL-220), and the store
 //!   gives no error for it; the partition change gives the one revoke of
 //!   the partition under the handle id 0, as a maintenance write.
+//! - An RQP navigation gives the web view one page: one document or one
+//!   normal load (DL-234 (a)).
 //! - Every `LoadNormally` names the URL of its navigation; the `Debug` text
 //!   of no action holds the host, the path or page bytes.
 //!
@@ -928,6 +930,14 @@ fn check(track: &mut Track, actions: &[Action], cause: Cause) -> TestCaseResult 
             prop_assert!(!text.contains(marker), "Debug holds {marker}: {text}");
         }
         if delivers(action) {
+            // DL-234 (a): an RQP navigation gives the web view one page,
+            // a document or a normal load (a legacy session can load the
+            // URL after a cached page, CL-18, CL-30).
+            prop_assert!(
+                !(track.delivered && track.proto == Proto::Rqp),
+                "a second RQP delivery: {:?}",
+                actions
+            );
             track.delivered = true;
         }
         match action {
@@ -989,9 +999,52 @@ fn run(settings: Settings, ops: &[Op]) -> Result<Trace, TestCaseError> {
         run.step(op)?;
     }
     run.drain()?;
-    // Every handle gives no action after the drain for an event of each
-    // kind but the ones that the session waits for.
+    // A closed handle gives no action for an event of any kind, for its
+    // sent request ids too (core API section 2, rules 4 and 5).
+    for index in 0..run.tracks.len() {
+        if !run.tracks[index].closed {
+            continue;
+        }
+        let handle = run.tracks[index].handle;
+        let request = run.request(index, 0);
+        for event in every_event(request) {
+            let what = format!("{event:?}");
+            let actions = run.engine.handle(run.now(), handle, event);
+            prop_assert_eq!(actions, Vec::new(), "a closed handle: {}", what);
+        }
+        prop_assert_eq!(run.engine.cancel(run.now(), handle), Vec::new());
+    }
     Ok(run.trace)
+}
+
+/// One event of every kind, with the request id `request`.
+fn every_event(request: RequestId) -> Vec<Event> {
+    let menu = menu();
+    let full = &menu.rqp[0];
+    let mut head = ResponseMeta::new(
+        request,
+        full.status,
+        full.fields.clone(),
+        RQP_URL.to_owned(),
+    );
+    head.fields_visible = true;
+    vec![
+        Event::WebViewReady,
+        Event::CacheResult(LookupResult::new(None, Epoch(0), Epoch(0))),
+        Event::HttpResponseHead(head),
+        Event::HttpBodyChunk(BodyChunk::new(request, full.body.clone())),
+        Event::HttpCompleted(request),
+        Event::HttpFailed(HttpFailure::new(request, HttpFailureKind::Tls)),
+        Event::BridgeReady,
+        Event::PageRendered,
+        Event::MemoryPressure(PressureLevel::Critical),
+        Event::Tick(Instant(u64::MAX)),
+        Event::Cookie(None),
+        Event::Intercept(InterceptId(1)),
+        Event::PageMessageRequest,
+        Event::NavigationCancelled,
+        Event::PartitionChanged,
+    ]
 }
 
 proptest! {

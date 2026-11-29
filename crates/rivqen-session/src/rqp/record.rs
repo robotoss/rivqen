@@ -29,14 +29,16 @@
 //! - [`Freshness::Response`] (a full document):
 //!   [`rivqen_cache::policy::from_response_fields`] of the response fields
 //!   and times.
-//! - [`Freshness::Patched`] (the result of a delta, H-157): the
-//!   `Cache-Control` directives, `Expires`, `Date` and `Age` of the stored
-//!   policy of the base entry S, as they were stored; the request time and
+//! - [`Freshness::Patched`] (the result of a delta, H-157 "as a `304`
+//!   does", DL-231 (d)): the `Cache-Control` directives and `Expires` of
+//!   the stored policy of the base entry S, as they were stored; `Date` and
+//!   `Age` of the delta response fields (with the rule of
+//!   [`rivqen_cache::policy::from_response_fields`]); the request time and
 //!   the response time of the delta. The delta has only `no-store` (RQP-01,
-//!   DL-199), so it gives no directive. `Date` and `Age` are not moved and
-//!   not reset: H-157 does not name them, and the stored values make the
-//!   patched snapshot no fresher than another reading does (the apparent
-//!   age still counts from the `Date` of S).
+//!   DL-199) as a message, so its directives and its `Expires` are not
+//!   inputs; RFC 9111 section 4.3.4 updates the stored fields of a
+//!   revalidated response with the fields of the response, so the age of
+//!   the patched snapshot counts from the delta.
 //!
 //! # Fail closed
 //!
@@ -181,11 +183,15 @@ pub enum Freshness<'a> {
         /// When the response head arrived.
         response_time: UnixTime,
     },
-    /// A patched snapshot (H-157): the response directives of the base
-    /// snapshot S and the time of the delta as the new response time.
+    /// A patched snapshot (H-157, DL-231 (d)): the response directives and
+    /// `Expires` of the base snapshot S, the `Date` and `Age` of the delta
+    /// response, and the times of the delta.
     Patched {
         /// The stored entry of S.
         base: &'a StoredEntry,
+        /// The response field lines of the delta (only `Date` and `Age`
+        /// are read).
+        fields: &'a [FieldLine],
         /// When the delta request was sent.
         request_time: UnixTime,
         /// When the delta response head arrived.
@@ -200,9 +206,10 @@ impl core::fmt::Debug for Freshness<'_> {
                 .debug_struct("Response")
                 .field("fields", &fields.len())
                 .finish_non_exhaustive(),
-            Self::Patched { base, .. } => f
+            Self::Patched { base, fields, .. } => f
                 .debug_struct("Patched")
                 .field("base", &base.version)
+                .field("fields", &fields.len())
                 .finish_non_exhaustive(),
         }
     }
@@ -316,12 +323,13 @@ fn policy_of(freshness: Freshness<'_>, meta: &SnapshotMeta) -> EntryPolicy {
         } => from_response_fields(fields, request_time, response_time),
         Freshness::Patched {
             base,
+            fields,
             request_time,
             response_time,
         } => EntryPolicy {
-            request_time,
-            response_time,
-            ..base.meta.policy
+            cache_control: base.meta.policy.cache_control,
+            expires: base.meta.policy.expires,
+            ..from_response_fields(fields, request_time, response_time)
         },
     };
     EntryPolicy {

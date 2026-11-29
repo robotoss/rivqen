@@ -78,23 +78,32 @@ The core applies these rules in order. The first rule that matches decides.
 
 The manifest policy of an RQP page ([manifest and patch §1.4](/engineering/protocol/manifest-patch#_1-4-policy)) never allows what these rules or the app policy deny (H-61). `ttl_seconds` only shortens the freshness lifetime of rule 4. `offline: true` has an effect only inside rule 6 (`stale-if-error`). `"mode": "public"` selects the `public` partition only under the conditions of [cache identity](/engineering/cache/identity) rule 3, also for the result of a delta on a `public` entry (H-65), and only when the app turned the `public` partition on (H-81; off by default). A result that comes through a redirect never goes to `public` (H-67). A `304` (rule 8) does not change the partition of an entry, and a `304` that does not meet the conditions of `public` (RQP-25) does not update the stored freshness of a `public` entry (DL-040).
 
-<Badge type="info" text="DESIGN" /> **Rule 1 and an RQP delta ([DL-199](/engineering/plan/decision-log)).** A delta D always has `Cache-Control: no-store` (RQP-01). That directive applies to D as a message: the client never stores D and never uses it again. The patched snapshot is stored ([negotiation §6.3](/engineering/protocol/negotiation#_6-3-response-handling), item 2.6). Its store decision uses the request directives of this request, the response directives and the `Vary` that are stored with the base snapshot S, and the credentials and `Set-Cookie` of the delta exchange (a credentialed delta is stored only when the app allows authenticated caching); the partition follows RQP-25. Freshness of a patched snapshot (human decision H-157, [WP-08 S1](/engineering/plan/sprints/WP-08-S1); Q-26 closed): the patched snapshot keeps the response directives of S, and the time of the delta is its response time, as for a `304` (RFC 9111 §4.3.4). The session code of this rule is WP-08 work.
+<Badge type="info" text="DESIGN" /> **Rule 1 and an RQP delta ([DL-199](/engineering/plan/decision-log)).** A delta D always has `Cache-Control: no-store` (RQP-01). That directive applies to D as a message: the client never stores D and never uses it again. The patched snapshot is stored ([negotiation §6.3](/engineering/protocol/negotiation#_6-3-response-handling), item 2.6). Its store decision uses the request directives of this request, the response directives and the `Vary` that are stored with the base snapshot S, and the credentials and `Set-Cookie` of the delta exchange (a credentialed delta is stored only when the app allows authenticated caching); the partition follows RQP-25. Freshness of a patched snapshot (human decision H-157, [WP-08 S1](/engineering/plan/sprints/WP-08-S1); Q-26 closed): the patched snapshot keeps the response directives of S, and the time of the delta is its response time, as for a `304` (RFC 9111 §4.3.4). The code is below (WP-08 S3).
 
-<Badge type="tip" text="FACT" /> **The policy of an RQP snapshot (WP-08 S3 T-02).** `rivqen_session::rqp::record::commit` writes the policy of the entry from its `Freshness`:
+<Badge type="tip" text="FACT" /> **The policy of an RQP snapshot (WP-08 S3 T-02, T-04).** `rivqen_session::rqp::record::commit` writes the policy of the entry from its `Freshness`:
 
-| Member of `EntryPolicy` | Full document (`Freshness::Response`) | Patched snapshot (`Freshness::Patched`, H-157) |
+| Member of `EntryPolicy` | Full document (`Freshness::Response`) | Patched snapshot (`Freshness::Patched`, H-157, DL-231 (d)) |
 |---|---|---|
-| `cache_control`, `expires`, `date`, `age` | `from_response_fields` of the response fields | Kept: the stored values of the base entry S |
-| `request_time`, `response_time` | The times of the full document | Replaced: the times of the delta |
+| `cache_control`, `expires` | `from_response_fields` of the response fields | Kept: the stored values of the base entry S |
+| `date`, `age` | `from_response_fields` of the response fields | `from_response_fields` of the delta response fields |
+| `request_time`, `response_time` | The times of the full document | The times of the delta |
 | `ttl_seconds`, `offline` | The manifest members of the snapshot; an absent member has its default of [manifest and patch §1.4](/engineering/protocol/manifest-patch#_1-4-policy): `ttl_seconds` 0, `offline` false | The same rule (the delta does not change the manifest members) |
 
 The store time and the last use of the entry are the response time of the row above.
 
 Reasons:
 
-- The delta D has only `no-store` (RQP-01), and that directive applies to D as a message (DL-199). So the directives, `Expires`, `Date` and `Age` come from S.
-- H-157 does not name `Date` and `Age`. The stored values are kept: they do not move and they do not reset. This reading is the strictest one. The apparent age still counts from the `Date` of S, so with a `Date` of S that is not after the request of S and no `Age`, the patched snapshot is never fresher than S at the same time, and its lifetime is the lifetime of S (property `rqp_record_freshness_prop_patched_is_no_fresher_than_s_with_a_date`). Without a `Date` of S, the corrected age starts again at the delta: the `Age` of S plus the delay of the delta request (`rqp_record_freshness_patched_age_restarts_without_a_date`). An `Expires` of S is an absolute time, so it does not move.
+- The delta D has `no-store` (RQP-01), and that directive applies to D as a message (DL-199). So the directives and `Expires` come from S.
+- H-157 says "as a `304` does". RFC 9111 §4.3.4 updates the stored header fields of a revalidated response with the fields of the `304`, so `Date` and `Age` come from D (the reading of the architect, DL-231 (d); listed in the merge request for the human). The age of the patched snapshot counts from the delta (`rqp_record_freshness_patched_age_counts_from_the_delta`). Two `Date` lines that differ give no `Date`, as for every response.
+- An `Expires` of S is an absolute time, so it does not move: with the later `Date` of D the lifetime is shorter, and the patched snapshot is stale at the `Expires` of S (`rqp_record_freshness_patched_expires_of_s_does_not_move`).
 - `ttl_seconds` and `offline` come from the snapshot values (`Validators::rqp`), not from the policy of S: the page revision binds them (the policy line, manifest and patch §1.3).
+
+The patched snapshot P is fresher than S at the same absolute time: the delta confirms the page, as a `304` does. Two properties bound it:
+
+| Property | Condition | Result |
+|---|---|---|
+| `rqp_record_freshness_prop_patched_is_no_fresher_than_s_at_the_same_age` | The clocks agree: the `Date` of S and of D each lies between the request time and the response time of its exchange, no `Age`, D sent after S arrived | The lifetime of P is at most the lifetime of S. At `x` seconds after the request of D, P is never fresher than S was at `x` seconds after the request of S (both ages are `x`) |
+| `rqp_record_freshness_prop_patched_is_never_fresh_after_the_expires_of_s` | No `max-age`; any `Date` and `Age` of D | P is never fresh at or after the `Expires` of S, and never fresh when S has no `Expires` |
 
 Tests: `crates/rivqen-session/tests/rqp_record_commit.rs` (`rqp_record_commit_policy_*`, `rqp_record_freshness_*`).
 

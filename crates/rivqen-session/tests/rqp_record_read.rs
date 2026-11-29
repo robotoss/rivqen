@@ -216,6 +216,7 @@ fn rqp_record_read_round_trip_of_a_patched_snapshot() {
             &page_fields(),
             Freshness::Patched {
                 base: &base,
+                fields: &[],
                 request_time: NOW.plus(50),
                 response_time: NOW.plus(51),
             },

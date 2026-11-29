@@ -105,6 +105,8 @@ The patched snapshot P is fresher than S at the same absolute time: the delta co
 | `rqp_record_freshness_prop_patched_is_no_fresher_than_s_at_the_same_age` | The clocks agree: the `Date` of S and of D each lies between the request time and the response time of its exchange, no `Age`, D sent after S arrived | The lifetime of P is at most the lifetime of S. At `x` seconds after the request of D, P is never fresher than S was at `x` seconds after the request of S (both ages are `x`) |
 | `rqp_record_freshness_prop_patched_is_never_fresh_after_the_expires_of_s` | No `max-age`; any `Date` and `Age` of D | P is never fresh at or after the `Expires` of S, and never fresh when S has no `Expires` |
 
+<Badge type="tip" text="FACT" /> **The store decision of a patched snapshot (DL-199, DL-231 (b)).** `rivqen_session::rqp::navigation::decide` gives it in `Decision::stored`. The response directives are the `Cache-Control` stored with S (`StoredRqp::stored_cache_control`, which `record::stored_snapshot` reads from the stored policy); the `Cache-Control` and the `Vary` of D are not inputs. The request has no directive of its own today (DL-231 (h), for S4). The `Vary` entries of the record: [cache identity §1](/engineering/cache/identity#one-entry-per-url-h-160).
+
 Tests: `crates/rivqen-session/tests/rqp_record_commit.rs` (`rqp_record_commit_policy_*`, `rqp_record_freshness_*`).
 
 <Badge type="info" text="DESIGN" /> **Arithmetic of rules 4 to 6 ([DL-182](/engineering/plan/decision-log), [DL-198](/engineering/plan/decision-log)).** Where RFC 9111 and RFC 5861 leave a choice, the cache takes the result that asks the server:

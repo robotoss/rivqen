@@ -171,6 +171,66 @@ The required results above are Rivqen design. They are stricter than upstream in
 
 <Badge type="tip" text="FACT" /> `crates/rivqen-session/tests/legacy_engine_flow.rs` (`legacy_engine_open_*`, `legacy_engine_classify_*`, `legacy_engine_delivery_*`, `legacy_engine_codes_*`, `legacy_engine_outcome_*`, `legacy_engine_stop_*`, `legacy_engine_writes_name_the_request_partition`) tests the public API with `record.rs`. The unit tests in `src/legacy/fsm/tests.rs` give fake record functions for the paths with a visible entry (CL-17, CL-27 to CL-31, CL-40) and check the commit content. Every test checks that each `Cache` effect names the request partition and the epochs of its lookup. `legacy_engine_prop_*` (in `tests/legacy_engine_prop.rs` with the record of `record.rs`, and in `src/legacy/fsm/tests.rs` with a fake record) runs random input sequences: no panic, no effect after `Closed`, no timer, the same effects for the same inputs. The canonical client fixtures run through `rivqen_testkit::legacy_client` (test `legacy_client_fixtures_pass`): all 106 pass (WP-08 S2 T-05).
 
+## 6. The RQP session (WP-08 S4)
+
+<Badge type="tip" text="FACT" /> `rivqen_session::rqp::engine::RqpEngine` runs one RQP navigation as a sans-I/O state machine around the pure functions of `rqp::navigation` (`plan_request`, `decide`) and `rqp::record` ([negotiation §6.5](/engineering/protocol/negotiation#_6-5-the-rust-core-wp-08-s3)). Inputs are `RqpInput`; effects are `RqpEffect`, in order. The private module `rqp::engine::session` holds one session, `rqp::engine::write` the cache write of a decision. The time comes in each call (`common::Now`, H-162); the adapter gives the nonce of the first network attempt (DL-063).
+
+<Badge type="tip" text="FACT" /> A session waits in one of two states: the answer to its `Lookup`, or the network (the head, the body or the end of its current exchange). Every other state of section 1 is one call: the end of the body decides, delivers, writes and closes the session in that call, or it starts the fallback load.
+
+### 6.1 States
+
+| State | RQP session | Effects |
+|---|---|---|
+| `New` | Before `RqpEngine::open` | — |
+| `CacheLookup` | Waits for the lookup of the request key and, with `public_enabled`, of the `public` key | `Lookup` |
+| `ShowingCache` | Not in S4: S is shown only after a `304` (DL-234 (b)) | — |
+| `Fetching` | A request without validators, before its head | `Send`, `ScheduleTimer` |
+| `Revalidating` | A request with the validators of S (and a delta offer with a nonce), before its head | `Send`, `ScheduleTimer` |
+| `Streaming` | Not in S4: the body is buffered (DL-234 (a)) | — |
+| `NotModified` | A `304` that `decide` keeps | `Show` of S, `Cache` (refresh) |
+| `DataPatch` | A delta that passes every check | `Show` of P, `Cache` |
+| `TemplateChanged` | A full document F after a request with S | `Show` of F, `Cache` |
+| `FullReady` | A full document F with a valid manifest | `Show` of F, `Cache` |
+| `Commit` | A write of `record::commit` or `record::remove` | `Cache` |
+| `Fallback` | The one fallback load, or a normal load by the web view | `Send`, `LoadUrl` |
+| `Ready` | The result is set | `Result`, `Closed` |
+
+### 6.2 Rules FSM-01 to FSM-07
+
+| Rule | RQP session |
+|---|---|
+| FSM-01 | <Badge type="tip" text="FACT" /> The RQP session has no generation of its own: one session is one navigation. `Destroy` and `partition_changed` end it with `Closed`. The facade keeps the generation (WP-08 S4 T-03) |
+| FSM-02 | <Badge type="tip" text="FACT" /> Each response input names its exchange (`ExchangeId(0)` for the request, `ExchangeId(1)` for the fallback load). An input of another exchange, a second head, bytes or an end before the head give no effect |
+| FSM-03 | <Badge type="tip" text="FACT" /> Not used: the request is the revalidation (DL-234 (b)); there is no background request |
+| FSM-04 | <Badge type="tip" text="FACT" /> `Destroy`: `Result` (outcome `Normal`, no code) when the session gave no `Result`, then `Closed`. After `Closed` every input of the session gives no effect |
+| FSM-05 | <Badge type="tip" text="FACT" /> `Send` comes with `ScheduleTimer` at the send time plus `Deadlines::head_ms`; the first head moves it to the send time plus `total_ms`. A `Tick` at or after the deadline of the current wait is a transport failure: `TIMEOUT_FIRST_BYTE` before the head, `TIMEOUT_TOTAL` after it. A `Tick` before it gives no effect. The lookup has no deadline |
+| FSM-06 | <Badge type="tip" text="FACT" /> Every end other than `Destroy` is a `Show` or a `LoadUrl`: a failure, a rejected response, a normal page, a stop and an open that the engine refuses give `LoadUrl` |
+| FSM-07 | <Badge type="tip" text="FACT" /> A write comes only from a decision: a full document or a patched snapshot with `Decision::stored`, or a `304` that confirmed S (the refresh). A failure, a timeout, a stop and `Destroy` never write |
+
+### 6.3 Contract readings
+
+- <Badge type="tip" text="FACT" /> **Open.** `open` gives `LoadUrl` and `Closed`, with no lookup, when `plan_request` would send no RQP field to the URL (the allowlist, the scheme of the build; a `ParsedUrl` has no user information), when `max_sessions` sessions are open, or when the session ids are used up. The id is new also then.
+- <Badge type="tip" text="FACT" /> **Lookup (DL-039).** S is the entry of the request partition when `record::stored_snapshot` reads it back, else the `public` entry when the session asked for it. An entry that does not read back is not S; a `public` entry that the session did not ask for is ignored. The request values of the `Vary` check are the platform fields of `RqpOpen` (the engine has no request field of its own).
+- <Badge type="tip" text="FACT" /> **Request.** The session always sends (DL-234 (b)): the fields of `plan_request` with S and the nonce of `RqpOpen`. A plan without RQP fields (the fields of S break their invariant) gives `LoadUrl`, `Result` (`Normal`) and `Closed`.
+- <Badge type="tip" text="FACT" /> **Response.** The session keeps the first head of the current exchange and buffers the body up to `max_document_bytes`. A larger body gives `LoadUrl`, `Result` with `DOCUMENT_TOO_LARGE` and `Closed`. At the end of the body, `decide` runs with `partition_changed` false: a partition change stops the session before (`partition_changed` of the engine).
+- <Badge type="tip" text="FACT" /> **Delivery (DL-234 (a), H-66).** `Show` gives F (the response body as it arrived, with its manifest element and a leading byte order mark), P (the patched document of the decision) or S (its stored page, after a `304` that `decide` keeps). Every other decision gives `LoadUrl`: a normal page, a full document with `MANIFEST_INVALID` (`next: show`), and `next: webview-load`.
+- <Badge type="tip" text="FACT" /> **Fallback load.** A decision with `next: fallback-load` on the request gives `Metric` (when the decision counts), the `Result` of the rejected delta, then `Send` of `plan_request` with `fallback` (no S, no nonce) and its deadline. The session sends at most twice. The `Result` comes each time a decision is made; the last `Result` before `Closed` is the result of the navigation.
+- <Badge type="tip" text="FACT" /> **Failures.** A transport failure of the current exchange, before or after its head, and on the fallback load: `LoadUrl`, `Result` (outcome `Rejected`) with `TLS_ERROR` for a TLS error, else `TRANSPORT_DISCONNECTED`, and `Closed`. A failure of an older exchange gives no effect.
+- <Badge type="tip" text="FACT" /> **Cache write (DL-220, DL-231 (a)).** A full document is written with `Freshness::Response` and a patched snapshot with `Freshness::Patched` (the base is the stored entry of S), only when `Decision::stored` is true. The target is the partition of the result. The write names the request writer with the epochs of the opening lookup, the epoch of the target partition at that lookup, and the version of the entry that the lookup saw under the key of the target (`Expect::Absent` when there was none). No write when the lookup did not read the key of the target: a result whose U is not U of the request (a redirect to another URL), or a `public` target without the `public` lookup. A transaction of `None` gives no effect. The entry stores no response field (the page fields are empty).
+- <Badge type="tip" text="FACT" /> **Refresh after a `304` (DL-233 CR-1).** `Freshness::NotModified` keeps the page, the page fields, the `Vary` entries and the snapshot values of S; the policy takes `Date`, `Age` and the times of the `304`, and its `Cache-Control` and `Expires` only when the `304` has these fields (RFC 9111 §4.3.4). The precondition is the version of S. The store decision of the `304` (its `Cache-Control`, or the one of S without the field): `no-store` or `Vary: *` gives the removal of S; a credentialed `304` without the consent of H-150 writes nothing. For S in `public`, only a `304` that meets the conditions of RQP-25 writes (DL-040 I-3); another `304` leaves S as it is. A `304` never moves S. `record::commit` gives the removal when the base is not the entry of the basis (another version, partition, key, host, page or snapshot values, or a patched snapshot) or when the `Vary` of the `304` names a field that S has no entry for.
+- <Badge type="tip" text="FACT" /> **Epochs (DL-229 (a)).** A later `Lookup` that reports another request epoch, site epoch or (when the session asked for it) `public` epoch than the opening lookup stops the session: `LoadUrl`, `Result` with `AUTH_PARTITION_CHANGED`, `Closed`, no write. The same epochs change nothing.
+- <Badge type="tip" text="FACT" /> **Partition change.** `partition_changed` stops every session of the partition, in id order: `LoadUrl` (nothing was shown), `Result` with `AUTH_PARTITION_CHANGED`, `Closed`. It gives no revoke: the facade or the legacy engine revokes the partition.
+- <Badge type="tip" text="FACT" /> **Bounds.** At most `max_sessions` open sessions; a closed session is dropped at once. A session holds at most two exchanges and one body of at most `max_document_bytes`. `Debug` of the engine and of every input and effect writes no URL, field value, nonce, page byte or digest.
+
+### 6.4 Tests
+
+<Badge type="tip" text="FACT" /> In `crates/rivqen-session/tests/`:
+
+- `rqp_engine_flow.rs`: `rqp_engine_open_*`, `rqp_engine_lookup_*`, `rqp_engine_response_*`, `rqp_engine_cache_*`, `rqp_engine_deadline_*`, `rqp_engine_failure_*`, `rqp_engine_partition_*`, with inputs from the RQP client fixtures.
+- `rqp_engine_fixtures.rs` (`rqp_engine_fixtures_pass`): every RQP client fixture of the ledger with a URL that `rivqen_url::parse` accepts (151 of 153) runs through `open`, the lookup (S as a stored entry that a commit writes), the request, the response and its end. A fixture with `navigation: fallback` first gets a rejected delta, then its response on the fallback load. The run compares the `Result`, the delivery, the `Metric`, the request fields and the content of a write with `expected.json`. The two other fixtures have a URL that the core does not parse: the facade opens no session (H-159, H-68).
+- `rqp_engine_prop.rs`: `rqp_engine_prop_*` (random sequences of opens, lookups, response parts of any exchange, failures, ticks, `Destroy` and partition changes): no panic, the same effects for the same inputs, at most two `Send`, no effect after `Closed`, every write with the request writer and the epochs of the opening lookup, every end other than `Destroy` with `Show` or `LoadUrl`.
+- `rqp_record_refresh.rs`: `rqp_record_refresh_*` for `Freshness::NotModified`.
+
 ## Related
 
 - [Core API](/engineering/core/api)

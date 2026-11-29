@@ -31,6 +31,35 @@
 //! [`Deadlines`]; the engine gives [`RqpEffect::ScheduleTimer`] for it, and
 //! a [`RqpInput::Tick`] at or after the deadline ends the wait as a
 //! transport failure of that exchange.
+//!
+//! # Effects of a session (session FSM section 6)
+//!
+//! - The lookup answer: `Send` of the request (also for a fresh S,
+//!   DL-234 (b)) and `ScheduleTimer` of its head deadline.
+//! - The first head of the current exchange: `ScheduleTimer` of its total
+//!   deadline. An input of another exchange gives no effect.
+//! - The end of the body: `Show` or `LoadUrl`, then at most one `Cache`,
+//!   `Metric` when the decision counts, `Result`, `Closed`. A delta that
+//!   fails on the request gives `Metric` (when it counts), `Result` of the
+//!   rejected delta, then `Send` of the fallback load and its deadline.
+//! - A failure (transport, deadline, the document limit): `LoadUrl`,
+//!   `Result` with the code, `Closed`. A stop (a partition change, a later
+//!   lookup with other epochs, DL-229 (a)): `LoadUrl` when nothing was
+//!   shown, `Result` with `AUTH_PARTITION_CHANGED`, `Closed`, no write.
+//! - `Destroy`: `Result` (outcome `Normal`, no code) when the session gave
+//!   none, then `Closed`.
+//!
+//! The last `Result` before `Closed` is the result of the navigation.
+//!
+//! # Bounds
+//!
+//! At most `max_sessions` open sessions; a closed session is dropped at
+//! once. A session holds its URL, its platform fields, the entry of S and
+//! S (each at most the size that the store gives), the head of its current
+//! exchange and its body, at most `max_document_bytes` (the check is before
+//! the copy, with checked arithmetic). At most two exchanges per session.
+//! Every walk is over a `BTreeMap` in id order, so the effects are
+//! deterministic.
 
 mod session;
 mod write;

@@ -52,6 +52,14 @@ cargo test
 node --test merge.test.mjs
 ```
 
+Miri on the C ABI and the sink (optional; the nightly pin of `fuzz/` with the component `miri`). The filter leaves out the tests with 1 MiB documents and the property tests (too slow under Miri) and the `getrusage` test (Miri runs no foreign call). 28 tests pass (2026-11-30):
+
+```sh
+MIRIFLAGS=-Zmiri-strict-provenance cargo +nightly-2026-11-01 miri test --locked --lib -- \
+    abi:: doc::sink:: --skip takes_the_document --skip reads_the_document --skip _prop_ \
+    --skip sink_takes_the_document --skip sink_open_limits --skip c_abi_sha --skip peak_rss
+```
+
 ## Layout
 
 | Path | Content |
@@ -66,6 +74,23 @@ node --test merge.test.mjs
 | `jvm/` | JVM harness (Kotlin): UniFFI through JNA, JNI with a direct `ByteBuffer`, JNI with a `ByteArray`, both directions; Gradle wrapper and dependency verification |
 | `swift/` | Swift harness: UniFFI Swift, C header; `swift/ios/Info.plist` for the simulator app |
 | `run.sh`, `merge.mjs`, `merge.test.mjs` | Build, self-checks, one process per case, result files |
+
+New items of the write direction (WP-09 S1, T-04):
+
+| Name in the code | What it does | Source |
+|---|---|---|
+| `doc::expected(pos, n)` | The document bytes `pos .. pos + n` as one slice of the static table | `src/doc.rs` |
+| `doc::sink::Sink` (`new`, `free`, `write_with`, `check`, `finish`, `copied`, `received`) | The bounded sink; `Debug` writes counts only | `src/doc/sink.rs` |
+| `doc::sink::WriteError` (`Limit`, `Data`, `Copy`), `SinkError` (`Data`, `Incomplete`) | Why a write, a check or the finish failed | `src/doc/sink.rs` |
+| `Registry::open_sink`, `with_sink`, `copied` | Sinks in the handle table; `copied` for both kinds | `src/registry.rs` |
+| `api::open_sink`, `api::DocSink` (`write_chunk`, `check`, `finish`, `copied_bytes`) | The UniFFI write path (`&[u8]` argument) | `src/api.rs` |
+| `abi::E_DATA` (-6), `abi::sink_code`, `abi::write_code` | The new status code and the error mapping | `src/abi/mod.rs` |
+| `abi::fault_point`, `abi::inject_panic` (crate-private; the hook exists only with `cfg(test)`) | Panic injection for the guard tests | `src/abi/mod.rs` |
+| `rq_bench_open_sink`, `rq_bench_write`, `rq_bench_sink_check`, `rq_bench_sink_finish`, `RQ_BENCH_E_DATA` | The C ABI of the write direction | `src/abi/c.rs`, `include/rq_bench.h` |
+| `NativeBench.openSink`, `writeDirect`, `writeArray`, `sinkCheck`, `sinkFinish`, `E_DATA` | The JNI functions of the write direction | `src/abi/jni.rs`, `jvm/.../NativeBench.kt` |
+| `--direction read\|write` | Harness option (JVM and Swift); default `read` | `jvm/.../Main.kt`, `swift/main.swift` |
+| `RQ_FFI_DIRECTIONS` | `run.sh`: the directions to run; default `read write` | `run.sh` |
+| `--load-start`, `--load-end`; case members `direction`, `copies_per_byte`; result member `load` | `merge.mjs` additions; all optional, the WP-04 files merge to the same output | `merge.mjs` |
 
 ## Interface
 

@@ -176,6 +176,18 @@ The required results above are Rivqen design. They are stricter than upstream in
 
 <Badge type="tip" text="FACT" /> `crates/rivqen-session/tests/legacy_engine_flow.rs` (`legacy_engine_open_*`, `legacy_engine_classify_*`, `legacy_engine_delivery_*`, `legacy_engine_codes_*`, `legacy_engine_outcome_*`, `legacy_engine_stop_*`, `legacy_engine_writes_name_the_request_partition`) tests the public API with `record.rs`. The unit tests in `src/legacy/fsm/tests.rs` give fake record functions for the paths with a visible entry (CL-17, CL-27 to CL-31, CL-40) and check the commit content. Every test checks that each `Cache` effect names the request partition and the epochs of its lookup. `legacy_engine_prop_*` (in `tests/legacy_engine_prop.rs` with the record of `record.rs`, and in `src/legacy/fsm/tests.rs` with a fake record) runs random input sequences with `Tick` and refreshes with and without a network: no panic, no effect after `Closed`, the same effects for the same inputs; a timer is the last effect of a call and never comes with `Closed`; a `Tick` never writes, gives no effect before the scheduled deadline and leaves no wait whose deadline passed. `tests/legacy_engine_deadline.rs` (`legacy_engine_deadline_*`) tests each deadline rule; `legacy_engine_refresh_*`, `legacy_engine_open_bound_*`, `legacy_engine_commit_host_*` and `legacy_engine_local_server_*` test the other S4 rules, and `legacy_record_commit_for_*` and `legacy_record_new_record_from_rebuilt_*` the record. The canonical client fixtures run through `rivqen_testkit::legacy_client` (test `legacy_client_fixtures_pass`): all 106 pass (WP-08 S2 T-05; again in S4 with the deadlines of the default resource limits, `maxActiveSessions` 8 and the network state of each `refresh`).
 
+### 5.5 Types in the code
+
+<Badge type="tip" text="FACT" /> Source: `crates/rivqen-session/src/legacy/record.rs` and `legacy/types.rs` (feature `legacy`).
+
+| Name in the code | Kind | Meaning |
+|---|---|---|
+| `LegacyRecord` | struct | A visible entry (CL-38): it passed the `Vary` match (CL-12) and the SHA-1 checks of CL-40. Fields: `version` (the precondition of a replace), `page`, `template`, `data: Vec<DataBlock>` (stored order), `fields` (the page fields, CL-21), `vary: Vec<VaryEntry>`, `etag` (SHA-1 of the page), `template_tag` (SHA-1 of the template). `Debug` writes lengths and counts |
+| `NotVisible` | enum, `#[non_exhaustive]` | Why an entry is not visible: `OtherVariant` (other request values; the entry stays) or `Damaged` (it fails CL-40 or the `Vary` form; the session removes it) |
+| `Presentation` | enum | `Quick`: `load_data` of a complete document at `ClientReady`, else `LoadUrl`. `Standard`: always `LoadUrl`, and the session answers the intercepted request (CL-20) |
+| `DIFF_MAX_AGE_MS` | `u64` constant | 30 000 (30 s): a message with a diff older than this at its delivery is not sent (CL-28) |
+| `DEFAULT_UNAVAILABLE_TIME_MS` | `u64` constant | 21 600 000 (6 h): the default `http` period of CL-19. The facade uses it as the default of `LegacyOptions::unavailable_time_ms` |
+
 ## 6. The RQP session (WP-08 S4)
 
 <Badge type="tip" text="FACT" /> `rivqen_session::rqp::engine::RqpEngine` runs one RQP navigation as a sans-I/O state machine around the pure functions of `rqp::navigation` (`plan_request`, `decide`) and `rqp::record` ([negotiation §6.5](/engineering/protocol/negotiation#_6-5-the-rust-core-wp-08-s3)). Inputs are `RqpInput`; effects are `RqpEffect`, in order. The private module `rqp::engine::session` holds one session, `rqp::engine::write` the cache write of a decision. The time comes in each call (`common::Now`, H-162); the adapter gives the nonce of the first network attempt (DL-063).
@@ -237,6 +249,17 @@ The required results above are Rivqen design. They are stricter than upstream in
 - `rqp_engine_fixtures.rs` (`rqp_engine_fixtures_pass`): every RQP client fixture of the ledger with a URL that `rivqen_url::parse` accepts (151 of 153) runs through `open`, the lookup (S as a stored entry that a commit writes), the request, the response and its end. A fixture with `navigation: fallback` first gets a rejected delta, then its response on the fallback load. The run compares the `Result`, the delivery, the `Metric`, the request fields and the content of a write with `expected.json`. For the 6 fixtures with the outcome `stored`, `next: show` and a redirect or another final U (DL-238 M-1), the expected delivery is `LoadUrl`; the run pins that list (`M1_LOAD_URL`). No fixture changes. The two other fixtures have a URL that the core does not parse: the facade opens no session (H-159, H-68).
 - `rqp_engine_prop.rs`: `rqp_engine_prop_*` (random sequences of opens, lookups, response parts of any exchange, failures, ticks, `Destroy` and partition changes): no panic, the same effects for the same inputs, at most two `Send`, no effect after `Closed`, every write with the request writer and the epochs of the opening lookup, every end other than `Destroy` with `Show` or `LoadUrl`.
 - `rqp_record_refresh.rs`: `rqp_record_refresh_*` for `Freshness::NotModified`.
+
+### 6.5 Types in the code
+
+<Badge type="tip" text="FACT" /> Source: `crates/rivqen-session/src/rqp/engine.rs` and `rqp/types.rs`. The core facade builds these types from its own configuration and events ([core API §1.1](/engineering/core/api#_1-1-configuration-and-open-request)).
+
+| Name in the code | Kind | Fields or variants |
+|---|---|---|
+| `RqpEngineConfig` | struct | `navigation: RqpConfig` (allowlist, build, `public`, consent, patch limits), `max_document_bytes: usize` (the largest buffered body; larger ends the navigation with a web view load), `max_sessions: usize` (more open sessions: a web view load, no session), `deadlines: Deadlines` (FSM-05) |
+| `RqpLookup` | struct, answer to `RqpEffect::Lookup` | `request: Option<StoredEntry>`, `public: Option<StoredEntry>`, `request_epoch`, `public_epoch`, `site_epoch` (all `Epoch`). `Debug` writes the entry versions only |
+| `RqpResponseHead` | struct, a response head | `exchange`, `status: u16`, `fields: Vec<FieldLine>`, `final_url: String`, `redirected: bool` (H-67), `fields_visible: bool` (H-64), `credentials: Credentials` (H-62). `Debug` writes counts, not field values |
+| `RqpOutcome` | enum, `#[non_exhaustive]` | `Stored` (full document, new snapshot), `Patched` (delta passed, patched snapshot replaces S), `Normal` (no RQP, no error), `NotModified` (a `304` confirmed S), `Rejected` (a check failed; `Decision::error` names it). The facade maps it to `Outcome` ([core API §3](/engineering/core/api#_3-outcomes)) |
 
 ## Related
 

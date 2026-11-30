@@ -102,7 +102,7 @@ flowchart TD
 
 <Badge type="tip" text="FACT" /> Names in the code (`rivqen-proto`, WP-05): the rows `Capabilities`, `RqHave` and `RqNonce` describe the values of the request fields; they are not types. `fields::request_fields(RequestBasis)` builds the three field lines (`RequestBasis::FirstVisit`, or `RequestBasis::Snapshot` with the snapshot and the nonce), and the nonce type is `types::Nonce`.
 
-**Computed values.** <Badge type="tip" text="FACT" /> The module `rivqen_proto::compute` (`crates/rivqen-proto/src/compute.rs`, WP-05 S1) computes these values. The tests compare them with the known answers of `spec/rqp/examples/kat/`, the 85 `full` manifests and the 24 `delta` bodies of the server fixtures, and the 76 client fixtures with a delta body that steps 3 to 7 decide.
+**Computed values.** <Badge type="tip" text="FACT" /> The module `rivqen_proto::compute` (`crates/rivqen-proto/src/compute.rs`, WP-05 S1) computes these values. The tests compare them with the known answers of `spec/rqp/examples/kat/`, the 85 `full` manifests and the 24 `delta` bodies of the server fixtures, and the 77 client fixtures with a delta body that steps 3 to 7 decide.
 
 | Function | Computes |
 |---|---|
@@ -113,6 +113,57 @@ flowchart TD
 | `next_page_revision(snapshot, operations, max_block_bytes)` | The next page revision `R′` of §2.4, step 6, with the policy line of the snapshot |
 | `binding(url, base, nonce, next)` | The `d1.` binding of [§2.2](/engineering/protocol/manifest-patch#_2-2-fields) (H-107, H-108); `url` is the canonical final URL as text (`rivqen_url::ParsedUrl::binding_url` gives it; WP-08 S1) |
 | `delta::verify_delta(body, max_patch_bytes, snapshot, final_url, nonce, max_block_bytes)` | Checks 4 to 6 and 9 to 11 of [diff engine §3](/engineering/core/diff-engine#_3-rqp-patch-validation) in that order (WP-05 S2): the envelope, `R′`, `L′` and the new block hashes, or the first failure (`PATCH_TOO_LARGE`, `PATCH_INVALID`, `INTEGRITY_ERROR`); no final URL or no nonce is a mismatch (DL-156) |
+
+### 4.3 Parsers and errors in the code
+
+<Badge type="tip" text="FACT" /> Source: `crates/rivqen-proto/src/`. Every error holds a static reason, an offset or an index, never input bytes. A row with no code is an error that no catalog code names: the caller wraps it.
+
+| Item | Kind | What it does | Error code |
+|---|---|---|---|
+| `manifest::parse_manifest(text)` | function | Size, JSON rules and schema of the manifest text (§1.8, items 1 and 2) | `ManifestError` |
+| `manifest::read_manifest(text, origin, path)` | function | `parse_manifest`, then `check_url` | `ManifestError` |
+| `manifest::check_url(manifest, origin, path)` | function | `origin` and `path` equal those of the final URL, byte for byte | `ManifestError::UrlMismatch` |
+| `manifest::ManifestError` | enum | `TooLarge`, `Json(JsonError)`, `Schema(SchemaViolation)`, `UrlMismatch` | `MANIFEST_INVALID` for every variant |
+| `envelope::parse_envelope(body, max_patch_bytes, limits)` | function | Size limit, JSON rules and schema of the patch envelope (checks 4 to 6 of [diff engine §3](/engineering/core/diff-engine#_3-rqp-patch-validation)) | `EnvelopeError` |
+| `envelope::envelope_limit(max_patch_bytes, limits)` | function | The size limit E: the smaller of the client limit and the manifest hint | none |
+| `envelope::EnvelopeError` | enum | `TooLarge`, `Json(JsonError)`, `Schema(SchemaViolation)` | `PATCH_TOO_LARGE` for `TooLarge`; `PATCH_INVALID` for the other two |
+| `json::JsonError` | struct | The broken rule (`rule()`) and the byte offset (`offset()`) | none: wrapped by `ManifestError` or `EnvelopeError` |
+| `json::JsonRule` | enum | `Encoding`, `Bom`, `Syntax`, `Duplicate`, `Surrogate`, `Integer`, `Depth` (rules 1 to 5 of [manifest and patch §3.2](/engineering/protocol/manifest-patch#_3-2-json-text-of-the-manifest-and-the-envelope)); `as_str()` gives the short name | none |
+| `json::SchemaViolation` | struct | The failed keyword (`keyword()`), the pointer template (`pointer()`), the operation index (`operation()`), `instance_path()` | none: wrapped as above |
+| `json::SchemaKeyword` | enum | `Type`, `Const`, `Enum`, `Pattern`, `MinLength`, `MaxLength`, `Minimum`, `Maximum`, `MinItems`, `MaxItems`, `Required`, `AdditionalProperties` | none |
+| `sf::ParseError` | struct | A Structured Field parse failure: `offset()` and `reason()`. The caller ignores the whole field (RFC 9651 §2.2) | none |
+| `sf::SerializeError` | struct | A value with no serialization: `reason()` | none (`RequestFieldsError::Serialize` wraps it) |
+| `sf::serialize_item`, `serialize_list`, `serialize_dictionary` | functions | Serialize to text; the parse functions are `parse_item`, `parse_list`, `parse_dictionary` | `SerializeError` |
+| `sf::BareItem` | enum, `#[non_exhaustive]` | `Integer`, `Decimal`, `String`, `Token`, `ByteSequence`, `Boolean`, `Date`, `DisplayString` | none |
+| `sf::InnerList` | struct | `items: Vec<Item>` and `params: Parameters` | none |
+| `sf::Decimal` | struct | A Decimal kept as thousandths: `from_thousandths(i64) -> Option<Self>`, `thousandths()`, `MAX_THOUSANDTHS` | none |
+| `delta::verify_delta(...)` | function | Checks 4 to 6 and 9 to 11 (see §4.2); gives a `VerifiedDelta` | `DeltaError` |
+| `delta::DeltaError` | enum | `Envelope(EnvelopeError)`, `Operations(OperationError)`, `Integrity(IntegrityFailure)`; `check()` gives the check number | the code of the inner error; `INTEGRITY_ERROR` for `Integrity` |
+| `delta::IntegrityFailure` | enum | `NoFinalUrl`, `NoNonce`, `BindingDiffers` | `INTEGRITY_ERROR` (through `DeltaError`) |
+| `compute::PatchedBlock` | struct | `block: usize` (index in the snapshot) and `sha256`: the new hash of one patched block. `VerifiedDelta::patched()` returns it. It is in `compute`, not in `delta` | none |
+| `fields::RequestFieldsError` | enum | `TooManyBlocks`, `RqHaveTooLong`, `Serialize(SerializeError)` | `INTERNAL_ERROR` |
+| `fields::HeadLimitError` | enum | `LineTooLarge`, `TotalTooLarge` (the `maxHeaderBytes` check of `ResponseHead::check`) | `DOCUMENT_TOO_LARGE` |
+| `fields::ContentTypeCharset` | enum | `Absent`, `Utf8`, `Other` (fail closed for more than one line or media type) | none |
+| `ResponseHead::content_type_charset()`, `combined_value(name)`, `etag_matches_snapshot(revision)` | methods | The charset rule, the combined value of the lines of a field (RFC 9110 §5.3), the `ETag` check of a `304`. The free functions of the same names are private | none |
+| `types::InvalidBlockId` | struct | `BlockId::parse` refuses a text that is not a block id (M-15) | none: the callers map it to their own code |
+
+`DeltaError` also holds `OperationError` (`compute`): `PATCH_INVALID` for no operation, an unknown block, a second operation for a block or another order; `PATCH_TOO_LARGE` for content over `max_block_bytes`.
+
+`rivqen_integrity` (`crates/rivqen-integrity/src/`):
+
+| Name in the code | Kind | Value or meaning |
+|---|---|---|
+| `DIGEST_BYTES` | constant | 32: a SHA-256 digest |
+| `DIGEST_B64U_CHARS` | constant | 43: its base64url text, no padding |
+| `PREFIX_BYTES` | constant | 8: a digest prefix in `Rq-Have` |
+| `IdError` | enum, `#[non_exhaustive]` | `Prefix`, `Length`, `Encoding`: why a text is not a digest or an identifier |
+| `b64u_encode(bytes)` | function | Base64url without padding |
+| `Sha256Digest::from_b64u(text)`, `to_b64u()` | methods | Canonical base64url text of a digest; `from_b64u` gives `IdError` |
+| `TemplateRevision`, `PageRevision` and the other identifiers: `from_digest(digest)`, `parse(text)`, `PREFIX` | methods | The identifier of a digest; `parse` checks the prefix and the canonical digest |
+| `SHA1_HEX_CHARS` (legacy) | constant | 40: the lower-case hex text of a SHA-1 digest |
+| `sha1_hex(bytes)` (legacy) | function | SHA-1 as `Sha1Hex` (module `legacy`) |
+
+Everything except the two rows marked "legacy" is always built. The two legacy rows are behind the feature `legacy` of `rivqen-integrity` ([Cargo features](/engineering/core/index#cargo-features)).
 
 ## 5. Events and actions
 
@@ -180,6 +231,13 @@ New actions and payloads:
 | `StoreCookies(Vec<Secret<String>>)` (legacy) | The `Set-Cookie` values in order (CL-11 item 2) |
 | `Intercept(InterceptAnswer)` (legacy) | `Null(id)`, `Head { intercept, status, fields }`, `Chunk { intercept, bytes }`, `End { intercept, complete }` (CL-20) |
 | `PageMessage(PageMessage)` (legacy) | The message text for the page callback (CL-23, CL-24) |
+
+<Badge type="tip" text="FACT" /> Two payload types by their path:
+
+| Name in the code | Kind | Content |
+|---|---|---|
+| `rivqen_core::event::HttpFailureKind` | enum, `#[non_exhaustive]` | `Refused` (connection refused), `Connection` (a connection error other than TLS), `Tls` (a TLS error), `Read` (a read error, before or after the head). `HttpFailure` is `{ request: RequestId, kind }`, made with `HttpFailure::new` |
+| `rivqen_core::action::LegacyCodes` (legacy) | struct, `#[non_exhaustive]` | `src: i32` (the source code) and `final_code: i32` (the final code): the result codes of a legacy session, one of `-1`, `200`, `304`, `1000`, `2000` (CL-22). `NavigationResult::legacy` holds it |
 
 `Outcome::Fallback(FallbackReason)` has `code`: the catalog code, or `None` for a normal page. `ShowCachedDocument`, `StreamDocument`, `ApplyDataPatch` and `InvalidateCache` have no source in WP-08; `StreamToken` (WP-09) and `ValidatedPatch` (the bridge patch) stay placeholders. Every `Debug` writes ids, codes, counts and lengths only: no URL, field value, nonce, cookie, key or page byte (tests `core_event_*`, `core_action_*`, `core_session_*`).
 

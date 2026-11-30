@@ -64,6 +64,25 @@ Rivqen errors are typed. Each error has a category, a stable code, and a **fallb
 - A test formats every public type with `{:?}` and `{}` with planted markers.
 - Reserved and notice codes (`PATCH_BASE_MISMATCH`, `TEMPLATE_MISMATCH`, `LEGACY_MODE_USED`, `SERVER_PASSTHROUGH`) are not in the enum.
 
+<Badge type="tip" text="FACT" /> The accessors and builders (`crates/rivqen-model/src/context.rs`):
+
+| Name in the code | Type | What it does |
+|---|---|---|
+| `RivqenError::new(code, context)` | function | An error with no cause |
+| `RivqenError::with_source(cause)` | builder | The same error with a boxed cause (`Error + Send + Sync + 'static`) |
+| `RivqenError::code()` | accessor | The catalog `ErrorCode` |
+| `RivqenError::category()` | accessor | The `Category` of the code |
+| `RivqenError::fallback()` | accessor | The `FallbackHint` of the code |
+| `RivqenError::context()` | accessor | The safe `Context` |
+| `Context::new(op)` | function | A context with the operation name only |
+| `Context::with_session(id)` | builder | Sets the `SessionId` |
+| `Context::with_generation(g)` | builder | Sets the `Generation` |
+| `Context::with_request(id)` | builder | Sets the `RequestId` |
+| `Context::with_bytes(n)` | builder | Sets a byte count that explains the error |
+| `Context::with_state(name)` | builder | Sets the state name (a `&'static str`) |
+
+The cause of a `RivqenError` is not an accessor: read it with `Error::source` and `downcast_ref` ([§5](#_5-core-configuration-errors)). `with_source` is a method of `RivqenError`, not of `Context`.
+
 Code to hint table (checked by `model_error_catalog_matches_errors_md`):
 
 | Hint | Codes |
@@ -71,6 +90,45 @@ Code to hint table (checked by `model_error_catalog_matches_errors_md`):
 | `Stop` | `AUTH_PARTITION_CHANGED`, `TLS_ERROR` |
 | `RetryLater` | `TRANSPORT_DISCONNECTED` |
 | `NormalLoad` | all other 17 codes |
+
+## 5. Core configuration errors
+
+<Badge type="tip" text="FACT" /> `Engine::new` returns `CONFIG_INVALID` for a bad configuration. The operation name is the constant `rivqen_core::config::CONFIG_OP`, which is `"engine_new"`. The cause is one of two types (`crates/rivqen-core/src/config.rs`). Both map to `CONFIG_INVALID` through `HasErrorCode`. Neither holds a limit value or an origin text (DL-042). Read the cause with `ConfigError::of(&error)` or `OriginError::of(&error)`; each returns `Option<&Self>`.
+
+| Type | Accessors | Meaning |
+|---|---|---|
+| `ConfigError` | `limit() -> Limit`, `violation() -> Violation`, `of(&RivqenError)` | A limit outside its safe range. The check runs first |
+| `OriginError` | `list() -> OriginList`, `index() -> usize` (from 0), `reason() -> OriginReason`, `of(&RivqenError)` | An origin entry that is not its own serialized origin ([negotiation §6.1](/engineering/protocol/negotiation)). It runs after the limit check |
+
+`Violation` (`#[non_exhaustive]`):
+
+| Variant | Meaning |
+|---|---|
+| `BelowMin` | The value is below the minimum of the range |
+| `AboveMax` | The value is above the maximum of the range |
+| `Above(Limit)` | The value is above the value of the named limit (a pair of `Limit::NOT_ABOVE`) |
+| `TargetSize` | The value does not fit the `usize` of this target |
+
+`OriginList` (`#[non_exhaustive]`; `name()` gives the field name):
+
+| Variant | `name()` | List |
+|---|---|---|
+| `RqpAllowlist` | `rqp_allowlist` | `ProtocolConfig::rqp_allowlist` |
+| `PublicOrigins` | `public_origins` | `ProtocolConfig::public_origins` |
+| `LegacyOrigins` (legacy) | `legacy_origins` | `ProtocolConfig::legacy_origins` |
+
+`OriginReason` (`#[non_exhaustive]`):
+
+| Variant | The entry is refused because |
+|---|---|
+| `Wildcard` | It holds `*` (H-70) |
+| `NotUrl` | `rivqen_url::parse` refuses it (not an absolute URL, over the size limit) |
+| `Scheme` | The scheme is not `https` or `http` (DL-041) |
+| `UserInfo` | It has a user name or a password (H-68) |
+| `Host` | The host is absent, not ASCII, or has a punycode label (DL-225) |
+| `NotOrigin` | It is not equal to its own serialized origin: upper case, a default port, a path, a trailing `/` (H-69) |
+
+The core API page shows the configuration fields: [core API §1.1](/engineering/core/api#_1-1-configuration-and-open-request).
 
 ## Related
 

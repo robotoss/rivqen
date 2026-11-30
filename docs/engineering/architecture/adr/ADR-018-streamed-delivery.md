@@ -249,7 +249,7 @@ Why:
 
 1. INV-08: "No optimization is accepted without a correctness test and a measurement." The gain of a streamed F is NOT FOUND, and only Android can have it (ADR-003). On WebView 91 a page below 64 KiB gets no gain (CAP-A-01).
 2. Option (b) gives an attacker no new display power when b1 to b9 hold (notes 1 to 6). But it adds failure paths that today do not exist: a partial page that stays after the commit, page scripts that run twice, a second GET, state of the partial page that stays, and a break of INV-15 after the commit unless b5 clears the view (notes 7 and 8, CAP-A-08). Each needs a rule in a component that is not built yet (the web SDK, rule b6; the Android adapter, rules b5 and b9).
-3. Options (b) to (d) depend on the fix of F-1 (note 9), which the human decides separately.
+3. Options (b) to (d) depend on the fix of F-1 (note 9). The human decided the fix on 2026-11-30 (H-169): the RQP session keeps the filtered response fields; WP-09 S1 task T-08 builds it.
 4. Option (c) costs more than (b) and protects the display no better.
 
 The security review of the draft (2026-11-30) keeps option (a) as the recommendation.
@@ -278,7 +278,7 @@ For (a), [Streaming](/engineering/core/streaming) states the RQP rule. For (b), 
 ### Not decided by this record
 
 - The ABI of the byte channel: the status codes, the "no bytes yet" code, the sequence number (Q-A; ADR-009 items 3 and 7).
-- The fix of F-1: a shown or stored RQP document has no response fields (note 9). This is not an open question: today it breaks INV-03 and rule 3 of the Accepted ADR-003, with or without a stream. The human decides the fix separately; options (b) to (d) depend on it.
+- The fix of F-1: a shown or stored RQP document has no response fields (note 9). This is not an open question: today it breaks INV-03 and rule 3 of the Accepted ADR-003, with or without a stream. The human decided the fix on 2026-11-30 (H-169, task T-08 of WP-09 S1); options (b) to (d) depend on it.
 - Legacy behavior (INV-01) and the iOS load paths (ADR-003).
 
 Decided elsewhere (security review, 2026-11-30):
@@ -311,7 +311,7 @@ Decided elsewhere (security review, 2026-11-30):
 
 | ID | Finding | Went to |
 |---|---|---|
-| F-1 | High: a shown or stored RQP document has no response fields, so no CSP (INV-03, ADR-003 rule 3) | The human (pending); note 9 |
+| F-1 | High: a shown or stored RQP document has no response fields, so no CSP (INV-03, ADR-003 rule 3) | The human: H-169 (2026-11-30), the full fix in WP-09 S1 T-08; note 9 |
 | F-2 | `MANIFEST_INVALID`: the engine gives `LoadUrl`, the protocol says "show" | DL-252 |
 | F-3 | A streamed legacy body has no deadline | DL-254 |
 | F-4 | The RQP body limit is below the F limit of H-158 | DL-253 |

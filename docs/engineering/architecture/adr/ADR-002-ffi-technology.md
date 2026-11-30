@@ -57,7 +57,7 @@ The C ABI range is `jni-bytearray` to `jni-direct` on the JVM and ART, and `c-sw
 | Item | State |
 |---|---|
 | Real devices | NOT FOUND (H-129); WP-09 measures them |
-| Bytes from Kotlin or Swift into Rust | NOT FOUND: the benchmark reads from Rust only. UniFFI 0.32.0 documents zero copy for `&[u8]` arguments ([WP-04 S1](/engineering/plan/sprints/WP-04-S1) §1) |
+| Bytes from Kotlin or Swift into Rust | <Badge type="tip" text="FACT" /> Measured on the Mac host only (WP-09 S1 T-04; M4 Pro; indicative, H-129; 1-minute load average 14.5 to 17.7). Every write path copies each byte once (Rust counter; no copy in the UniFFI glue, counted from the generated code). Median µs per 1 MiB document, 16 KiB / 64 KiB chunks: UniFFI Kotlin 360.9 / 113.7; `jni-direct` 21.3 / 22.0; `jni-bytearray` 34.5 / 25.0; UniFFI Swift 16.7 / 25.8; `c-swift` 10.5 / 13.7. UniFFI Kotlin costs about 5 µs per call and grew the peak RSS by about 507 MiB at 16 KiB (`-Xmx512m`). UniFFI 0.32.2 takes a `&[u8]` from Kotlin only as a direct `ByteBuffer` and reads from the start of its memory, not from its position. The read direction of the same run: UniFFI 3 (Kotlin) or 4 (Swift) copies, C ABI 1. Files: [host-jvm.json](https://github.com/robotoss/rivqen/blob/main/evidence/spikes/wp-09/ffi/host-jvm.json), [host-swift.json](https://github.com/robotoss/rivqen/blob/main/evidence/spikes/wp-09/ffi/host-swift.json). Emulator and simulator: the quiet run of WP-09 S3 (H-165) |
 | Control-plane calls with real types | NOT FOUND. Published empty-call cost: Kotlin 2.89 µs, Swift 165 ns (S1 §1) |
 | Library size (UniFFI scaffolding, JNA, JNI glue) | NOT FOUND |
 | UniFFI after 0.32.2 (bytes in one copy) | NOT FOUND |
@@ -138,8 +138,8 @@ Cost of the recommendation: two mechanisms to maintain and review, and JNA in th
 
 <Badge type="danger" text="GATE" /> WP-09 checks the decision before it builds on it:
 
-1. Run the benchmark of CONTRACT §10 on the lab emulator and the simulator with a quiet host (load average below 5; H-165, human, 2026-11-30: this replaces the device run of the first text; absolute numbers on devices are a benchmark item of WP-19), in both directions (Rust to foreign, foreign to Rust), 1 MiB in 16 KiB and 64 KiB chunks.
-2. Count the copies per byte for each direction. They must meet the copy budget.
+1. Run the benchmark of CONTRACT §10 on the lab emulator and the simulator with a quiet host (load average below 5; H-165, human, 2026-11-30: this replaces the device run of the first text; absolute numbers on devices are a benchmark item of WP-19), in both directions (Rust to foreign, foreign to Rust), 1 MiB in 16 KiB and 64 KiB chunks. <Badge type="tip" text="FACT" /> The host part is done ([WP-09 S1](/engineering/plan/sprints/WP-09-S1) T-04, load average above 5, so indicative only; "Not measured" above). The emulator and simulator part is the quiet run of WP-09 S3.
+2. Count the copies per byte for each direction. They must meet the copy budget. <Badge type="tip" text="FACT" /> Host result (T-04): every C ABI path and every UniFFI write path copies once; the UniFFI read paths copy 3 or 4 times.
 3. Run the tests of [FFI boundary](/engineering/core/ffi) §5 on the chosen mechanism: use after close, panic guard, leak check, cancel races, fuzz.
 
 ## Related

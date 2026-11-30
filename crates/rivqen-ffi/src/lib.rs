@@ -18,4 +18,6 @@
 
 #![deny(unsafe_code)]
 
+#[allow(unsafe_code)]
+pub mod abi;
 pub mod handle;

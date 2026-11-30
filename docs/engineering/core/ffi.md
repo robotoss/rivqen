@@ -220,6 +220,118 @@ Run these commands from the repository root:
 
 <Badge type="tip" text="FACT" /> Under Miri, each property test runs 4 cases (256 on the host).
 
+## 8. The byte channel
+
+<Badge type="tip" text="FACT" /> `crates/rivqen-ffi/src/abi/` and `crates/rivqen-ffi/include/rivqen_stream.h` (WP-09 S1, T-06). Four C exports move document bytes between a buffer of the foreign caller and a `DocumentStream` ([Streaming](/engineering/core/streaming) §6) that a handle names. Each byte crosses with one copy, during the call (ADR-002 copy budget, ADR-009 option 1). The first version was the C ABI of the WP-04 benchmark (`tools/platform-spikes/ffi-bench/src/abi/c.rs`, DL-245). The new channel differs: the handle is a `u64` of the handle table (§7), not a pointer value; the registry is an object that Rust code makes, not a process-wide global (INV-11); it has a write direction; and a caught panic closes the registry for ever.
+
+<Badge type="info" text="DESIGN" /> The names, the status values, the catalog numbers and the registry pointer are a proposal for the ABI record (Q-A of [WP-09 S1](/engineering/plan/sprints/WP-09-S1)). They are in one module (`src/abi/status.rs`) and in the header, so a change is one edit in each. The JNI and Swift layers come in S2. Planned API — not released.
+
+### 8.1 The registry
+
+<Badge type="tip" text="FACT" /> Module `rivqen_ffi::abi`. `StreamRegistry` holds one `HandleTable<DocumentStream>` behind one `Mutex`. Rust code makes it and owns it; in S2 the engine object holds it (DL-243). The producer side of the core calls `finish` and `fail` in Rust: the core decides when a document is complete (DL-249).
+
+| Name in the code | What it does |
+|---|---|
+| `StreamRegistry::new(capacity)` | An empty registry for at most `capacity` live streams (at most `MAX_CAPACITY`). Reserves no memory |
+| `StreamRegistry::open(limits)` | Makes an open stream with these `StreamLimits` and gives its `Handle` |
+| `StreamRegistry::finish(handle)` | The document is complete (`DocumentStream::finish`) |
+| `StreamRegistry::fail(handle, code)` | The document failed with this catalog code (`DocumentStream::fail`) |
+| `StreamRegistry::copied_bytes(handle)` | The bytes that the stream copied in and out (the metric `ffi_copy_bytes`) |
+| `StreamRegistry::live_streams()` | The number of live streams (the leak counter of §5) |
+| `StreamRegistry::is_broken()` | `true` after a caught panic or with a poisoned lock. It never changes back |
+| `RegistryError::Full` | `open`: the table takes no new stream |
+| `RegistryError::UnknownHandle` | The handle names no live stream of this registry |
+| `RegistryError::Broken` | A panic was caught before: the registry takes no call |
+
+`Debug` of `StreamRegistry` writes the broken flag and the counts of the table, never a stream or a document byte. It does not wait for the lock. Example: `StreamRegistry { broken: false, table: HandleTable { capacity: 3, len: 1, slots: 1, free: 0, retired: 0 } }`. A held lock writes `table: <busy>`, a poisoned lock `table: <poisoned>`.
+
+### 8.2 The exports
+
+<Badge type="tip" text="FACT" /> Every export is `extern "C"`, runs its body in `catch_unwind` (DL-244) and returns an `int32_t` status. `RqStreamRegistry *` in C is the `*const StreamRegistry` of Rust.
+
+| Export | What it does |
+|---|---|
+| `rq_stream_read(registry, handle, buf, cap, out_len)` | Copies at most `min(cap, maxChunkBytes)` bytes of the stream to the start of `buf`. `*out_len` is the count |
+| `rq_stream_write(registry, handle, buf, len, out_taken)` | Copies the first bytes of `buf` that fit into the stream (at most `len`). `*out_taken` is the count |
+| `rq_stream_close(registry, handle)` | Drops the stream and its buffer. The handle is never valid again |
+| `rq_stream_available(registry, handle, out_len)` | `*out_len` is the count of the next read (DL-249). Never gives `END` |
+
+Pointer contracts. They are the `# Safety` sections of the Rust exports and the `Safety:` lines of the header (review L-5). A call that breaks one is undefined behavior:
+
+- `registry` is NULL or points to a live registry that Rust code made, for the whole call.
+- `buf` is NULL or valid for writes (`read`) or reads (`write`) of `cap` or `len` bytes, and these bytes are initialized.
+- `buf` does not point into memory that the library owns.
+- `out_len` and `out_taken` are NULL or valid for one aligned `size_t` write. They do not overlap `buf`.
+- No other thread uses `buf`, `out_len` or `out_taken` during the call (`write` lets other threads read `buf`).
+- `handle` can be any value.
+
+### 8.3 Status codes
+
+<Badge type="tip" text="FACT" /> `rivqen_ffi::abi::status` and the header (`RQ_STREAM_<name>`). A status of 0 or more says that the stream can still give or take bytes later. A negative status says that it never will, or that the call was wrong. So a failure is never `END` (ADR-009 item 5).
+
+| Name | Value | Meaning |
+|---|---|---|
+| `OK` | 0 | Bytes moved; the out value is the count (1 or more). `close`: closed |
+| `END` | 1 | `read`: the document is complete and read, also on every later read. `write`: the stream is complete |
+| `PENDING` | 2 | `read`: no byte now and no end. `write`: the stream is full |
+| `CLOSED` | −1 | A closed or unknown handle (FFI-02) |
+| `FAILED` | −2 | The producer failed the stream. The out value is the catalog number |
+| `INVALID_ARGUMENT` | −3 | A null pointer, a `cap` or `len` of 0, or above `isize::MAX` |
+| `PANIC` | −4 | A panic was caught, now or before. Every later call on the registry gives it |
+
+<Badge type="tip" text="FACT" /> The catalog number of `FAILED` is 1 to 20, in the order of `ErrorCode::ALL` (`error_number`; header `RQ_STREAM_ERROR_<code>`, for example `RQ_STREAM_ERROR_TRANSPORT_DISCONNECTED` is 12). A number never changes its code. A code that the table does not know yet reads as 18 (`INTERNAL_ERROR`); a test fails first.
+
+<Badge type="tip" text="FACT" /> When the out pointer is not NULL, the export always writes it: the count with `OK`, the catalog number with `FAILED`, and 0 with every other status (also with `PANIC`).
+
+### 8.4 Rules
+
+<Badge type="tip" text="FACT" />
+
+1. **Order of the checks.** A non-null out pointer gets 0. A null registry gives `INVALID_ARGUMENT`. A broken registry gives `PANIC`. Then the other arguments, the lock and the handle, the stream. A call with a bad argument does not change the stream.
+2. **A capacity or a length of 0 is never a wait.** `cap == 0` and `len == 0` give `INVALID_ARGUMENT`, never `PENDING` (DL-249).
+3. **Bounds.** `read` forms a slice over `min(cap, available)` bytes and writes only there. `write` forms a slice over `min(len, free)` bytes and reads only there. Neither keeps a pointer after the call (FFI-03).
+4. **One copy.** The stream copies each byte once in (`write`) and once out (`read`). The exports make no other copy. `copied_bytes` counts both directions.
+5. **The lock.** One `Mutex` of the registry serializes every call. Under the lock the code calls only this crate, `rivqen-stream` and the standard library. The copy between the stream and the foreign buffer runs under the lock: it is a plain memory copy in this process, not a call out of the crate, so DL-243 allows it.
+6. **Fail closed.** A panic in an export sets the broken flag of the registry. A panic under the lock also poisons the lock. Both make every later call give `PANIC`; the lock is never taken over (DL-243, DL-244). A payload whose own `Drop` panics is leaked, so no panic leaves the export.
+7. **`available` never gives `END`.** At the end it gives `OK` with 0. So a failure before the read that sees the end still reaches the reader (DL-249).
+8. **Handles.** A handle of another registry names a stream of this registry when the values are equal (DL-250). The S2 binding keeps an engine and its handles in one object.
+
+<Badge type="info" text="DESIGN" /> A test hook makes a call panic at two points of each export (before the lock, under the lock). The hook is a field of each registry and exists only under `cfg(test)`, so no release build has it and the parallel tests of one binary do not touch each other's registry.
+
+### 8.5 Tests
+
+<Badge type="tip" text="FACT" /> `crates/rivqen-ffi/tests/ffi_stream_unit.rs`, `tests/ffi_stream_prop.rs`, `tests/ffi_header.rs` and `src/abi/tests.rs` (the tests that need the hook).
+
+| Rule | Tests |
+|---|---|
+| `read`: bytes, at most `cap` and the chunk, `PENDING`, `END` again, a failure is never `END`, a fail after `END` has no effect | `ffi_stream_read_*` |
+| `read`: `cap` 0, a null pointer, `cap` above `isize::MAX` give `INVALID_ARGUMENT` | `ffi_stream_read_cap_zero_is_invalid_argument`, `ffi_stream_read_null_pointer_is_invalid_argument`, `ffi_stream_read_cap_over_isize_max_is_invalid_argument` |
+| `write`: backpressure, only `len` bytes, `END` after `finish`, `FAILED` after `fail`, `len` 0, a null pointer, `len` above `isize::MAX` | `ffi_stream_write_*` |
+| Closed, old and forged handles; close twice; a null registry | `ffi_stream_closed_handle_*`, `ffi_stream_double_close`, `ffi_stream_forged_handle`, `ffi_stream_null_registry` |
+| `available` is the count of the next read and never `END` | `ffi_stream_available_*` |
+| A panic in each export gives `PANIC` and closes the registry; a poisoned lock; the hook is per registry | `ffi_stream_panic_guard_*` |
+| One copy per byte and direction | `ffi_stream_one_copy` |
+| One producer thread and one reader thread | `ffi_stream_two_threads` |
+| The catalog numbers and the status values | `ffi_stream_error_numbers_cover_the_catalog`, `ffi_stream_status_values` |
+| A full registry; a chunk of 0 fails closed; `Debug` texts | `ffi_stream_registry_full`, `ffi_stream_zero_chunk_fails_closed`, `ffi_stream_registry_debug_exact_text`, `ffi_stream_registry_error_debug_exact_text` |
+| Any write sizes, `cap` values and interleaving: the bytes are equal | `ffi_stream_prop_bytes_equal` |
+| Any call order, also bad arguments and forged handles: no panic, the model holds | `ffi_stream_prop_any_call_order_no_panic` |
+| The header equals the Rust source: constants, declarations, pointer contracts | `ffi_header_*` |
+
+<Badge type="tip" text="FACT" /> Under Miri, each property test runs 4 cases (256 on the host) and the thread test moves 300 bytes (64 KiB on the host). `ffi_stream_panic_guard_payload_drop_panics` does not run under Miri: it leaks a payload on purpose.
+
+### 8.6 How to check the byte channel
+
+Run these commands from the repository root:
+
+1. Run the tests: `RUST_TEST_THREADS=4 cargo test -p rivqen-ffi -p rivqen-stream`.
+2. Run the tests under Miri: `MIRIFLAGS=-Zmiri-strict-provenance cargo +nightly-2026-11-01 miri test -p rivqen-ffi`.
+3. Run the check of DL-242: `sh tools/rust-core/check-unsafe.sh`.
+4. Check that the header compiles: `cc -fsyntax-only -Wall -Wextra -Wpedantic -std=c11 -x c crates/rivqen-ffi/include/rivqen_stream.h`.
+5. Fuzz the channel: `cd fuzz && cargo fuzz run ffi_byte_channel -- -max_total_time=60`.
+
+<Badge type="info" text="DESIGN" /> The fuzz target `fuzz/fuzz_targets/ffi_byte_channel.rs` runs steps of write, read, fail, finish, close, available, a forged handle and a new stream against a model of the stream. Step 5 works after the target is in `fuzz/Cargo.toml`.
+
 ## Related
 
 - [Streaming](/engineering/core/streaming)

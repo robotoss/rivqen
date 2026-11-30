@@ -1,0 +1,379 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: The Rivqen Authors
+
+//! The C ABI byte channel of `rivqen-ffi` with arbitrary call sequences
+//! (WP-09 S1, T-06; ADR-009 verification 4; FFI boundary section 8).
+//!
+//! The target calls the four exports from Rust, as a foreign caller does,
+//! and `finish` and `fail` of the registry, as the core does. A model of
+//! one stream checks every answer.
+//!
+//! # Input
+//!
+//! Two bytes set the limits of the first stream (prefix 0 to 4095 bytes,
+//! chunk 0 to 255 bytes; a chunk of 0 makes a stream that starts failed).
+//! Then steps, at most [`MAX_STEPS`]: one byte selects the step (modulo 8),
+//! the next bytes are its arguments (a missing byte is 0).
+//!
+//! | Step | Arguments | Call |
+//! |---|---|---|
+//! | 0 | length (u16, at most [`MAX_LEN`]), flags (bit 0: null buffer) | `rq_stream_write` |
+//! | 1 | capacity (u16, at most [`MAX_LEN`]), flags (bit 0: null buffer, bit 1: null out) | `rq_stream_read` |
+//! | 2 | code (modulo 20) | `StreamRegistry::fail` |
+//! | 3 | — | `StreamRegistry::finish` |
+//! | 4 | — | `rq_stream_close` |
+//! | 5 | raw handle (u64) | every export with a forged handle |
+//! | 6 | — | `rq_stream_available` |
+//! | 7 | prefix (u8), chunk (u8) | close the stream, open a new one |
+//!
+//! The document byte at position `i` is `(i * 31 + 7) mod 251`, so the
+//! target checks the order of the bytes without a copy of the document.
+//!
+//! # Invariants beyond "no panic"
+//!
+//! - The bytes read are the bytes written, in order (ADR-009 item 7).
+//! - `read` writes only inside `cap` and only the bytes that it gives;
+//!   `write` takes at most `len` bytes and never more than the bound
+//!   `prefix + chunk` waits.
+//! - A failure is never `END`; `END` comes only after `finish` and the last
+//!   byte, then for ever; a `fail` after `END` has no effect (DL-249).
+//! - A capacity or a length of 0 and a null pointer give
+//!   `INVALID_ARGUMENT`, never `PENDING` (DL-249).
+//! - A closed or forged handle gives `CLOSED` from every export (FFI-02).
+//! - The registry never breaks (no caught panic), and `copied_bytes`
+//!   counts each byte once per direction.
+#![no_main]
+
+use std::ptr;
+
+use libfuzzer_sys::fuzz_target;
+use rivqen_ffi::abi::status::{CLOSED, END, FAILED, INVALID_ARGUMENT, OK, PENDING, error_number};
+use rivqen_ffi::abi::{
+    RegistryError, StreamRegistry, rq_stream_available, rq_stream_close, rq_stream_read,
+    rq_stream_write,
+};
+use rivqen_ffi::handle::Handle;
+use rivqen_model::error::ErrorCode;
+use rivqen_stream::StreamLimits;
+
+/// The most steps of one input.
+const MAX_STEPS: usize = 4096;
+/// The largest length or capacity of one step.
+const MAX_LEN: usize = 8192;
+/// Bytes after `cap` that `read` must not touch.
+const CANARY: usize = 8;
+
+/// The input as a stream of bytes; a missing byte is 0.
+struct Input<'a> {
+    bytes: &'a [u8],
+}
+
+impl Input<'_> {
+    fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    fn byte(&mut self) -> u8 {
+        match self.bytes.split_first() {
+            Some((first, rest)) => {
+                self.bytes = rest;
+                *first
+            }
+            None => 0,
+        }
+    }
+
+    fn u16(&mut self) -> u16 {
+        u16::from_le_bytes([self.byte(), self.byte()])
+    }
+
+    fn u64(&mut self) -> u64 {
+        let mut raw = [0u8; 8];
+        for b in &mut raw {
+            *b = self.byte();
+        }
+        u64::from_le_bytes(raw)
+    }
+}
+
+/// The document byte at `position`.
+fn doc_byte(position: u64) -> u8 {
+    // The value is below 251, so the cast keeps it.
+    (position.wrapping_mul(31).wrapping_add(7) % 251) as u8
+}
+
+/// What the target knows of the current stream.
+struct Model {
+    handle: Handle,
+    chunk: usize,
+    bound: usize,
+    /// Bytes taken by `write` (the next document position to write).
+    written: u64,
+    /// Bytes given by `read` (the next document position to read).
+    read: u64,
+    finished: bool,
+    /// The catalog number of the first failure.
+    failed: Option<usize>,
+    end_seen: bool,
+    closed: bool,
+}
+
+impl Model {
+    fn open(registry: &StreamRegistry, prefix: usize, chunk: usize) -> Self {
+        let limits = StreamLimits {
+            prefix_buffer_bytes: prefix,
+            max_chunk_bytes: chunk,
+        };
+        // The registry has room for two streams and holds at most one.
+        let handle = registry.open(limits).expect("a free slot");
+        Self {
+            handle,
+            chunk,
+            bound: prefix + chunk,
+            written: 0,
+            read: 0,
+            finished: false,
+            failed: (chunk == 0).then(|| error_number(ErrorCode::ConfigInvalid)),
+            end_seen: false,
+            closed: false,
+        }
+    }
+
+    fn pending(&self) -> usize {
+        usize::try_from(self.written - self.read).expect("pending fits usize")
+    }
+
+    /// The answer of a call on a closed or failed stream.
+    fn ended(&self) -> Option<(i32, usize)> {
+        if self.closed {
+            Some((CLOSED, 0))
+        } else {
+            self.failed.map(|number| (FAILED, number))
+        }
+    }
+}
+
+fn write(registry: &StreamRegistry, raw: u64, bytes: &[u8], null: bool) -> (i32, usize) {
+    let buf = if null { ptr::null() } else { bytes.as_ptr() };
+    let mut n = usize::MAX;
+    // SAFETY: the registry is live for the call; `buf` is null or a live
+    // slice of `bytes.len()` initialized bytes that the library does not
+    // own; `n` is a live, aligned local.
+    let status =
+        unsafe { rq_stream_write(ptr::from_ref(registry), raw, buf, bytes.len(), &raw mut n) };
+    (status, n)
+}
+
+/// `rq_stream_read` with `cap`; gives the status, the out value and the
+/// bytes. Checks that nothing past the given bytes changed.
+fn read(
+    registry: &StreamRegistry,
+    raw: u64,
+    cap: usize,
+    null_buf: bool,
+    null_out: bool,
+) -> (i32, usize, Vec<u8>) {
+    let mut buf = vec![0xa5u8; cap + CANARY];
+    let at = if null_buf {
+        ptr::null_mut()
+    } else {
+        buf.as_mut_ptr()
+    };
+    let mut n = usize::MAX;
+    let out = if null_out {
+        ptr::null_mut()
+    } else {
+        &raw mut n
+    };
+    // SAFETY: the registry is live for the call; `at` is null or a live
+    // buffer of `cap + CANARY` initialized bytes; `out` is null or a live,
+    // aligned local; they do not overlap.
+    let status = unsafe { rq_stream_read(ptr::from_ref(registry), raw, at, cap, out) };
+    let given = if status == OK { n } else { 0 };
+    assert!(given <= cap, "read gave more than cap");
+    assert!(
+        buf[given..].iter().all(|b| *b == 0xa5),
+        "read wrote past the bytes that it gave"
+    );
+    buf.truncate(given);
+    (status, n, buf)
+}
+
+fn close(registry: &StreamRegistry, raw: u64) -> i32 {
+    // SAFETY: the registry is live for the call.
+    unsafe { rq_stream_close(ptr::from_ref(registry), raw) }
+}
+
+fn available(registry: &StreamRegistry, raw: u64) -> (i32, usize) {
+    let mut n = usize::MAX;
+    // SAFETY: the registry is live for the call; `n` is a live, aligned
+    // local.
+    let status = unsafe { rq_stream_available(ptr::from_ref(registry), raw, &raw mut n) };
+    (status, n)
+}
+
+fn step_write(registry: &StreamRegistry, m: &mut Model, len: usize, null: bool) {
+    let bytes: Vec<u8> = (0..len as u64).map(|i| doc_byte(m.written + i)).collect();
+    let got = write(registry, m.handle.raw(), &bytes, null);
+    let want = if len == 0 || null {
+        (INVALID_ARGUMENT, 0)
+    } else if let Some(ended) = m.ended() {
+        ended
+    } else if m.finished {
+        (END, 0)
+    } else if m.pending() == m.bound {
+        (PENDING, 0)
+    } else {
+        (OK, len.min(m.bound - m.pending()))
+    };
+    assert_eq!(got, want, "write of {len} bytes");
+    if got.0 == OK {
+        m.written += got.1 as u64;
+        assert!(m.pending() <= m.bound, "the bound holds");
+    }
+}
+
+fn step_read(registry: &StreamRegistry, m: &mut Model, cap: usize, null_buf: bool, null_out: bool) {
+    let (status, n, bytes) = read(registry, m.handle.raw(), cap, null_buf, null_out);
+    if cap == 0 || null_buf || null_out {
+        assert_eq!(status, INVALID_ARGUMENT, "bad read arguments");
+        if !null_out {
+            assert_eq!(n, 0);
+        }
+        return;
+    }
+    let want = if let Some(ended) = m.ended() {
+        ended
+    } else if m.pending() > 0 {
+        (OK, cap.min(m.chunk).min(m.pending()))
+    } else if m.finished {
+        (END, 0)
+    } else {
+        (PENDING, 0)
+    };
+    assert_eq!((status, n), want, "read with cap {cap}");
+    assert!(
+        !(m.failed.is_some() && status == END),
+        "a failure is never END"
+    );
+    match status {
+        OK => {
+            for (i, b) in bytes.iter().enumerate() {
+                assert_eq!(*b, doc_byte(m.read + i as u64), "bytes in order");
+            }
+            m.read += n as u64;
+        }
+        END => m.end_seen = true,
+        _ => {}
+    }
+}
+
+fn step_forged(registry: &StreamRegistry, m: &Model, raw: u64) {
+    if raw == m.handle.raw() && !m.closed {
+        return;
+    }
+    let mut buf = [0u8; 4];
+    let mut n = usize::MAX;
+    // SAFETY: the registry is live; `buf` is a live local of 4 bytes; `n` is
+    // a live, aligned local.
+    let status = unsafe {
+        rq_stream_read(
+            ptr::from_ref(registry),
+            raw,
+            buf.as_mut_ptr(),
+            4,
+            &raw mut n,
+        )
+    };
+    assert_eq!((status, n), (CLOSED, 0), "forged read");
+    assert_eq!(
+        write(registry, raw, b"ab", false),
+        (CLOSED, 0),
+        "forged write"
+    );
+    assert_eq!(available(registry, raw), (CLOSED, 0), "forged available");
+    assert_eq!(close(registry, raw), CLOSED, "forged close");
+    assert_eq!(buf, [0; 4]);
+}
+
+fn run(data: &[u8]) {
+    let mut input = Input { bytes: data };
+    let registry = StreamRegistry::new(2);
+    let prefix = usize::from(input.u16() & 0x0fff);
+    let chunk = usize::from(input.byte());
+    let mut m = Model::open(&registry, prefix, chunk);
+    // The bytes that streams closed before copied (once in, once out).
+    let mut steps = 0;
+    while !input.is_empty() && steps < MAX_STEPS {
+        steps += 1;
+        match input.byte() % 8 {
+            0 => {
+                let len = usize::from(input.u16()) % (MAX_LEN + 1);
+                let null = input.byte() & 1 == 1;
+                step_write(&registry, &mut m, len, null);
+            }
+            1 => {
+                let cap = usize::from(input.u16()) % (MAX_LEN + 1);
+                let flags = input.byte();
+                step_read(&registry, &mut m, cap, flags & 1 == 1, flags & 2 == 2);
+            }
+            2 => {
+                let code = ErrorCode::ALL[usize::from(input.byte()) % ErrorCode::ALL.len()];
+                let result = registry.fail(m.handle, code);
+                if m.closed {
+                    assert_eq!(result, Err(RegistryError::UnknownHandle));
+                } else {
+                    assert_eq!(result, Ok(()));
+                    if m.failed.is_none() && !m.end_seen {
+                        m.failed = Some(error_number(code));
+                        // The stream drops its pending bytes.
+                        m.read = m.written;
+                    }
+                }
+            }
+            3 => {
+                let result = registry.finish(m.handle);
+                if m.closed {
+                    assert_eq!(result, Err(RegistryError::UnknownHandle));
+                } else {
+                    assert_eq!(result, Ok(()));
+                    if m.failed.is_none() {
+                        m.finished = true;
+                    }
+                }
+            }
+            4 => {
+                let want = if m.closed { CLOSED } else { OK };
+                assert_eq!(close(&registry, m.handle.raw()), want, "close");
+                m.closed = true;
+            }
+            5 => {
+                let raw = input.u64();
+                step_forged(&registry, &m, raw);
+            }
+            6 => {
+                let want = m.ended().unwrap_or((OK, m.pending().min(m.chunk)));
+                assert_eq!(available(&registry, m.handle.raw()), want, "available");
+            }
+            _ => {
+                if !m.closed {
+                    let copied = registry.copied_bytes(m.handle).expect("live");
+                    if m.failed.is_none() {
+                        assert_eq!(copied, m.written + m.read, "one copy per direction");
+                    }
+                    assert_eq!(close(&registry, m.handle.raw()), OK);
+                }
+                let old = m.handle.raw();
+                let prefix = usize::from(input.byte()) * 16;
+                let chunk = usize::from(input.byte());
+                m = Model::open(&registry, prefix, chunk);
+                step_forged(&registry, &m, old);
+            }
+        }
+        assert!(!registry.is_broken(), "no caught panic");
+        let live = usize::from(!m.closed);
+        assert_eq!(registry.live_streams(), Ok(live));
+    }
+}
+
+fuzz_target!(|data: &[u8]| run(data));

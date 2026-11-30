@@ -47,6 +47,19 @@ cache_key = SHA-256(partition ‖ origin ‖ canonical_url ‖ method ‖ vary_v
 - The inputs come from other parts: the `PartitionId` from the adapter (the HMAC of the first line), the canonical URL from the URL parser of WP-08 (section 2), the `Vary` digests from the session (HMAC-SHA256 with a key of the key port, DL-127, H-147, DL-206). `Vary: *` gives no entry, so it has no key. A legacy key has no `Vary` entry (H-160, below).
 - Tests: `crates/rivqen-cache/tests/key_layout.rs` writes the bytes of each case by hand and compares the hash; two known answers are also checked with `shasum -a 256` outside Rust (`key_known_answers`). `key_prop.rs` checks that one changed part changes the key and that two partitions never share a key.
 
+### Code names of the key
+
+<Badge type="tip" text="FACT" /> The items of `rivqen_cache::key` that build the key. The byte layout is above.
+
+| Name in the code | Kind | What it does | Source |
+|---|---|---|---|
+| `KeyParts` | Struct | The inputs of the key: `partition`, `origin`, `canonical_url`, `vary` (sorted by name, no name twice), `protocol`, `locale`. `Debug` writes no part of the URL | `crates/rivqen-cache/src/key.rs` |
+| `cache_key` | Function | Takes `&KeyParts`, gives the 32-byte `CacheKey`. The method is always `GET` | `key.rs` |
+| `VaryEntry` | Struct | One `Vary` name (ASCII lower case) and `value: Option<VaryDigest>`; `None` when the request had no such field | `key.rs` |
+| `VaryDigest` | Struct | The keyed digest of one request value: 32 bytes (`from_bytes`, `as_bytes`). `Debug` writes no byte of it | `key.rs` |
+
+<Badge type="tip" text="FACT" /> `rivqen_cache::partition::StoreFacts` holds the facts of one exchange that decide the partition of its result (rule 3 of section 3). Its fields are `public_enabled`, `origin_public`, `redirected`, `fields_visible`, `private`, `explicit_public`, `set_cookie`, `credentials` and `manifest_public` (always `false` in legacy mode, CL-05). `store_partition` takes it and the request partition. Source: `crates/rivqen-cache/src/partition.rs`.
+
 ### One entry per URL (H-160)
 
 <Badge type="info" text="DESIGN" /> The human decision H-160 ([WP-08 S2](/engineering/plan/sprints/WP-08-S2)): a session must find the entry of a URL before it knows the `Vary` names of that entry, and a driver reads by the exact key only. So a URL has **one entry** in a partition:

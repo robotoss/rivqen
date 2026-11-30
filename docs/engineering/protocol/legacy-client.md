@@ -864,6 +864,38 @@ The session of `rivqen-session` (feature `legacy`) gets the deadlines and the fo
 - CL-38 host (DL-233 L-3): <Badge type="tip" text="FACT" /> the host of a record is `rivqen_url::ParsedUrl::host` of the session URL; `record::commit_for` gives the removal when the host or the key is not the one of that URL (tests `legacy_record_commit_for_*`).
 - FSM-05: <Badge type="tip" text="FACT" /> a missed deadline is a read error that is not a TLS error: before the head CL-18 item 1, after it CL-33 (tests `legacy_engine_deadline_*`).
 
+## Code names of the crate `rivqen-proto-legacy`
+
+<Badge type="tip" text="FACT" /> The items of `crates/rivqen-proto-legacy/src/` that this page names in prose. The functions are pure: they do no I/O.
+
+| Name in the code | Kind | What it does | Source |
+|---|---|---|---|
+| `request::LegacyRequest` | Struct | The input of one legacy request (CL-09): `accept_diff`, `entry` (validators of the visible entry) and `cookie`. `request_fields` builds the request fields from it | `request.rs` |
+| `response::etag_field_name` | Function | The name of the etag field (CL-14): the first non-empty `sonic-etag-key` value, else `etag`. NOT FOUND: a function `request::etag_field`; this function is in `response.rs` | `response.rs` |
+| `response::is_html_response` | Function | True for exactly one `Content-Type` line with the media type `text/html` (CL-14, DL-125) | `response.rs` |
+| `body::DataBody` | Struct | A data body that passed the read rules. `data()` gives the blocks; `into_data()` moves them out | `body.rs` |
+| `body::BodyMember` | Enum (`non_exhaustive`) | A member of the data body that has a value of another type than a string (`HtmlSha1`, `TemplateTag`, `Diff`) | `body.rs` |
+| `body::DATA_BODY_DEPTH` | Constant | 2: the nesting depth of a data body of the canonical server (C-11) | `body.rs` |
+| `body::BodyLimits::max_depth` | Method | The deepest nesting; a body of this depth passes. A value below `DATA_BODY_DEPTH` rejects every data body | `body.rs` |
+
+Wire names (lower case). The wire side is in the [legacy wire contract](/engineering/protocol/legacy-wire).
+
+| Constant | Value | Module |
+|---|---|---|
+| `ACCEPT_DIFF` | `accept-diff` | `request` |
+| `IF_NONE_MATCH` | `if-none-match` | `request` |
+| `CONNECTION` | `connection` | `fields` |
+| `CONTENT_TYPE` | `content-type` | `response` |
+| `CACHE_OFFLINE` | `cache-offline` | `response` |
+| `TEMPLATE_CHANGE` | `template-change` | `response` |
+| `TEMPLATE_TAG` | `template-tag` (request and response field) | `response` |
+| `SONIC_ETAG_KEY` | `sonic-etag-key` | `response` |
+| `HTML_MEDIA_TYPE` | `text/html` | `response` |
+| `DEFAULT_CHARSET` | `utf-8` (when `Content-Type` has no `charset`, CL-16) | `response` |
+| `DEFAULT_ETAG_KEY` | `eTag` (the `extra` key of the etag field without `sonic-etag-key`) | `message` |
+| `HTML_SHA1` | `html-sha1` (member of the data body) | `body` |
+| `TEMPLATE_TAG_MEMBER` | `template-tag` (member of the data body) | `body` |
+
 ## Related
 
 - [Legacy protocol wire contract](/engineering/protocol/legacy-wire)

@@ -782,7 +782,7 @@ Each new invalid fixture breaks one rule item (corpus classifier, `classify.mjs`
 | Input | Result |
 |---|---|
 | Golden fixtures, `check --expected --scripting both` | 247 documents, 86 valid; 0 findings (blocks in both views, depth claim in both views, rule classes) |
-| `cases/s3-cases.json` (78 cases) and the earlier cases files (162 cases) | Each `expected` field holds for a reference of the decided rules; 0 disagreements in both views and 0 depth-claim violations on the valid cases. The depth claim fails in the scripting-disabled view only on rejected shapes (T-16, H-36 in C, an unclosed `svg` in C) |
+| `cases/s3-cases.json` (85 cases) and the earlier cases files (162 cases) | Each `expected` field holds for a reference of the decided rules; 0 disagreements in both views and 0 depth-claim violations on the valid cases. The depth claim fails in the scripting-disabled view only on rejected shapes (T-16, H-36 in C, an unclosed `svg` in C) |
 | Sweeps, profiles `classic`, `review`, `review2`, `review3`, seed 71, 100 000 documents each, both views | 81 848 valid documents; 0 findings; 0 depth-claim violations on valid documents in either view (violations on rejected documents: 208 / 4 627, 659 / 8 921, 5 353 / 12 090, 5 130 / 11 721 with scripting enabled / disabled) |
 | The generators of the studies: `relax` (seed 40, 300 000), `body` (seed 42, 1 000 000), `head` (seed 42, 300 000), both views | 578 734 valid documents; 0 findings |
 | Control: the `body` generator with the rules before S3 | 24 block disagreements with scripting disabled (the H-37 class of the T-02 study) and 6 114 depth-claim violations with scripting disabled on documents that those rules accept |

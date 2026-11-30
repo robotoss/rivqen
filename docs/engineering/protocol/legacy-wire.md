@@ -137,7 +137,7 @@ The server sends **all** data blocks, not only changed ones. The client computes
 
 A server MAY rename the `etag` header. It then sends `sonic-etag-key: <name>` and puts the value in `<name>`. The Android client reads `sonic-etag-key` and falls back to `eTag` (`SonicSessionConnection.java:519-521`).
 
-<Badge type="tip" text="FACT" /> **Trace finding:** the Node.js demo does **not** use `common/diff.js`. Its middleware loads the published npm package `sonic_differ` (latest 1.0.7, MIT), and that package always writes `Etag` and never sends `sonic-etag-key` (trace S02; package source compared with `common/diff.js`). The repository file `common/diff.js` is a newer, unused variant.
+<Badge type="tip" text="FACT" /> **Trace finding:** the Node.js demo does **not** use `common/diff.js`. Its middleware loads the published npm package `sonic_differ` (latest 1.0.7, MIT), and that package always writes `Etag` and never sends `sonic-etag-key` (trace S02; package source compared with the upstream `common/diff.js`). The file `common/diff.js` of the upstream sonic-nodejs repository (`upstream:sonic-nodejs/common/diff.js:51`) is a newer variant that this demo does not load.
 
 ## 7. `cache-offline` {#cache-offline}
 

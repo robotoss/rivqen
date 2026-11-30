@@ -27,7 +27,7 @@ Option 1: no ignored error; every error is typed, carries a stable code with a c
 
 - Easier: the adapters map a code to one behavior ([errors](/engineering/core/errors) §2); logs and metrics hold codes, not data.
 - Harder: each new type with data needs a hand-written `Debug` and a marker test; a source chain can still hold data, so a log sink must not walk `Error::source` (WP-08).
-- Follow-up: the structured log sink and the URL form in logs (WP-08, DL-152 S-4); `RivqenError` is large, so the context moves into a box before WP-08 (S2 §5).
+- Follow-up: the structured log sink and the URL form in logs (DL-152 S-4), and the box for the context of `RivqenError` (it is large). WP-08 did not do them; they moved to WP-09 with the platform log callback of the FFI (DL-239).
 
 ## Verification
 

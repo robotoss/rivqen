@@ -120,77 +120,30 @@ fn core_session_generation_engine_handle_names_no_session() {
 }
 
 #[test]
-fn core_session_handle_rqp_lookup_answer_records_a_found_entry() {
-    let (mut engine, handle) = engine_with_slot();
-    let actions = engine.handle(
-        now(),
-        handle,
-        Event::CacheResult(LookupResult::new(None, Epoch(1), Epoch(1))),
-    );
-    assert_eq!(actions, Vec::<Action>::new());
-    assert!(!engine.sessions.get_mut(handle).unwrap().found);
-    let entry = rivqen_testkit_free_entry();
-    let mut result = LookupResult::new(None, Epoch(1), Epoch(1));
-    result.public = Some(entry);
-    let _ = engine.handle(now(), handle, Event::CacheResult(result));
-    assert!(engine.sessions.get_mut(handle).unwrap().found);
-}
-
-/// A stored entry built here (a unit test does not use the test kit).
-fn rivqen_testkit_free_entry() -> crate::event::Snapshot {
-    use rivqen_cache::header::CacheControl;
-    use rivqen_cache::key::Protocol;
-    use rivqen_cache::policy::{EntryPolicy, Expires};
-    use rivqen_cache::txn::{EntryMeta, EntryVersion, SnapshotBody, StoredEntry, Validators};
-    use rivqen_model::ids::CacheKey;
-    use rivqen_model::safe::PageBytes;
-    use rivqen_model::time::UnixTime;
-    let wall = UnixTime(1_800_000_000);
-    crate::event::Snapshot::new(StoredEntry {
-        meta: EntryMeta {
-            key: CacheKey::from_bytes([2; 32]),
-            partition: Partition::Public,
-            host: "shop.example.com".to_owned(),
-            protocol: Protocol::Rqp,
-            vary: Vec::new(),
-            validators: Validators::default(),
-            policy: EntryPolicy {
-                cache_control: CacheControl::default(),
-                expires: Expires::Absent,
-                date: None,
-                age: None,
-                request_time: wall,
-                response_time: wall,
-                ttl_seconds: None,
-                offline: false,
-            },
-            stored_at: wall,
-            last_used_at: wall,
-        },
-        version: EntryVersion(1),
-        body: SnapshotBody {
-            page: PageBytes::new(b"<p>page</p>".to_vec()),
-            template: None,
-            data: Vec::new(),
-            fields: Vec::new(),
-        },
-    })
-}
-
-#[test]
 fn core_session_outcome_rqp_results_map_as_core_api_section_3() {
     let fallback = |code| Outcome::Fallback(FallbackReason { code });
+    // DL-238 CR-3: `replaced` (a usable S at the opening lookup) decides
+    // between `FirstLoad` and `TemplateChanged`; it counts only for
+    // `Stored` with no error.
     let cases = [
         (RqpOutcome::Stored, None, false, Outcome::FirstLoad),
         (RqpOutcome::Stored, None, true, Outcome::TemplateChanged),
         (RqpOutcome::Patched, None, true, Outcome::DataUpdated),
+        (RqpOutcome::Patched, None, false, Outcome::DataUpdated),
         (
             RqpOutcome::NotModified,
             None,
             true,
             Outcome::CacheHitNotModified,
         ),
+        (
+            RqpOutcome::NotModified,
+            None,
+            false,
+            Outcome::CacheHitNotModified,
+        ),
         (RqpOutcome::Normal, None, false, fallback(None)),
+        (RqpOutcome::Normal, None, true, fallback(None)),
         (
             RqpOutcome::Rejected,
             Some(ErrorCode::ManifestInvalid),
@@ -205,15 +158,24 @@ fn core_session_outcome_rqp_results_map_as_core_api_section_3() {
             fallback(Some(ErrorCode::DocumentTooLarge)),
         ),
         (
+            RqpOutcome::Stored,
+            Some(ErrorCode::DocumentTooLarge),
+            true,
+            fallback(Some(ErrorCode::DocumentTooLarge)),
+        ),
+        (
             RqpOutcome::NotModified,
             Some(ErrorCode::AuthPartitionChanged),
             true,
             fallback(Some(ErrorCode::AuthPartitionChanged)),
         ),
     ];
-    for (outcome, error, found, want) in cases {
-        let got = rqp::result(outcome, error, found);
-        assert_eq!(got.outcome, want, "{outcome:?} {error:?} found={found}");
+    for (outcome, error, replaced, want) in cases {
+        let got = rqp::result(outcome, error, replaced);
+        assert_eq!(
+            got.outcome, want,
+            "{outcome:?} {error:?} replaced={replaced}"
+        );
         assert_eq!(got.error, error);
         #[cfg(feature = "legacy")]
         assert_eq!(got.legacy, None);
@@ -487,12 +449,11 @@ fn core_session_debug_slot_has_exact_text_without_the_url() {
     assert_eq!(
         format!("{slot:?}"),
         "Slot { generation: 0, kind: Rqp(SessionId(77)), url_len: 32, delivered: false, \
-         closed: false, found: false, requests: 0 }"
+         closed: false, requests: 0 }"
     );
     slot.generation = 4;
     slot.delivered = true;
     slot.closed = true;
-    slot.found = true;
     slot.requests = vec![
         (RequestId::new(1), ExchangeId(0)),
         (RequestId::new(2), ExchangeId(1)),
@@ -500,7 +461,7 @@ fn core_session_debug_slot_has_exact_text_without_the_url() {
     assert_eq!(
         format!("{slot:?}"),
         "Slot { generation: 4, kind: Rqp(SessionId(77)), url_len: 32, delivered: true, \
-         closed: true, found: true, requests: 2 }"
+         closed: true, requests: 2 }"
     );
 }
 
@@ -511,7 +472,7 @@ fn core_session_debug_slot_names_the_legacy_kind() {
     assert_eq!(
         format!("{slot:?}"),
         "Slot { generation: 0, kind: Legacy(SessionId(3)), url_len: 0, delivered: false, \
-         closed: false, found: false, requests: 0 }"
+         closed: false, requests: 0 }"
     );
 }
 

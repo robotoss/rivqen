@@ -1639,7 +1639,11 @@ fn check_timers(input: &Input, now: Instant, effects: &[Effect], scheduled: &mut
     }
 }
 
-fn run_inputs(presentation: Presentation, inputs: &[(u16, Input)]) -> Vec<Vec<Effect>> {
+/// One step of [`run_inputs`]: the time advance, the input, and (when the
+/// last member is 0) the stop call of the engine in place of the input.
+type PropStep = (u16, Input, u8);
+
+fn run_inputs(presentation: Presentation, inputs: &[PropStep]) -> Vec<Vec<Effect>> {
     let mut engine = LegacyEngine::with_port(config(presentation), FAKE);
     let mut now = Now {
         mono: Instant(0),
@@ -1649,8 +1653,33 @@ fn run_inputs(presentation: Presentation, inputs: &[(u16, Input)]) -> Vec<Vec<Ef
     let mut all = vec![first];
     let mut closed = false;
     let mut scheduled = None;
-    for (advance, input) in inputs {
+    for (advance, input, stop) in inputs {
         now.mono = Instant(now.mono.0 + u64::from(*advance));
+        if *stop == 0 {
+            // The stop of CL-06 for this session (WP-09 S1 T-03): its
+            // result, the end of its intercept answers, `Closed`; no write,
+            // no timer, no document; nothing after `Closed`.
+            let effects = engine.stop(now, id);
+            if closed {
+                assert_eq!(effects, Vec::new(), "a stop after Closed");
+            } else {
+                assert!(matches!(effects.first(), Some(Effect::Result { .. })));
+                assert_eq!(effects.last(), Some(&Effect::Closed));
+                assert!(effects.iter().all(|e| matches!(
+                    e,
+                    Effect::Result { .. }
+                        | Effect::AnswerNull(_)
+                        | Effect::StreamEnd {
+                            complete: false,
+                            ..
+                        }
+                        | Effect::Closed
+                )));
+                closed = true;
+            }
+            all.push(effects);
+            continue;
+        }
         let effects = engine.handle(now, id, input.clone());
         check_writes(&effects);
         if closed {
@@ -1672,7 +1701,7 @@ proptest! {
     #[test]
     fn legacy_engine_prop_fake_record_no_panic_no_effect_after_closed_deterministic(
         quick in any::<bool>(),
-        inputs in prop::collection::vec((0_u16..20_000, arbitrary_input()), 0..40),
+        inputs in prop::collection::vec((0_u16..20_000, arbitrary_input(), 0_u8..24), 0..40),
     ) {
         let presentation = if quick { Presentation::Quick } else { Presentation::Standard };
         let first = run_inputs(presentation, &inputs);

@@ -206,10 +206,17 @@ fn rqp_engine_debug_effects_have_exact_text() {
         RqpEffect::Result {
             outcome: RqpOutcome::Rejected,
             error: Some(ErrorCode::PatchInvalid),
+            replaced: false,
         },
         RqpEffect::Result {
             outcome: RqpOutcome::Normal,
             error: None,
+            replaced: false,
+        },
+        RqpEffect::Result {
+            outcome: RqpOutcome::Stored,
+            error: None,
+            replaced: true,
         },
         RqpEffect::Closed,
     ];
@@ -230,8 +237,9 @@ fn rqp_engine_debug_effects_have_exact_text() {
             "LoadUrl".to_owned(),
             "Metric(PatchContentRejected)".to_owned(),
             "ScheduleTimer(Instant(1000))".to_owned(),
-            "Result { outcome: Rejected, error: Some(PatchInvalid) }".to_owned(),
-            "Result { outcome: Normal, error: None }".to_owned(),
+            "Result { outcome: Rejected, error: Some(PatchInvalid), replaced: false }".to_owned(),
+            "Result { outcome: Normal, error: None, replaced: false }".to_owned(),
+            "Result { outcome: Stored, error: None, replaced: true }".to_owned(),
             "Closed".to_owned(),
         ]
     );

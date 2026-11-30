@@ -34,19 +34,16 @@ pub(super) const fn transport(kind: HttpFailureKind) -> TransportError {
 
 /// The input of an RQP session for `event`, or `None` when the session has
 /// no input for it: also an HTTP event with a request id that the handle
-/// did not give (DL-238 M-2). A lookup answer sets [`Slot::found`].
-pub(super) fn input(event: Event, slot: &mut Slot) -> Option<RqpInput> {
+/// did not give (DL-238 M-2).
+pub(super) fn input(event: Event, slot: &Slot) -> Option<RqpInput> {
     match event {
-        Event::CacheResult(result) => {
-            slot.found = result.request.is_some() || result.public.is_some();
-            Some(RqpInput::Lookup(Box::new(RqpLookup {
-                request: result.request.map(Snapshot::into_entry),
-                public: result.public.map(Snapshot::into_entry),
-                request_epoch: result.request_epoch,
-                public_epoch: result.public_epoch,
-                site_epoch: result.site_epoch,
-            })))
-        }
+        Event::CacheResult(result) => Some(RqpInput::Lookup(Box::new(RqpLookup {
+            request: result.request.map(Snapshot::into_entry),
+            public: result.public.map(Snapshot::into_entry),
+            request_epoch: result.request_epoch,
+            public_epoch: result.public_epoch,
+            site_epoch: result.site_epoch,
+        }))),
         Event::HttpResponseHead(meta) => Some(RqpInput::ResponseHead(Box::new(RqpResponseHead {
             exchange: slot.exchange(meta.request)?,
             status: meta.status,
@@ -69,7 +66,8 @@ pub(super) fn input(event: Event, slot: &mut Slot) -> Option<RqpInput> {
         }),
         Event::Tick(_) => Some(RqpInput::Tick),
         // RQP has no web view, page or bridge input in WP-08; the cancel
-        // is `Engine::cancel` and the partition change `Engine::stop`.
+        // is `Engine::cancel` and the partition change `Engine::stop` (the
+        // stop call of the RQP engine).
         Event::WebViewReady
         | Event::BridgeReady
         | Event::PageRendered
@@ -87,15 +85,16 @@ const fn key((partition, key): (Partition, ModelCacheKey)) -> CacheKey {
 }
 
 /// The public result of an RQP result (core API section 3). An error is a
-/// fallback; `Stored` is `TemplateChanged` when the opening lookup found an
-/// entry, else `FirstLoad`.
+/// fallback; `Stored` is `TemplateChanged` when the session says that the
+/// document replaces a usable S (`replaced`, DL-238 CR-3), else
+/// `FirstLoad`. `replaced` counts only for `Stored`.
 pub(super) const fn result(
     outcome: RqpOutcome,
     error: Option<ErrorCode>,
-    found: bool,
+    replaced: bool,
 ) -> NavigationResult {
     let outcome = match (outcome, error) {
-        (RqpOutcome::Stored, None) if found => Outcome::TemplateChanged,
+        (RqpOutcome::Stored, None) if replaced => Outcome::TemplateChanged,
         (RqpOutcome::Stored, None) => Outcome::FirstLoad,
         (RqpOutcome::Patched, None) => Outcome::DataUpdated,
         (RqpOutcome::NotModified, None) => Outcome::CacheHitNotModified,
@@ -138,10 +137,11 @@ fn map(out: &mut Out<'_>, effects: Vec<RqpEffect>) {
             RqpEffect::Cache(txn) => out.push(Action::CommitCache(CacheTxn::from_box(txn))),
             RqpEffect::Metric(code) => out.push(Action::EmitMetric(Metric { code })),
             RqpEffect::ScheduleTimer(at) => out.push(Action::ScheduleTimer(at)),
-            RqpEffect::Result { outcome, error } => {
-                let found = out.slot.found;
-                out.push(Action::Result(result(outcome, error, found)));
-            }
+            RqpEffect::Result {
+                outcome,
+                error,
+                replaced,
+            } => out.push(Action::Result(result(outcome, error, replaced))),
             RqpEffect::Closed => out.close(),
             _ => out.defect(),
         }
@@ -160,29 +160,4 @@ pub(super) fn apply(
         map(out, destroy());
         out.close();
     }
-}
-
-/// The stop of an RQP session for `Event::PartitionChanged` (DL-238 L-1):
-/// `destroy` are the effects of the destroy of the session. Its result and
-/// its close are replaced by the stop of the RQP engine: a normal load when
-/// nothing was delivered, the result `Rejected` with `code`, the close. The
-/// destroy gives no other effect; one that the facade does not know only
-/// marks a defect, and the normal load and the close follow anyway (the
-/// session is already gone in its engine).
-pub(super) fn stop(out: &mut Out<'_>, destroy: Vec<RqpEffect>, code: ErrorCode) {
-    let rest = destroy
-        .into_iter()
-        .filter(|effect| !matches!(effect, RqpEffect::Result { .. } | RqpEffect::Closed))
-        .collect();
-    map(out, rest);
-    if !out.slot.delivered {
-        out.load_normally();
-    }
-    let found = out.slot.found;
-    out.push(Action::Result(result(
-        RqpOutcome::Rejected,
-        Some(code),
-        found,
-    )));
-    out.close();
 }

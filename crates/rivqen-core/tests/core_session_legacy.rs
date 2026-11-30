@@ -559,9 +559,10 @@ fn core_session_partition_event_stops_a_legacy_session_as_a_partition_change() {
         !actions.iter().any(|a| matches!(a, Action::CommitCache(_))),
         "{actions:?}"
     );
-    // The session is gone: every event, the cancel and a second partition
-    // event give no action; the engine freed its key, so the key opens
-    // again.
+    // The session is closed: every event, a second partition event and the
+    // cancel give no action. The cancel frees the key that the stop keeps
+    // (CL-07; `core_session_partition_event_legacy_key_stays_until_cancel`),
+    // so the key opens again.
     assert_eq!(by_event.event(one, Event::Cookie(None)), Vec::new());
     assert_eq!(by_event.event(one, Event::PartitionChanged), Vec::new());
     assert_eq!(by_event.cancel(one), Vec::new());
@@ -570,6 +571,40 @@ fn core_session_partition_event_stops_a_legacy_session_as_a_partition_change() {
         matches!(again.as_slice(), [Action::CacheLookup(_)]),
         "{again:?}"
     );
+}
+
+#[test]
+fn core_session_partition_event_legacy_key_stays_until_cancel() {
+    // WP-09 S1 T-03: the event uses the stop call of the legacy engine, the
+    // stop of CL-06. As after `on_partition_changed`, the engine keeps the
+    // key of the stopped session until its destroy (CL-07): the handle
+    // stays until `cancel`, and an open of the same key loads normally.
+    let fixture = fixture("FX-LEG-CL-CS01-Q");
+    for by_event in [true, false] {
+        let mut adapter = Adapter::new(&fixture);
+        let (one, _) = adapter.open();
+        adapter.queue.clear();
+        let actions = if by_event {
+            adapter.event(one, Event::PartitionChanged)
+        } else {
+            stop_by_call(&mut adapter, one)
+        };
+        assert_eq!(actions.last(), Some(&Action::SessionClosed), "{by_event}");
+        let (blocked, again) = adapter.open();
+        assert_eq!(
+            shape(&again),
+            [format!("LoadNormally({URL})"), "SessionClosed".to_owned()],
+            "{by_event}"
+        );
+        assert_ne!(blocked, one);
+        assert_eq!(adapter.event(one, Event::PartitionChanged), Vec::new());
+        assert_eq!(adapter.cancel(one), Vec::new(), "{by_event}");
+        let (_, again) = adapter.open();
+        assert!(
+            matches!(again.as_slice(), [Action::CacheLookup(_)]),
+            "{by_event}: {again:?}"
+        );
+    }
 }
 
 #[test]

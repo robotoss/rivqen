@@ -33,9 +33,9 @@
 //!   session is dropped at its close. A legacy session keeps its handle
 //!   until [`Engine::cancel`], because the legacy engine keeps the key of a
 //!   stopped session until its destroy (CL-07); the adapter calls `cancel`
-//!   after `SessionClosed` to free it. A legacy session that
-//!   `Event::PartitionChanged` stops gets its destroy at once, so its
-//!   handle goes.
+//!   after `SessionClosed` to free it. This holds also for a legacy
+//!   session that `Event::PartitionChanged` stops (the stop call of the
+//!   legacy engine, DL-246).
 //! - An effect that the facade does not know (a variant that a later
 //!   version of a session engine adds) is a defect: the facade gives
 //!   [`Action::LoadNormally`] and destroys the session (fail closed).
@@ -125,9 +125,6 @@ struct Slot {
     delivered: bool,
     /// The session gave [`Action::SessionClosed`].
     closed: bool,
-    /// The opening lookup found a stored entry (RQP: `Stored` is
-    /// `TemplateChanged`, not `FirstLoad`).
-    found: bool,
     /// The request ids of this handle and the exchanges of its session, in
     /// the order of the sends (at most [`MAX_REQUESTS_PER_SESSION`]).
     requests: Vec<(RequestId, ExchangeId)>,
@@ -141,7 +138,6 @@ impl Slot {
             url,
             delivered: false,
             closed: false,
-            found: false,
             requests: Vec::new(),
         }
     }
@@ -164,7 +160,6 @@ impl fmt::Debug for Slot {
             .field("url_len", &self.url.len())
             .field("delivered", &self.delivered)
             .field("closed", &self.closed)
-            .field("found", &self.found)
             .field("requests", &self.requests.len())
             .finish()
     }
@@ -750,17 +745,20 @@ impl Engine {
     /// partition and the stop of the other sessions stay with
     /// [`Engine::on_partition_changed`]. A closed session gives no action.
     ///
-    /// The session engines have no public stop of one session, so the
-    /// session gets its destroy input:
+    /// The session gets the stop call of its engine (DL-246):
     ///
-    /// - RQP: the destroy result is replaced by the result of a stop
-    ///   (`Rejected`, `AUTH_PARTITION_CHANGED`; the outcome is a fallback
-    ///   with that code), after the normal load, as the stop of the RQP
-    ///   engine gives it. No write.
-    /// - Legacy: the destroy runs the same close as the stop of CL-06 (the
-    ///   result codes of the session, the null answers of the waiting
-    ///   intercepts, the end of the open streams); the engine frees the key
-    ///   at once, so the handle goes.
+    /// - RQP: `RqpEngine::stop` with `AUTH_PARTITION_CHANGED`: the normal
+    ///   load, the result `Rejected` with that code (a fallback), the
+    ///   close. No write. The closed slot goes.
+    /// - Legacy: `LegacyEngine::stop`, the stop of CL-06 (the result codes
+    ///   of the session, the null answers of the waiting intercepts, the
+    ///   end of the open streams). The engine keeps the key until the
+    ///   destroy (CL-07), so the closed slot stays until [`Engine::cancel`],
+    ///   as after [`Engine::on_partition_changed`].
+    ///
+    /// The stop effects end with the close of the session; the facade
+    /// closes the slot also when an engine gives no effect (fail closed).
+    /// The stop gives no request, so a defect needs no destroy.
     fn stop(&mut self, now: Now, handle: SessionHandle) -> Vec<Action> {
         let Some(mut slot) = self.sessions.take(handle) else {
             return Vec::new();
@@ -770,24 +768,28 @@ impl Engine {
             return Vec::new();
         }
         let requests = &mut self.sessions.requests;
-        match slot.kind {
+        let actions = match slot.kind {
             Kind::Rqp(id) => {
-                let effects = self.rqp.handle(now, id, RqpInput::Destroy);
+                let effects = self.rqp.stop(now, id, ErrorCode::AuthPartitionChanged);
                 let mut out = Out::new(&mut slot, requests, false);
-                rqp::stop(&mut out, effects, ErrorCode::AuthPartitionChanged);
+                rqp::apply(&mut out, effects, Vec::new);
+                out.close();
                 out.actions
             }
             #[cfg(feature = "legacy")]
             Kind::Legacy(id) => {
-                let effects = self.legacy.as_mut().map_or_else(Vec::new, |engine| {
-                    engine.handle(now, id, LegacyInput::Destroy)
-                });
+                let effects = self
+                    .legacy
+                    .as_mut()
+                    .map_or_else(Vec::new, |engine| engine.stop(now, id));
                 let mut out = Out::new(&mut slot, requests, false);
                 legacy::apply(&mut out, effects, Vec::new);
                 out.close();
                 out.actions
             }
-        }
+        };
+        self.sessions.keep(handle.id, slot);
+        actions
     }
 
     /// Room for one more handle: true when the table has fewer than its

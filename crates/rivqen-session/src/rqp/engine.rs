@@ -52,8 +52,12 @@
 //! - A failure (transport, deadline, the document limit, the lookup
 //!   deadline): `LoadUrl`,
 //!   `Result` with the code, `Closed`. A stop (a partition change, a later
-//!   lookup with other epochs, DL-229 (a)): `LoadUrl` when nothing was
-//!   shown, `Result` with `AUTH_PARTITION_CHANGED`, `Closed`, no write.
+//!   lookup with other epochs, DL-229 (a), or [`RqpEngine::stop`]):
+//!   `LoadUrl` when nothing was shown, `Result` with
+//!   `AUTH_PARTITION_CHANGED` (or the code of the stop call), `Closed`, no
+//!   write.
+//! - `Result` has `replaced` true only for the outcome `Stored` when the
+//!   opening lookup gave an S that reads back (DL-238 CR-3).
 //! - `Destroy`: `Result` (outcome `Normal`, no code) when the session gave
 //!   none, then `Closed`.
 //!
@@ -323,6 +327,12 @@ pub enum RqpEffect {
         outcome: RqpOutcome,
         /// The catalog code of a rejected response or a failure.
         error: Option<ErrorCode>,
+        /// The new document replaces a usable S (DL-238 CR-3): true only
+        /// when `outcome` is [`RqpOutcome::Stored`] and the opening lookup
+        /// gave an S that `record::stored_snapshot` read back. False for
+        /// every other outcome, and for `Stored` without such an S (no
+        /// entry, or an entry that does not read back).
+        replaced: bool,
     },
     /// The session is closed: no later effect names it.
     Closed,
@@ -345,10 +355,15 @@ impl fmt::Debug for RqpEffect {
             Self::Cache(_) => f.write_str("Cache(..)"),
             Self::Metric(code) => f.debug_tuple("Metric").field(code).finish(),
             Self::ScheduleTimer(at) => f.debug_tuple("ScheduleTimer").field(at).finish(),
-            Self::Result { outcome, error } => f
+            Self::Result {
+                outcome,
+                error,
+                replaced,
+            } => f
                 .debug_struct("Result")
                 .field("outcome", outcome)
                 .field("error", error)
+                .field("replaced", replaced)
                 .finish(),
             Self::Closed => f.write_str("Closed"),
         }
@@ -444,28 +459,45 @@ impl RqpEngine {
         out
     }
 
+    /// Stops the session `session` with the catalog code `code` (DL-238,
+    /// DL-246: the public stop of one session).
+    ///
+    /// The effects are [`RqpEffect::LoadUrl`] when the session showed no
+    /// document, [`RqpEffect::Result`] (`Rejected`, `code`, not replaced)
+    /// and [`RqpEffect::Closed`]. The stop gives no cache effect (FSM-07)
+    /// and no `Show`; the session is dropped. An unknown or closed session
+    /// gives no effect, so a second stop gives an empty list.
+    pub fn stop(&mut self, now: Now, session: SessionId, code: ErrorCode) -> Vec<RqpEffect> {
+        let _ = now; // the stop reads no time
+        let Some(state) = self.sessions.get_mut(&session) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        // Invariant: `Session::stop` always ends the session (it ends with
+        // `Session::end`, which gives `Closed` and `Fate::Ends`), so the
+        // session is dropped without a look at the fate.
+        let _fate = state.stop(code, &mut out);
+        self.sessions.remove(&session);
+        out
+    }
+
     /// The account of `partition` changed (cache identity rule 4): every
-    /// session of the partition stops (`AUTH_PARTITION_CHANGED`, a web view
-    /// load) and closes. Gives the effects per session, in id order.
+    /// session of the partition stops as [`Self::stop`] stops it, with
+    /// `AUTH_PARTITION_CHANGED`. Gives the effects per session, in id order.
     pub fn partition_changed(
         &mut self,
         now: Now,
         partition: PartitionId,
     ) -> Vec<(SessionId, Vec<RqpEffect>)> {
-        let _ = now; // the stop reads no time
-        let mut stopped = Vec::new();
-        for (id, session) in &mut self.sessions {
-            if session.partition != partition {
-                continue;
-            }
-            let mut effects = Vec::new();
-            // A stop always ends the session.
-            let _fate = session.stop(ErrorCode::AuthPartitionChanged, &mut effects);
-            stopped.push((*id, effects));
-        }
-        for (id, _) in &stopped {
-            self.sessions.remove(id);
-        }
-        stopped
+        // At most `max_sessions` ids.
+        let ids: Vec<SessionId> = self
+            .sessions
+            .iter()
+            .filter(|(_, session)| session.partition == partition)
+            .map(|(id, _)| *id)
+            .collect();
+        ids.into_iter()
+            .map(|id| (id, self.stop(now, id, ErrorCode::AuthPartitionChanged)))
+            .collect()
     }
 }

@@ -463,6 +463,88 @@ fn core_session_flow_rqp_rejected_delta_content_emits_the_metric() {
     );
 }
 
+/// One navigation of `inputs` through the facade with the entry of `store`
+/// at the lookup; `damage` changes the page of that entry first, so that it
+/// does not read back as S. The outcomes of the results, after every write
+/// of the navigation went to `store`.
+fn navigate_over_store(
+    engine: &mut Engine,
+    store: &mut FakeStore,
+    inputs: &rivqen_testkit::rqp_client::ClientInputs,
+    mono: u64,
+    damage: bool,
+) -> Vec<Outcome> {
+    let mut open = request(&inputs.url);
+    open.nonce = Some(inputs.nonce.0);
+    let (handle, actions) = engine.open(now(mono), open);
+    let [Action::CacheLookup(lookup), Action::ScheduleTimer(_)] = actions.as_slice() else {
+        panic!("{actions:?}");
+    };
+    let key = lookup.request;
+    let mut entry = store.read(key.partition, &key.key, UnixTime(WALL)).unwrap();
+    if damage {
+        let entry = entry.as_mut().expect("an entry to damage");
+        let mut page = entry.body.page.as_slice().to_vec();
+        page.extend_from_slice(b"<!-- changed -->");
+        entry.body.page = rivqen_model::safe::PageBytes::new(page);
+    }
+    let answer = LookupResult::new(
+        entry.map(Snapshot::new),
+        store.partition_epoch(key.partition).unwrap(),
+        store.site_epoch().unwrap(),
+    );
+    let actions = engine.handle(now(mono + 1), handle, Event::CacheResult(answer));
+    let Some(Action::SendHttpRequest(spec)) = actions.first() else {
+        panic!("{actions:?}");
+    };
+    let id = spec.request;
+    let mut head = ResponseMeta::new(
+        id,
+        inputs.status,
+        inputs.response_fields.clone(),
+        inputs.final_url.clone(),
+    );
+    head.fields_visible = true;
+    head.credentials = Credentials::Absent;
+    engine.handle(now(mono + 2), handle, Event::HttpResponseHead(head));
+    let chunk = BodyChunk::new(id, inputs.body.clone());
+    engine.handle(now(mono + 3), handle, Event::HttpBodyChunk(chunk));
+    let actions = engine.handle(now(mono + 4), handle, Event::HttpCompleted(id));
+    assert_eq!(actions.last(), Some(&Action::SessionClosed), "{actions:?}");
+    let mut outcomes = Vec::new();
+    for action in &actions {
+        match action {
+            Action::CommitCache(txn) => {
+                let outcome = store.apply(txn.clone().into_transaction()).unwrap();
+                assert!(matches!(outcome, TxnOutcome::Applied { .. }), "{outcome:?}");
+            }
+            Action::Result(result) => outcomes.push(result.outcome),
+            _ => {}
+        }
+    }
+    outcomes
+}
+
+#[test]
+fn core_session_rqp_template_changed_needs_usable_s() {
+    // DL-238 CR-3: a full document is `TemplateChanged` only when the
+    // opening lookup gave an S that reads back; an entry that does not read
+    // back is not S, so the full document is a `FirstLoad`.
+    let inputs = client_inputs(client_fixture("FX-RQ-C05-TYPE-UPPERCASE").unwrap()).unwrap();
+    let mut config = EngineConfig::default();
+    config.protocols.rqp_allowlist = inputs.allowlist.clone();
+    let mut engine = Engine::new(config).unwrap();
+    let mut store = FakeStore::new();
+    store.recover(UnixTime(WALL)).unwrap();
+
+    let first = navigate_over_store(&mut engine, &mut store, &inputs, 0, false);
+    assert_eq!(first, [Outcome::FirstLoad], "no entry");
+    let damaged = navigate_over_store(&mut engine, &mut store, &inputs, 100, true);
+    assert_eq!(damaged, [Outcome::FirstLoad], "an entry that is not S");
+    let over_s = navigate_over_store(&mut engine, &mut store, &inputs, 200, false);
+    assert_eq!(over_s, [Outcome::TemplateChanged], "a usable S");
+}
+
 /// Opens an RQP session for `url` and answers its lookup with nothing
 /// found: the handle and the id of its request.
 fn open_and_send(engine: &mut Engine, url: &str) -> (SessionHandle, RequestId) {

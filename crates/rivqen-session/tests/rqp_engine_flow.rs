@@ -327,6 +327,7 @@ fn rqp_engine_lookup_later_with_other_epochs_stops_the_session() {
                 RqpEffect::Result {
                     outcome: RqpOutcome::Rejected,
                     error: Some(ErrorCode::AuthPartitionChanged),
+                    replaced: false,
                 },
                 RqpEffect::Closed,
             ]
@@ -534,6 +535,7 @@ fn rqp_engine_response_body_over_the_document_limit_loads_normally() {
                     RqpEffect::Result {
                         outcome: RqpOutcome::Rejected,
                         error: Some(ErrorCode::DocumentTooLarge),
+                        replaced: false,
                     },
                     RqpEffect::Closed,
                 ]
@@ -568,6 +570,7 @@ fn rqp_engine_response_304_that_does_not_belong_to_s_loads_normally() {
             RqpEffect::Result {
                 outcome: RqpOutcome::Normal,
                 error: None,
+                replaced: false,
             },
             RqpEffect::Closed,
         ]
@@ -627,6 +630,7 @@ fn rqp_engine_response_rejected_delta_does_one_fallback_load() {
             RqpEffect::Result {
                 outcome: RqpOutcome::Rejected,
                 error: Some(ErrorCode::PatchInvalid),
+                replaced: false,
             },
             RqpEffect::Send(rivqen_session::rqp::engine::RqpRequest {
                 exchange: ExchangeId(1),
@@ -647,6 +651,7 @@ fn rqp_engine_response_rejected_delta_does_one_fallback_load() {
             RqpEffect::Result {
                 outcome: RqpOutcome::Rejected,
                 error: Some(ErrorCode::PatchInvalid),
+                replaced: false,
             },
             RqpEffect::Closed,
         ]
@@ -688,6 +693,7 @@ fn rqp_engine_response_metric_for_rejected_patch_content() {
             RqpEffect::Result {
                 outcome: RqpOutcome::Rejected,
                 error: Some(ErrorCode::PatchContentRejected),
+                replaced: false,
             },
         ]
     );
@@ -1048,6 +1054,7 @@ fn rqp_engine_deadline_of_the_head() {
             RqpEffect::Result {
                 outcome: RqpOutcome::Rejected,
                 error: Some(ErrorCode::TimeoutFirstByte),
+                replaced: false,
             },
             RqpEffect::Closed,
         ]
@@ -1074,6 +1081,7 @@ fn rqp_engine_deadline_of_the_body() {
             RqpEffect::Result {
                 outcome: RqpOutcome::Rejected,
                 error: Some(ErrorCode::TimeoutTotal),
+                replaced: false,
             },
             RqpEffect::Closed,
         ]
@@ -1147,6 +1155,7 @@ fn rqp_engine_deadline_lookup_tick_at_or_after_it_loads_normally() {
                 RqpEffect::Result {
                     outcome: RqpOutcome::Rejected,
                     error: Some(ErrorCode::StorageUnavailable),
+                    replaced: false,
                 },
                 RqpEffect::Closed,
             ],
@@ -1211,6 +1220,7 @@ fn rqp_engine_failure_before_the_head_loads_normally() {
                 RqpEffect::Result {
                     outcome: RqpOutcome::Rejected,
                     error: Some(code),
+                    replaced: false,
                 },
                 RqpEffect::Closed,
             ]
@@ -1277,6 +1287,7 @@ fn rqp_engine_partition_destroy_gives_the_result_then_closed() {
             RqpEffect::Result {
                 outcome: RqpOutcome::Normal,
                 error: None,
+                replaced: false,
             },
             RqpEffect::Closed,
         ]
@@ -1323,6 +1334,7 @@ fn rqp_engine_partition_changed_stops_every_session_of_the_partition() {
         RqpEffect::Result {
             outcome: RqpOutcome::Rejected,
             error: Some(ErrorCode::AuthPartitionChanged),
+            replaced: false,
         },
         RqpEffect::Closed,
     ];

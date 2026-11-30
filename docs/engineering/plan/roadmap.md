@@ -76,7 +76,7 @@ flowchart TD
 |---|---|
 | Work packages | WP-05 … WP-09, WP-23 (legacy feature) |
 | Outputs | Crates with unit, property and fuzz tests; RQP engine; `legacy` Cargo feature; FFI bindings smoke-tested on Android and iOS |
-| Gate **G3** | All RQP fixtures pass; all legacy fixtures pass with the feature on; the core builds and passes tests **with the feature off**; invariants hold under property tests; `unsafe` reviewed |
+| Gate **G3** | The conditions of [gates](/engineering/plan/gates) G3 (H-163): unit, property, fuzz and golden tests; all RQP client fixtures except `FX-RQ-C25-IDN-HOST` (H-159); all legacy client fixtures with the feature on; the core **with the feature off**; invariants under property tests; `unsafe` reviewed; resource limits; the full documentation check (H-145) |
 
 ### P4 — Server SDKs
 

@@ -347,6 +347,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rivqen-ffi"
+version = "0.1.0"
+dependencies = [
+ "rivqen-model",
+ "rivqen-stream",
+]
+
+[[package]]
 name = "rivqen-fuzz"
 version = "0.0.0"
 dependencies = [
@@ -354,10 +362,12 @@ dependencies = [
  "rivqen-cache",
  "rivqen-core",
  "rivqen-diff",
+ "rivqen-ffi",
  "rivqen-model",
  "rivqen-proto",
  "rivqen-proto-legacy",
  "rivqen-store",
+ "rivqen-stream",
  "rivqen-template",
  "rivqen-testkit",
  "rivqen-url",
@@ -421,6 +431,13 @@ dependencies = [
  "rivqen-proto",
  "rusqlite",
  "zeroize",
+]
+
+[[package]]
+name = "rivqen-stream"
+version = "0.1.0"
+dependencies = [
+ "rivqen-model",
 ]
 
 [[package]]

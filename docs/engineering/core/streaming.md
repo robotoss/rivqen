@@ -78,7 +78,9 @@ flowchart TD
 <Badge type="info" text="DESIGN" /> Not in the crate; the sessions and the FFI prove them (WP-09 S2 and later):
 
 - Fault test: a truncated network stream leads to `Fallback`, and no cache commit.
-- The same properties through the byte channel of the FFI (T-06: `ffi_stream_*`) and on a device (ADR-009 verification 5, WP-10).
+- On a device (ADR-009 verification 5, WP-10).
+
+<Badge type="tip" text="FACT" /> Through the byte channel of the FFI (WP-09 S1 T-06): the bytes equal for any chunk and capacity (`ffi_stream_prop_bytes_equal`), and no panic on any call order (`ffi_stream_prop_any_call_order_no_panic`), also under Miri ([FFI boundary](/engineering/core/ffi) §8).
 
 ## 6. The crate `rivqen-stream`
 

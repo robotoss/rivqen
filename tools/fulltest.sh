@@ -6,7 +6,8 @@
 # CI (.github/workflows/checks.yml) runs the same groups.
 #
 # Usage: sh tools/fulltest.sh [group ...]
-#   Groups: node python core rust java php diff lab docs. No group: all groups.
+#   Groups: node python core rust java php diff lab docs miri. No group: all groups
+#   except miri (WP-09, H-166: run it on the development host at a sprint close).
 #
 # Requirements per group (install the dependencies first, see each package README):
 #   node    Node.js 22 or later; `npm ci --ignore-scripts` in tools/rqp-protocol,
@@ -23,6 +24,8 @@
 #   lab     macOS with xcrun and the JDK 21 that tools/upstream-lab/android/lab-env.sh names
 #           (client lab checks that need no UPSTREAM and no emulator; not in CI)
 #   docs    `npm ci` in the repository root
+#   miri    the toolchain nightly-2026-11-01 with the components miri and rust-src (the
+#           pin of fuzz/, DL-242); runs the tests of rivqen-ffi under Miri
 #
 # Exit code: 0 when every step passes, 1 otherwise. The log of a failed step is printed.
 
@@ -137,6 +140,12 @@ group_lab() {
   step ffi-bench-test '. tools/platform-spikes/lab-env.sh && mkdir -p "$LAB_HOME/tmp" && cd tools/platform-spikes/ffi-bench && cargo test --quiet'
 }
 
+group_miri() {
+  # The handle table and the byte channel of the FFI under Miri (DL-242). The
+  # exports are called from Rust; no foreign code runs.
+  step miri-ffi 'MIRIFLAGS=-Zmiri-strict-provenance cargo +nightly-2026-11-01 miri test -p rivqen-ffi -q'
+}
+
 group_docs() {
   step docs 'npm run docs:build'
 }
@@ -144,7 +153,7 @@ group_docs() {
 [ $# -eq 0 ] && set -- node python core rust java php diff lab docs
 for g in "$@"; do
   case $g in
-    node | python | core | rust | java | php | diff | lab | docs) "group_$g" ;;
+    node | python | core | rust | java | php | diff | lab | docs | miri) "group_$g" ;;
     *)
       echo "fulltest: unknown group '$g'" >&2
       exit 2

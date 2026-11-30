@@ -148,6 +148,30 @@ Copied bytes per document: 3 MiB (`uniffi-kotlin`: 1 MiB Rust, 2 MiB glue), 4 Mi
 
 <Badge type="warning" text="RESEARCH" /> Open: device numbers in WP-09 (H-129); a run on a 16 KB page image (the libraries are aligned, but the API 37 image used here has 4 KB pages). `run.sh` has an opt-in path for one supplementary run on the human's 16 KB emulator (`android-<sdk>-16k.json`, not the main result); it is not run yet. Whether a later UniFFI release writes `Vec<u8>` in one copy: not checked (NOT FOUND for 0.32.2).
 
+### 6.4 The direction into the core (WP-09 S1)
+
+<Badge type="tip" text="FACT" /> WP-09 S1 task T-04 added the write direction (Kotlin or Swift into Rust) to the benchmark: C ABI `rq_bench_write` (JNI `writeDirect` with a direct `ByteBuffer`, `writeArray` with a `ByteArray`; Swift through the C header) and UniFFI 0.32.2 `DocSink::write_chunk(&[u8])`. Contract: [CONTRACT §10](https://github.com/robotoss/rivqen/blob/main/tools/platform-spikes/CONTRACT.md). Files: [host-jvm.json](https://github.com/robotoss/rivqen/blob/main/evidence/spikes/wp-09/ffi/host-jvm.json), [host-swift.json](https://github.com/robotoss/rivqen/blob/main/evidence/spikes/wp-09/ffi/host-swift.json).
+
+Mac host (Apple M4 Pro), 1 MiB, 200 warm-up and 1000 measured documents, 1-minute load average 14.5 to 17.7, 2026-11-30. Indicative (H-129). Median µs per document:
+
+| Path | Read 16K | Read 64K | Write 16K | Write 64K |
+|---|---|---|---|---|
+| `uniffi-kotlin` | 1267.7 | 787.9 | 360.9 | 113.7 |
+| `jni-direct` | 30.6 | 25.3 | 21.3 | 22.0 |
+| `jni-bytearray` | 21.5 | 21.6 | 34.5 | 25.0 |
+| `uniffi-swift` | 1063.9 | 740.8 | 16.7 | 25.8 |
+| `c-swift` | 14.2 | 21.2 | 10.5 | 13.7 |
+
+Copies per byte: every write path copies each byte once (the Rust counter; 0 copies in the UniFFI glue, counted from the generated code). The read paths copy 3 (`uniffi-kotlin`), 4 (`uniffi-swift`) and 1 (C ABI) times, as in §6.2.
+
+<Badge type="tip" text="FACT" /> Observations:
+
+1. The C ABI write costs about the same as the C ABI read: the one copy into the core buffer.
+2. UniFFI Swift writes with no glue copy (`Data.withUnsafeBytes`) at 1.6 to 1.9 times the C ABI time.
+3. UniFFI Kotlin writes with no glue copy, but each call makes JNA objects and three JNA calls: about 5 µs per call at any size, and the peak RSS grew by about 507 MiB at 16 KiB (`-Xmx512m`).
+4. UniFFI 0.32.2 takes a Kotlin `&[u8]` as a direct `ByteBuffer` and reads from the start of the buffer memory, not from its position: a buffer with a position other than 0 sends the wrong bytes (the JVM self-check of the benchmark shows it). A product use needs `ByteBuffer.slice()` first.
+5. The emulator and the simulator are the quiet run of S3 (H-165).
+
 ## 7. The handle table
 
 <Badge type="tip" text="FACT" /> `crates/rivqen-ffi/src/handle.rs` (WP-09 S1, T-02). The table maps opaque 64-bit handles to values (FFI-01, FFI-02). It is safe Rust: a handle is a key of the table, never a pointer (DL-242). The first version was the registry of the WP-04 benchmark (`tools/platform-spikes/ffi-bench/src/registry.rs`, DL-245). The new table differs in four points: the handle is a `u64` on every target, a slot retires at the end of its generation (L-2), the table is generic and has no global instance (one table per engine, ADR-002), and the memory never grows above the capacity.

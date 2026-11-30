@@ -124,7 +124,7 @@ The template of a split is never longer than the input, so `split_v1` has no out
 - `split_rqp`: arbitrary bytes.
 - `patch_content`: arbitrary block content.
 
-<Badge type="info" text="DESIGN" /> Acceptance: each target runs 1 h without a crash, one target at a time (H-144). `fuzz_diff_v1` is in WP-08 (DL-160).
+<Badge type="info" text="DESIGN" /> Acceptance: each target runs 1 h without a crash, one target at a time (H-144). The fuzz target `diff_v1` (crate `rivqen-diff`, WP-08 S1) is on the [diff engine](/engineering/core/diff-engine) page; it ran 1 h at the WP-08 close (DL-160).
 
 ## 6. RQP markup analysis
 

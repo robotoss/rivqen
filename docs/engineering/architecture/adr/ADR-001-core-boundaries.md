@@ -27,7 +27,7 @@ Option 1: the Rust core is pure logic (sans-I/O); the adapters own all I/O. Opti
 
 - Easier: every core test runs on a host machine with a fake clock and a fake transport; the same code gives the same result on both platforms.
 - Harder: the adapters (WP-10, WP-11) execute the actions in order and report each result as an event (core API §2); the FFI (WP-09, [ADR-002](/engineering/architecture/adr/ADR-002-ffi-technology)) carries events and actions.
-- Follow-up: the session envelope of events and actions (generation, request id) comes with WP-08.
+- Follow-up: the session envelope of events and actions (generation, request id) came with WP-08 (done): the handle id and generation (INV-12); request ids are unique per engine (DL-238 M-2).
 
 ## Verification
 
@@ -38,7 +38,7 @@ Option 1: the Rust core is pure logic (sans-I/O); the adapters own all I/O. Opti
 | No platform dependency | The five crates `rivqen-model`, `rivqen-integrity`, `rivqen-proto`, `rivqen-testkit`, `rivqen-core` depend only on each other and on `sha2` and `base64` (runtime) and `serde_json`, `proptest` (tests and the test kit only), H-138. `cargo deny check` passes |
 | No I/O in the core crates | No `std::net`, `std::fs`, `std::thread` or system clock in the `src/` of the four core crates; time comes in through the `Clock` trait (`rivqen-model::time`). The test kit reads fixture files in tests only |
 | All tests on the host with fakes | `cargo test --workspace` runs on the Mac host and in the CI job `core` with `FakeClock` and `FakeTransport` (`rivqen-testkit`), no sleep, no thread; 330 tests at the S2 close |
-| Events in, actions out | `rivqen-core` gives `EngineConfig`, `Engine::new`, `Event`, `Action` and `Outcome` (skeleton, no session logic, DL-143) |
+| Events in, actions out | `rivqen-core` gives `EngineConfig`, `Engine::new`, `Event`, `Action` and `Outcome` (skeleton, no session logic, DL-143: the state of WP-05; WP-08 added the session calls `Engine::open`, `handle`, `cancel`, `on_partition_changed` and `on_memory_pressure`) |
 | No `unsafe` | `#![forbid(unsafe_code)]` in every crate; `tools/rust-core/check-unsafe.sh` in CI; `rivqen-ffi` (WP-09) is the only planned exception |
 
 Not yet verified: the full event loop on a device (WP-08 to WP-11).

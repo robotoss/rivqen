@@ -19,6 +19,8 @@ This page defines the main data structures of the Rust core. Adapters, fixtures 
 | `Revision` | string, ≤ 128 bytes | Version of a page or template | legacy: opaque, derived from `etag` / `template-tag`. RQP: content-derived `t1.…` / `r1.…`, 46 ASCII characters ([manifest and patch §1.3](/engineering/protocol/manifest-patch#_1-3-hashes-and-revisions)); compared byte for byte. |
 | `V1SessionKey` | string | Upstream-compatible session/cache id derived from the URL | Only in legacy mode. See [legacy client behavior](/engineering/protocol/legacy-client). |
 
+<Badge type="tip" text="FACT" /> The core API names a session by `SessionHandle` (`rivqen-core`): a `u64` engine id and a `u32` generation. In WP-08 the generation is always the first one: there is no reload ([core API §2](/engineering/core/api#_2-the-event-loop-contract) rule 4). The `SessionId` of `rivqen-session` is a `u64` engine id. It is not the 128-bit id of the first row.
+
 ### 1.1 Implemented names (`rivqen-model`)
 
 <Badge type="tip" text="FACT" /> These types exist in `crates/rivqen-model` with unit and property tests. A constructor that refuses its input returns `ValueError { kind, reason }` (static texts, never the input).
@@ -42,17 +44,21 @@ DESIGN: a `Revision` is 1 to 128 bytes of visible ASCII (0x21 to 0x7E: no space,
 
 ## 2. Request context
 
-`RequestContext` is the input to `open`. The adapter builds it. The core never reads platform state directly.
+<Badge type="tip" text="FACT" /> The input of `Engine::open` is `OpenRequest` (`crates/rivqen-core/src/session.rs`). Its fields and defaults are in [core API §1.1](/engineering/core/api#_1-1-configuration-and-open-request). The adapter builds it. The core never reads platform state directly.
 
-| Field | Type | Notes |
+| Field of `OpenRequest` | Type | Notes |
 |---|---|---|
-| `url` | `SafeUrl` | Parsed, normalized, `https` only. `http` only in a debug build when the app sets an explicit flag (H-49). |
-| `method` | enum | `GET` only for document sessions. |
+| `url` | `String` | The URL as the web view gives it. The engine parses it with `rivqen-url`. |
 | `partition` | `PartitionId` | Required. There is no default partition for authenticated pages. |
-| `policy` | `SessionPolicy` | Protocol modes, cache rules, timeouts, limits for this session. |
-| `trust` | `TrustPolicy` | Allowed origins, bridge origins, downgrade rules. |
-| `capabilities` | `PlatformCapabilities` | What the adapter and WebView can do (streaming, H3, WebSocket…). |
-| `clock` | handle | Injected time source (fake in tests). |
+| `anonymous` | `bool` | The account is the anonymous account (legacy CL-05). |
+| `network_valid` | `bool` | The platform reports a network (legacy CL-10). |
+| `platform_fields` | `Vec<FieldLine>` | The request field lines that the platform adds (the `Vary` values, H-160). |
+| `vary_key` | `Secret<[u8; 32]>` | The key of the `Vary` digests (H-147). |
+| `nonce` | `Option<[u8; 16]>` | A nonce from the platform CSPRNG for the first network attempt (DL-063). |
+
+<Badge type="tip" text="FACT" /> The protocol settings (allow lists, build, legacy options) are `ProtocolConfig` in `EngineConfig::protocols` (`crates/rivqen-core/src/config.rs`). They belong to the engine, not to one session. The time is a `Now` value in each call of the engine (H-162). The core has no stored clock.
+
+<Badge type="info" text="DESIGN" /> The old design had more parts: a request method, `SessionPolicy`, `TrustPolicy`, `PlatformCapabilities` and a `clock` handle. They are not in WP-08. No part of the plan names where they go: NOT FOUND.
 
 ## 3. Cache objects
 
@@ -181,7 +187,7 @@ The core is an event-driven state machine. The adapter sends **events**. The cor
 | `NavigationCancelled` | The user or app left the page. |
 | `PartitionChanged` | The account of this session changed (logout, switch): this session stops. The account change itself is `on_partition_changed`. |
 | `MemoryPressure(level)` | The OS asked to reduce memory. |
-| `Tick(now)` | Timer event from the adapter's clock. |
+| `Tick(Instant)` | Timer event from the adapter's clock. |
 
 | Action | The adapter must |
 |---|---|

@@ -29,7 +29,7 @@ flowchart TD
 | Your situation | Use |
 |---|---|
 | You start a new integration | RQP. |
-| You run VasSonic servers today | Legacy mode for the transition, then migrate pages to `data-rq-block` with the `rivqen-migrate` tool before 1.5. |
+| You run VasSonic servers today | Legacy mode for the transition, then migrate pages to `data-rq-block` with the `rivqen-migrate` tool (planned, WP-23) before 1.5. |
 | You cannot change the server | Neither. Rivqen still starts the download early and uses HTTP caching. |
 
 ## Legacy timeline

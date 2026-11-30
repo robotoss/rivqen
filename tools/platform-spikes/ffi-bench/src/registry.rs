@@ -3,6 +3,10 @@
 
 //! Handle table of the C ABI and JNI paths.
 //!
+//! An entry is a source stream (Rust to the foreign side, [`Stream`]) or a sink (the foreign
+//! side to Rust, [`Sink`]). A handle of one kind used with a call of the other kind is a table
+//! miss ([`RegistryError::Handle`]).
+//!
 //! A handle is a number, not a pointer: `(generation << SLOT_BITS) | (slot + 1)`. The C ABI
 //! gives it to C as an opaque `RqBenchStream *` and never dereferences it. So a null, unknown,
 //! stale (closed) or forged handle is a table miss and gives an error code: no use after free,
@@ -15,6 +19,7 @@
 use std::num::NonZeroUsize;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use crate::doc::sink::Sink;
 use crate::doc::{Cursor, OpenError, Stream};
 
 /// Most streams open at the same time.
@@ -41,10 +46,19 @@ pub enum RegistryError {
     Full,
 }
 
+/// What a slot holds.
+#[derive(Debug)]
+enum Entry {
+    /// Rust gives the document (read direction).
+    Source(Stream),
+    /// Rust takes the document (write direction).
+    Sink(Sink),
+}
+
 #[derive(Debug)]
 struct Slot {
     generation: usize,
-    stream: Option<Stream>,
+    entry: Option<Entry>,
 }
 
 /// A bounded table of open streams.
@@ -92,12 +106,28 @@ impl Registry {
     /// [`MAX_OPEN`] streams are open.
     pub fn open(&mut self, size: u64, chunk: u32) -> Result<NonZeroUsize, RegistryError> {
         let cursor = Cursor::new(size, chunk).map_err(RegistryError::Open)?;
-        let index = match self.slots.iter().position(|s| s.stream.is_none()) {
+        self.insert(Entry::Source(Stream::new(cursor)))
+    }
+
+    /// Opens a sink for a document of `size` bytes in writes of at most `chunk` bytes and
+    /// returns its handle (never 0). Sinks and streams share the [`MAX_OPEN`] slots.
+    ///
+    /// # Errors
+    ///
+    /// As [`Registry::open`].
+    pub fn open_sink(&mut self, size: u64, chunk: u32) -> Result<NonZeroUsize, RegistryError> {
+        // The buffer of the sink is made before the slot search: a full table drops it.
+        let sink = Sink::new(size, chunk).map_err(RegistryError::Open)?;
+        self.insert(Entry::Sink(sink))
+    }
+
+    fn insert(&mut self, entry: Entry) -> Result<NonZeroUsize, RegistryError> {
+        let index = match self.slots.iter().position(|s| s.entry.is_none()) {
             Some(i) => i,
             None if self.slots.len() < MAX_OPEN => {
                 self.slots.push(Slot {
                     generation: 0,
-                    stream: None,
+                    entry: None,
                 });
                 self.slots.len().saturating_sub(1)
             }
@@ -105,42 +135,78 @@ impl Registry {
         };
         let slot = self.slots.get_mut(index).ok_or(RegistryError::Full)?;
         let handle = encode(index, slot.generation).ok_or(RegistryError::Full)?;
-        slot.stream = Some(Stream::new(cursor));
+        slot.entry = Some(entry);
         self.open = self.open.saturating_add(1);
         Ok(handle)
+    }
+
+    /// The open entry of `handle`.
+    fn entry(&mut self, handle: usize) -> Result<&mut Entry, RegistryError> {
+        let (index, generation) = decode(handle).ok_or(RegistryError::Handle)?;
+        let slot = self.slots.get_mut(index).ok_or(RegistryError::Handle)?;
+        if slot.generation != generation {
+            return Err(RegistryError::Handle);
+        }
+        slot.entry.as_mut().ok_or(RegistryError::Handle)
     }
 
     /// Runs `f` on the open stream of `handle`.
     ///
     /// # Errors
     ///
-    /// [`RegistryError::Handle`] when `handle` names no open stream.
+    /// [`RegistryError::Handle`] when `handle` names no open stream (also for a sink).
     pub fn with<R>(
         &mut self,
         handle: usize,
         f: impl FnOnce(&mut Stream) -> R,
     ) -> Result<R, RegistryError> {
-        let (index, generation) = decode(handle).ok_or(RegistryError::Handle)?;
-        let slot = self.slots.get_mut(index).ok_or(RegistryError::Handle)?;
-        if slot.generation != generation {
-            return Err(RegistryError::Handle);
+        match self.entry(handle)? {
+            Entry::Source(stream) => Ok(f(stream)),
+            Entry::Sink(_) => Err(RegistryError::Handle),
         }
-        slot.stream.as_mut().map(f).ok_or(RegistryError::Handle)
     }
 
-    /// Closes the stream of `handle`. A second close of the same handle is an error, not a
+    /// Runs `f` on the open sink of `handle`.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::Handle`] when `handle` names no open sink (also for a stream).
+    pub fn with_sink<R>(
+        &mut self,
+        handle: usize,
+        f: impl FnOnce(&mut Sink) -> R,
+    ) -> Result<R, RegistryError> {
+        match self.entry(handle)? {
+            Entry::Sink(sink) => Ok(f(sink)),
+            Entry::Source(_) => Err(RegistryError::Handle),
+        }
+    }
+
+    /// Bytes that the Rust side copied: out of a stream, or into a sink.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::Handle`] when `handle` names nothing open.
+    pub fn copied(&mut self, handle: usize) -> Result<u64, RegistryError> {
+        Ok(match self.entry(handle)? {
+            Entry::Source(stream) => stream.copied(),
+            Entry::Sink(sink) => sink.copied(),
+        })
+    }
+
+    /// Closes the stream or sink of `handle`. A second close of the same handle is an error, not a
     /// double free.
     ///
     /// # Errors
     ///
-    /// [`RegistryError::Handle`] when `handle` names no open stream.
+    /// [`RegistryError::Handle`] when `handle` names nothing open.
     pub fn close(&mut self, handle: usize) -> Result<(), RegistryError> {
         let (index, generation) = decode(handle).ok_or(RegistryError::Handle)?;
         let slot = self.slots.get_mut(index).ok_or(RegistryError::Handle)?;
-        if slot.generation != generation || slot.stream.is_none() {
+        if slot.generation != generation || slot.entry.is_none() {
             return Err(RegistryError::Handle);
         }
-        slot.stream = None;
+        slot.entry = None;
         slot.generation = slot.generation.wrapping_add(1) & GEN_MASK;
         self.open = self.open.saturating_sub(1);
         Ok(())
@@ -266,6 +332,47 @@ mod tests {
         let again = r.open(1, 1).unwrap().get();
         assert_eq!(decode(again), Some((17, 1)), "the free slot is used again");
         assert_eq!(r.slots.len(), MAX_OPEN);
+    }
+
+    #[test]
+    fn sink_and_stream_handles_do_not_mix() {
+        let mut r = Registry::new();
+        let stream = r.open(10, 4).unwrap().get();
+        let sink = r.open_sink(10, 4).unwrap().get();
+        assert_eq!(r.open_count(), 2);
+        assert_eq!(r.with(sink, |_| ()), Err(RegistryError::Handle));
+        assert_eq!(r.with_sink(stream, |_| ()), Err(RegistryError::Handle));
+        assert_eq!(r.with_sink(sink, |s| s.free()), Ok(4));
+        assert_eq!(r.copied(stream), Ok(0));
+        assert_eq!(r.copied(sink), Ok(0));
+        assert_eq!(r.close(sink), Ok(()));
+        assert_eq!(r.close(sink), Err(RegistryError::Handle));
+        assert_eq!(r.with_sink(sink, |_| ()), Err(RegistryError::Handle));
+        assert_eq!(r.copied(sink), Err(RegistryError::Handle));
+        assert_eq!(r.open_count(), 1);
+        // The free slot of the sink is used again with a new generation.
+        let again = r.open_sink(10, 4).unwrap().get();
+        assert_ne!(again, sink);
+        assert_eq!(
+            decode(again).map(|(slot, _)| slot),
+            decode(sink).map(|(slot, _)| slot)
+        );
+    }
+
+    #[test]
+    fn sinks_share_the_bound() {
+        let mut r = Registry::new();
+        for _ in 0..MAX_OPEN / 2 {
+            r.open(1, 1).unwrap();
+            r.open_sink(1, 1).unwrap();
+        }
+        assert_eq!(r.open_sink(1, 1), Err(RegistryError::Full));
+        assert_eq!(r.open(1, 1), Err(RegistryError::Full));
+        assert_eq!(
+            r.open_sink(1, 0),
+            Err(RegistryError::Open(OpenError::Chunk)),
+            "argument check first"
+        );
     }
 
     #[test]

@@ -7,6 +7,10 @@
 //! so a static table of `251 + MAX_CHUNK` bytes holds every chunk as one contiguous slice:
 //! the bytes `i .. i + n` of the document are the table bytes `i mod 251 .. i mod 251 + n`.
 //! The document is never allocated; a chunk is a `&'static [u8]`.
+//!
+//! The write direction (foreign side to Rust) is [`sink`].
+
+pub mod sink;
 
 use std::num::NonZeroUsize;
 
@@ -32,6 +36,16 @@ pub const fn byte_at(i: u64) -> u8 {
     let r = (i % PERIOD).wrapping_mul(31).wrapping_add(7) % PERIOD;
     // r < 251, so the cast keeps the value.
     r as u8
+}
+
+/// The document bytes `pos .. pos + n` as one slice of the static table. `Some` for every
+/// `n <= MAX_CHUNK` (the table holds one period plus the largest chunk); `None` when the
+/// slice does not fit in the table.
+#[must_use]
+pub fn expected(pos: u64, n: usize) -> Option<&'static [u8]> {
+    // pos % 251 < 251, so it fits in usize.
+    let start = usize::try_from(pos % PERIOD).ok()?;
+    TABLE.get(start..start.checked_add(n)?)
 }
 
 #[expect(
@@ -334,6 +348,23 @@ mod tests {
         assert_eq!(s.copied(), 10);
         assert_eq!(s.read_with(nz(8), |_| Ok::<(), ()>(())), Ok(None));
         assert_eq!(s.copied(), 10);
+    }
+
+    #[test]
+    fn expected_is_the_document_slice() {
+        for pos in [0_u64, 1, 250, 251, 252, 1 << 20, MAX_SIZE] {
+            let s = expected(pos, 300).unwrap();
+            assert_eq!(s.len(), 300);
+            for (k, b) in s.iter().enumerate() {
+                assert_eq!(*b, byte_at(pos + k as u64), "pos {pos} k {k}");
+            }
+        }
+        // The worst phase (pos mod 251 == 250) with the largest chunk still fits.
+        assert_eq!(expected(250, 65_536).map(<[u8]>::len), Some(65_536));
+        assert_eq!(expected(7, 0), Some(&[][..]));
+        // 250 + 65 538 > 251 + 65 536 (the table length).
+        assert_eq!(expected(250, 65_538), None);
+        assert_eq!(expected(0, usize::MAX), None);
     }
 
     proptest! {

@@ -32,7 +32,7 @@ Each sprint has one record. The record is the shared memory of the work: the pla
 | [WP-08-S1](/engineering/plan/sprints/WP-08-S1) | WP-08 | Foundations of the session: legacy wire codec, legacy data diff and patch plan, URL parser, session contracts, client fixtures that run without Node.js | Closed (2026-11-24) |
 | [WP-08-S2](/engineering/plan/sprints/WP-08-S2) | WP-08 | The legacy session (Quick and Standard) in `rivqen-session`, one cache entry per URL (H-160), the runner of the canonical legacy client fixtures | Closed (2026-11-24) |
 | [WP-08-S3](/engineering/plan/sprints/WP-08-S3) | WP-08 | The RQP navigation (request and response decision), the cache record of an RQP snapshot, the 153 RQP client fixtures | Closed (2026-11-29) |
-| [WP-08-S4](/engineering/plan/sprints/WP-08-S4) | WP-08 | The event loop of the RQP session, the deadlines, the facade of `rivqen-core` (H-161, H-162), the FSM property tests, the 1 h fuzz runs, the acceptance of WP-08 | Running |
+| [WP-08-S4](/engineering/plan/sprints/WP-08-S4) | WP-08 | The event loop of the RQP session, the deadlines, the facade of `rivqen-core` (H-161, H-162), the FSM property tests, the 1 h fuzz runs, the acceptance of WP-08 | Closed (2026-11-30) |
 
 ## How to add a record
 

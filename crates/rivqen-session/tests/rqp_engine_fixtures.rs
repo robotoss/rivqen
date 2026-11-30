@@ -212,6 +212,8 @@ struct Run {
     request: Option<Vec<FieldLine>>,
     /// The replace of a cache write.
     replace: Option<StoredEntry>,
+    /// `replaced` of the last `Result` (DL-238 CR-3).
+    replaced: bool,
 }
 
 fn head_of(exchange: ExchangeId, inputs: &ClientInputs) -> RqpInput {
@@ -275,6 +277,7 @@ fn run(inputs: &ClientInputs, url: ParsedUrl) -> Result<Run, String> {
             metric: false,
             request: None,
             replace: None,
+            replaced: false,
         });
     }
     let public = s
@@ -313,12 +316,18 @@ fn run(inputs: &ClientInputs, url: ParsedUrl) -> Result<Run, String> {
         ));
     }
     effects.extend(engine.handle(now(4), id, RqpInput::BodyEnd { exchange }));
-    let result = effects.iter().rev().find_map(|e| match e {
-        RqpEffect::Result { outcome, error } => {
-            Some((*outcome, error.map(rivqen_model::error::ErrorCode::as_str)))
-        }
+    let last = effects.iter().rev().find_map(|e| match e {
+        RqpEffect::Result {
+            outcome,
+            error,
+            replaced,
+        } => Some((
+            (*outcome, error.map(rivqen_model::error::ErrorCode::as_str)),
+            *replaced,
+        )),
         _ => None,
     });
+    let result = last.map(|(result, _)| result);
     let document = effects.iter().find_map(|e| match e {
         RqpEffect::Show { document } => Some(document.clone()),
         _ => None,
@@ -359,6 +368,7 @@ fn run(inputs: &ClientInputs, url: ParsedUrl) -> Result<Run, String> {
         metric: effects.iter().any(|e| matches!(e, RqpEffect::Metric(_))),
         request: Some(send.1),
         replace,
+        replaced: last.is_some_and(|(_, replaced)| replaced),
     })
 }
 
@@ -423,6 +433,13 @@ fn compare(
         "error",
         format!("{:?}", want.error.as_deref()),
         format!("{error:?}"),
+    );
+    // DL-238 CR-3: the S of a fixture is a stored entry that a commit
+    // wrote, so it reads back; only `stored` over it replaces it.
+    diff(
+        "replaced",
+        (outcome == "stored" && inputs.snapshot.is_some()).to_string(),
+        got.replaced.to_string(),
     );
     let delivery = match (want.outcome.as_str(), want.next.as_deref()) {
         ("stored", Some("show")) if redirect_or_other_u(inputs) => {

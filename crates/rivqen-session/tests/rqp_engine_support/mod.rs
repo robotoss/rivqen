@@ -270,7 +270,7 @@ pub fn results(effects: &[RqpEffect]) -> Vec<(RqpOutcome, Option<rivqen_model::e
     effects
         .iter()
         .filter_map(|e| match e {
-            RqpEffect::Result { outcome, error } => Some((*outcome, *error)),
+            RqpEffect::Result { outcome, error, .. } => Some((*outcome, *error)),
             _ => None,
         })
         .collect()

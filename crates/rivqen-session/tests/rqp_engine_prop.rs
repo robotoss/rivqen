@@ -17,6 +17,11 @@
 //! - A session that closes for another reason than `Destroy` ends with a
 //!   delivered document or a normal load (FSM-06), and its last `Result`
 //!   comes before `Closed` (a session that never opened has neither).
+//! - `RqpEngine::stop` (WP-09 S1 T-03): an open session gives `LoadUrl`,
+//!   the `Rejected` result with the code of the call and `Closed`, never a
+//!   write or a `Show`; a closed or unknown session gives no effect.
+//! - `replaced` of a `Result` (DL-238 CR-3) is true exactly when the
+//!   outcome is `Stored` and the opening lookup gave an S that reads back.
 
 #![allow(
     clippy::unwrap_used,
@@ -36,6 +41,7 @@ use proptest::prelude::*;
 use rivqen_cache::key::Partition;
 use rivqen_cache::partition::Credentials;
 use rivqen_cache::txn::{Epoch, StoredEntry, Writer};
+use rivqen_model::error::ErrorCode;
 use rivqen_model::http::FieldLine;
 use rivqen_model::ids::PartitionId;
 use rivqen_model::time::{Instant, UnixTime};
@@ -43,6 +49,7 @@ use rivqen_session::common::{ExchangeId, Now, SessionId, TransportError};
 use rivqen_session::rqp::engine::{
     RqpEffect, RqpEngine, RqpEngineConfig, RqpInput, RqpLookup, RqpOpen, RqpResponseHead,
 };
+use rivqen_session::rqp::types::RqpOutcome;
 use rqp_engine_support::{engine_config, entry_of, vary_key};
 use rqp_navigation_support::{
     P, Q, URL, body, fields, lines, nonce_of, public_config, snapshot, url,
@@ -101,6 +108,10 @@ enum Op {
     Destroy {
         session: usize,
     },
+    Stop {
+        session: usize,
+        code: u8,
+    },
     PartitionChanged {
         q: bool,
     },
@@ -148,7 +159,8 @@ fn op() -> impl Strategy<Value = Op> {
             tls
         }),
         (s.clone(), any::<u16>()).prop_map(|(session, advance)| Op::Tick { session, advance }),
-        s.prop_map(|session| Op::Destroy { session }),
+        s.clone().prop_map(|session| Op::Destroy { session }),
+        (s, 0_u8..3).prop_map(|(session, code)| Op::Stop { session, code }),
         any::<bool>().prop_map(|q| Op::PartitionChanged { q }),
     ]
 }
@@ -214,9 +226,33 @@ fn part_of(body: &[u8], part: u8) -> &[u8] {
 struct Seen {
     partition: Option<PartitionId>,
     opening: Option<(Epoch, Epoch, Epoch)>,
+    /// The opening lookup gave an S that reads back (the model of the
+    /// lookup rules of DL-039 for the entries of [`World`]).
+    usable_s: bool,
     sends: Vec<ExchangeId>,
     closed: bool,
     result: bool,
+}
+
+/// The catalog code of the stop step `code`.
+const fn stop_code(code: u8) -> ErrorCode {
+    match code {
+        0 => ErrorCode::AuthPartitionChanged,
+        1 => ErrorCode::StorageUnavailable,
+        _ => ErrorCode::InternalError,
+    }
+}
+
+/// The opening lookup `entry` of [`inputs_of`] gives a usable S to a
+/// session of `partition` that asked for `public` (the runs use
+/// `public_config`): the scoped S belongs to [`P`], the damaged entry does
+/// not read back, and the `public` S reads back for every partition.
+fn usable(entry: u8, partition: PartitionId) -> bool {
+    match entry {
+        1 => partition == P,
+        2 | 4.. => true,
+        _ => false,
+    }
 }
 
 /// The effects of every call, with the session of each call.
@@ -269,6 +305,30 @@ fn run(config: &RqpEngineConfig, world: &World, ops: &[Op]) -> Result<Trace, Tes
                     calls.push((id, effects, false));
                 }
             }
+            Op::Stop { session, code } => {
+                let Some(id) = pick(*session) else {
+                    continue;
+                };
+                let was_open = seen.get(&id).is_some_and(|state| !state.closed);
+                let effects = engine.stop(now, id, stop_code(*code));
+                if was_open {
+                    // An open session never showed a document: a `Show`
+                    // closes it in the same call.
+                    let stopped = [
+                        RqpEffect::LoadUrl,
+                        RqpEffect::Result {
+                            outcome: RqpOutcome::Rejected,
+                            error: Some(stop_code(*code)),
+                            replaced: false,
+                        },
+                        RqpEffect::Closed,
+                    ];
+                    prop_assert_eq!(effects.as_slice(), &stopped, "the stop of an open session");
+                } else {
+                    prop_assert!(effects.is_empty(), "a stop after Closed: {:?}", effects);
+                }
+                calls.push((id, effects, false));
+            }
             other => {
                 let session = match other {
                     Op::Lookup { session, .. }
@@ -279,7 +339,7 @@ fn run(config: &RqpEngineConfig, world: &World, ops: &[Op]) -> Result<Trace, Tes
                     | Op::Fail { session, .. }
                     | Op::Tick { session, .. }
                     | Op::Destroy { session } => *session,
-                    Op::Open { .. } | Op::PartitionChanged { .. } => 0,
+                    Op::Open { .. } | Op::PartitionChanged { .. } | Op::Stop { .. } => 0,
                 };
                 let Some(id) = pick(session) else {
                     continue;
@@ -345,6 +405,7 @@ fn inputs_of(
             if state.opening.is_none() {
                 state.opening =
                     Some((lookup.request_epoch, lookup.public_epoch, lookup.site_epoch));
+                state.usable_s = state.partition.is_some_and(|p| usable(*entry, p));
             }
             vec![RqpInput::Lookup(Box::new(lookup))]
         }
@@ -395,7 +456,7 @@ fn inputs_of(
             vec![RqpInput::Tick]
         }
         Op::Destroy { .. } => vec![RqpInput::Destroy],
-        Op::Open { .. } | Op::PartitionChanged { .. } => Vec::new(),
+        Op::Open { .. } | Op::PartitionChanged { .. } | Op::Stop { .. } => Vec::new(),
     }
 }
 
@@ -430,7 +491,17 @@ fn check(
                         || txn.pre.partition_epoch == public_epoch
                 );
             }
-            RqpEffect::Result { .. } => state.result = true,
+            RqpEffect::Result {
+                outcome, replaced, ..
+            } => {
+                prop_assert_eq!(
+                    *replaced,
+                    *outcome == RqpOutcome::Stored && state.usable_s,
+                    "DL-238 CR-3: {:?}",
+                    effect
+                );
+                state.result = true;
+            }
             RqpEffect::Closed => {
                 prop_assert_eq!(i + 1, effects.len(), "Closed is the last effect");
                 prop_assert!(state.result, "a Result before Closed: {:?}", effects);
@@ -510,4 +581,53 @@ fn rqp_engine_prop_checks_see_every_kind_of_write() {
             .count();
     }
     assert_eq!(writes, 3);
+}
+
+/// A sequence that reaches a result with `replaced` and a stop of an open
+/// session (the random run reaches them only by chance; this pins that the
+/// checks of `check` and of the stop step see them).
+#[test]
+fn rqp_engine_prop_checks_see_a_replace_and_a_stop() {
+    let config = engine_config(public_config());
+    let world = world();
+    let ops = [
+        Op::Open {
+            q: false,
+            nonce: true,
+        },
+        Op::Lookup {
+            session: 0,
+            entry: 1,
+            epochs: 0,
+        },
+        Op::Respond {
+            session: 0,
+            exchange: 0,
+            kind: 0,
+            credentials: 0,
+        },
+        Op::Open {
+            q: true,
+            nonce: false,
+        },
+        Op::Stop {
+            session: 1,
+            code: 1,
+        },
+        Op::Stop {
+            session: 1,
+            code: 0,
+        },
+    ];
+    let trace = run(&config, &world, &ops).unwrap();
+    let replaced = trace
+        .iter()
+        .flat_map(|(_, effects)| effects)
+        .filter(|e| matches!(e, RqpEffect::Result { replaced: true, .. }))
+        .count();
+    assert_eq!(replaced, 1, "{trace:?}");
+    let after: Vec<&Vec<RqpEffect>> = trace[3..].iter().map(|(_, e)| e).collect();
+    assert_eq!(after.len(), 3, "the open and two stops: {trace:?}");
+    assert_eq!(after[1].len(), 3, "the first stop: {trace:?}");
+    assert!(after[2].is_empty(), "the second stop: {trace:?}");
 }

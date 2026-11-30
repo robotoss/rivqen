@@ -45,15 +45,15 @@ Each call returns a list of [actions](/engineering/core/data-model#_5-events-and
 | Map | Each event maps to the input of the session of the handle. Each effect maps to one action, in order |
 | Request ids | Each `SendHttpRequest` has a new `RequestId` from one checked counter of the engine: no two requests of one engine have the same id, and no id is used again (data model §1, DL-238 M-2). Each handle maps its ids to the requests of its session (at most 8). An HTTP event with an id that its handle did not give (an id of another session, or of no request) gives an empty list. When the ids run out, the session gets `LoadNormally` and closes |
 | Normal load (FSM-06) | A session that closes before the web view got a document, a normal load or an intercept answer gets `LoadNormally` before `SessionClosed`, except after `cancel` and `Event::NavigationCancelled` |
-| Close | After `SessionClosed` every event of the handle gives an empty list. A legacy session keeps its handle until `cancel`, because the legacy engine keeps the key of a stopped session until its destroy (CL-07). The adapter must call `cancel` after the `SessionClosed` of a legacy session, to free its key |
+| Close | After `SessionClosed` every event of the handle gives an empty list. A legacy session keeps its handle until `cancel`, because the legacy engine keeps the key of a stopped session until its destroy (CL-07); this holds also after `Event::PartitionChanged` (WP-09 S1). The adapter must call `cancel` after the `SessionClosed` of a legacy session, to free its key. Until then an open of the same partition and URL gets `LoadNormally` and `SessionClosed` |
 | Defect | An effect that the facade does not know gives `LoadNormally` and destroys the session (fail closed) |
-| Partition | `on_partition_changed` does the account change: it gives first the entry with the handle id 0 (no session) with the one revoke of the partition (R-CACHE-04), then the actions of each stopped session of the partition in handle order. `Event::PartitionChanged` stops only the session of its handle, as a partition change stops it: its result (RQP: `AUTH_PARTITION_CHANGED`, a fallback), `LoadNormally` when nothing was delivered, `SessionClosed`. It gives no revoke and stops no other session; the adapter calls `on_partition_changed` for the account change (DL-238 L-1). `Event::NavigationCancelled` is `cancel` |
+| Partition | `on_partition_changed` does the account change: it gives first the entry with the handle id 0 (no session) with the one revoke of the partition (R-CACHE-04), then the actions of each stopped session of the partition in handle order. `Event::PartitionChanged` stops only the session of its handle, as a partition change stops it: its result (RQP: `AUTH_PARTITION_CHANGED`, a fallback), `LoadNormally` when nothing was delivered, `SessionClosed`. It gives no revoke and stops no other session; the adapter calls `on_partition_changed` for the account change (DL-238 L-1). The facade uses the stop call of the session engine for it (`RqpEngine::stop`, `LegacyEngine::stop`; WP-09 S1, DL-246). `Event::NavigationCancelled` is `cancel` |
 | Memory | `on_memory_pressure` gives no action: the facade holds no cache data |
 | Bounds | At most 2048 handles with a session. When the table is full, `open` first destroys the closed legacy sessions, oldest handle first (this frees their CL-07 keys, DL-238 CR-1); when no closed session remains, `open` gives a normal load. The facade copies no body; it keeps the URL of each session (at most 8192 bytes) |
 
 <Badge type="tip" text="FACT" /> `Engine::new` builds the legacy engine (feature `legacy`) when `legacy_origins` is not empty, with `ProtocolConfig::legacy` and the limits (DL-236).
 
-<Badge type="tip" text="FACT" /> The legacy engine has no stop of one session. For `Event::PartitionChanged` of a legacy handle, the facade gives the session its destroy, which runs the same close as the stop of CL-06 (the result codes, the null answers of the waiting intercepts, the end of the open streams), with the normal load of FSM-06. The engine then frees the key at once, so the handle goes (tests `core_session_partition_event_*`).
+<Badge type="tip" text="FACT" /> WP-09 S1 (DL-246): each session engine has a public stop of one session ([session state machine §5.3 and §6.3](/engineering/core/session-fsm#_6-3-contract-readings)). For `Event::PartitionChanged`, the facade calls `RqpEngine::stop` with `AUTH_PARTITION_CHANGED` or `LegacyEngine::stop` (the stop of CL-06: the result codes, the null answers of the waiting intercepts, the end of the open streams), and adds the normal load of FSM-06 when nothing was delivered. The actions are the ones of `on_partition_changed` for that session. Before WP-09 the facade gave the session its destroy: the RQP actions are the same; a legacy handle now stays, closed, until `cancel`, because the legacy engine keeps the key (CL-07) as after `on_partition_changed` (tests `core_session_partition_event_*`, `core_session_partition_event_legacy_key_stays_until_cancel`).
 
 ### 1.1 Configuration and open request
 
@@ -159,12 +159,12 @@ Rules:
 
 The upstream result codes map to these outcomes in [legacy client behavior](/engineering/protocol/legacy-client).
 
-<Badge type="tip" text="FACT" /> The action `Result(NavigationResult)` carries the outcome, the catalog code of a failure, and (legacy) the two result codes. The facade maps the results of the sessions as follows (WP-08 S4):
+<Badge type="tip" text="FACT" /> The action `Result(NavigationResult)` carries the outcome, the catalog code of a failure, and (legacy) the two result codes. The facade maps the results of the sessions as follows (WP-08 S4; the `TemplateChanged` rule of RQP: WP-09 S1, DL-238 CR-3):
 
 | Session result | Outcome |
 |---|---|
-| RQP `Stored`, no error, no stored entry at the lookup | `FirstLoad` |
-| RQP `Stored`, no error, a stored entry at the lookup | `TemplateChanged` |
+| RQP `Stored`, no error, `replaced` false (no usable S at the opening lookup: no entry, or an entry that does not read back) | `FirstLoad` |
+| RQP `Stored`, no error, `replaced` true (the opening lookup gave an S that reads back) | `TemplateChanged` |
 | RQP `Patched`, no error | `DataUpdated` |
 | RQP `NotModified`, no error | `CacheHitNotModified` |
 | RQP `Normal`, `Rejected`, or any result with an error | `Fallback` with the code (`None` for a normal page) |
@@ -172,6 +172,8 @@ The upstream result codes map to these outcomes in [legacy client behavior](/eng
 | Legacy source code `-1` | `Fallback` with no code |
 
 The legacy outcome comes from the source code: the final code says what the page got, so a first load is `1000 / 304` when the web view already has the complete document (CL-22). The facade gives no `ServedStale` in WP-08 (DL-234 (b)).
+
+<Badge type="tip" text="FACT" /> The RQP session sets `replaced` of its result effect ([session state machine §6.3](/engineering/core/session-fsm#_6-3-contract-readings)); the facade reads no lookup answer for the outcome. Before WP-09 the facade gave `TemplateChanged` for every entry at the lookup, also for one that did not read back as S (tests `core_session_outcome_rqp_results_map_as_core_api_section_3`, `core_session_rqp_template_changed_needs_usable_s`).
 
 ## 4. Threading per platform
 

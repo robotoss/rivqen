@@ -138,6 +138,18 @@ pub(super) struct Session {
     shown: bool,
     /// A `Result` effect was given.
     result_given: bool,
+    /// What the opening lookup gave (DL-238 CR-3): a `Stored` result
+    /// replaces a usable S.
+    opening_s: OpeningS,
+}
+
+/// What the opening lookup of a session gave (DL-238 CR-3).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpeningS {
+    /// No lookup answer yet, no entry, or no entry that reads back.
+    NotUsable,
+    /// An S that `record::stored_snapshot` read back.
+    Usable,
 }
 
 impl fmt::Debug for Session {
@@ -199,6 +211,7 @@ impl Session {
             sends: 0,
             shown: false,
             result_given: false,
+            opening_s: OpeningS::NotUsable,
         };
         (session, RqpEffect::ScheduleTimer(deadline))
     }
@@ -266,6 +279,11 @@ impl Session {
             };
         }
         let opening = self.opening(config, lookup);
+        self.opening_s = if opening.snapshot.is_some() {
+            OpeningS::Usable
+        } else {
+            OpeningS::NotUsable
+        };
         let plan = plan_request(
             &config.navigation,
             &self.url,
@@ -556,8 +574,9 @@ impl Session {
         self.end(RqpOutcome::Rejected, Some(code), out)
     }
 
-    /// The session stops (a partition change, DL-229 (a)): a normal load
-    /// when nothing was shown, the result with `code`, `Closed`. No write.
+    /// The session stops (a partition change, DL-229 (a), the stop call of
+    /// the engine): a normal load when nothing was shown, the result with
+    /// `code`, `Closed`. No write. Always [`Fate::Ends`].
     pub(super) fn stop(&mut self, code: ErrorCode, out: &mut Vec<RqpEffect>) -> Fate {
         if !self.shown {
             out.push(RqpEffect::LoadUrl);
@@ -587,6 +606,8 @@ impl Session {
         Fate::Ends
     }
 
+    /// A `Result`; `replaced` only for `Stored` over a usable S (DL-238
+    /// CR-3).
     fn push_result(
         &mut self,
         outcome: RqpOutcome,
@@ -594,7 +615,11 @@ impl Session {
         out: &mut Vec<RqpEffect>,
     ) {
         self.result_given = true;
-        out.push(RqpEffect::Result { outcome, error });
+        out.push(RqpEffect::Result {
+            outcome,
+            error,
+            replaced: outcome == RqpOutcome::Stored && self.opening_s == OpeningS::Usable,
+        });
     }
 }
 

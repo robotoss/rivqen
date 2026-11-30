@@ -10,7 +10,11 @@
 //! same inputs. The deadlines (FSM-05, WP-08 S4): a timer is the last
 //! effect of a call and never comes with `Closed`; a `Tick` never writes
 //! to the cache, gives no effect before the scheduled deadline, and leaves
-//! no wait whose deadline passed.
+//! no wait whose deadline passed. The stop of one session
+//! (`LegacyEngine::stop`, WP-09 S1 T-03): an open session gives its result,
+//! then `Closed`, never a write, a timer or a document; a stopped, closed
+//! or unknown session gives no effect; the key stays taken until the
+//! `Destroy` (CL-07).
 #![cfg(feature = "legacy")]
 #![allow(
     clippy::unwrap_used,
@@ -83,6 +87,7 @@ enum Step {
         input: Input,
     },
     PartitionChanged(usize),
+    Stop(u64),
 }
 
 fn input() -> impl Strategy<Value = Input> {
@@ -143,6 +148,7 @@ fn step() -> impl Strategy<Value = Step> {
         }),
         8 => (0_u64..4, input()).prop_map(|(session, input)| Step::Input { session, input }),
         1 => (0_usize..2).prop_map(Step::PartitionChanged),
+        1 => (0_u64..4).prop_map(Step::Stop),
     ]
 }
 
@@ -249,6 +255,34 @@ fn check(
     }
 }
 
+/// The effects of the stop of one session (`LegacyEngine::stop`): for an
+/// open session its result, the end of its intercept answers and `Closed`,
+/// no write, timer or document; else none.
+fn check_stop(open: bool, effects: &[Effect]) {
+    if !open {
+        assert_eq!(effects, &[] as &[Effect], "a stop of no open session");
+        return;
+    }
+    assert!(
+        matches!(effects.first(), Some(Effect::Result { .. })),
+        "{effects:?}"
+    );
+    assert_eq!(effects.last(), Some(&Effect::Closed));
+    assert!(
+        effects.iter().all(|e| matches!(
+            e,
+            Effect::Result { .. }
+                | Effect::AnswerNull(_)
+                | Effect::StreamEnd {
+                    complete: false,
+                    ..
+                }
+                | Effect::Closed
+        )),
+        "a stop gives no write, timer or document: {effects:?}"
+    );
+}
+
 /// Run `steps`; return every effect in order.
 fn run(quick: bool, steps: &[Step]) -> Vec<(Option<SessionId>, Effect)> {
     let mut engine = LegacyEngine::new(config(quick));
@@ -338,6 +372,15 @@ fn run(quick: bool, steps: &[Step]) -> Vec<(Option<SessionId>, Effect)> {
                     check(id, partition, &mine, &mut closed, &opening);
                 }
                 all.extend(effects);
+            }
+            Step::Stop(session) => {
+                let id = SessionId(*session);
+                let partition = partitions.iter().find(|(s, _)| *s == id).map(|(_, p)| *p);
+                let effects = engine.stop(now, id);
+                check_stop(partition.is_some() && !closed.contains(&id), &effects);
+                check_timers(id, None, now.mono, &effects, &mut scheduled);
+                check(id, partition, &effects, &mut closed, &opening);
+                all.extend(effects.into_iter().map(|effect| (Some(id), effect)));
             }
         }
     }

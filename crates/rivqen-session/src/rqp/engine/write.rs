@@ -18,6 +18,10 @@
 //!   another `304` writes nothing, and S stays as it is.
 //! - Every other decision writes nothing.
 //!
+//! The page fields of a write come from its freshness inputs
+//! (`record::entry_fields`, H-169); [`shown_fields`] gives the web view the
+//! same lines with the shown document.
+//!
 //! Every write names the request partition and the epochs of the opening
 //! lookup (`WriteBasis::preconditions`, DL-220), and the version of the
 //! entry that the lookup saw under the key of the target (`Expect`). The
@@ -81,7 +85,7 @@ pub(super) fn transaction(
                 request_time: response.sent,
                 response_time: response.at,
             };
-            record::commit(&basis, snapshot, host, &[], freshness, &values, key)
+            record::commit(&basis, snapshot, host, freshness, &values, key)
         }
         RqpOutcome::Patched if decision.stored => {
             let snapshot = decision.snapshot.as_ref()?;
@@ -99,7 +103,7 @@ pub(super) fn transaction(
                 request_time: response.sent,
                 response_time: response.at,
             };
-            record::commit(&basis, snapshot, host, &[], freshness, &values, key)
+            record::commit(&basis, snapshot, host, freshness, &values, key)
         }
         RqpOutcome::NotModified => refresh(config, session, opening, response, host),
         _ => None,
@@ -195,11 +199,50 @@ fn refresh(
         &basis,
         &snapshot,
         host,
-        &[],
         freshness,
         &values,
         &session.vary_key,
     )
+}
+
+/// The page fields that go with the shown document of `outcome` (H-169):
+/// [`record::entry_fields`] of the freshness inputs that the write of the
+/// decision uses, so the web view gets the fields that the entry stores,
+/// also when the decision writes nothing. F: the page fields of its
+/// response; P: the page fields of S; S after a `304`: the stored page
+/// fields of S updated by name with the fields of the `304`. `None` when the
+/// outcome shows nothing, when S is missing (not reached: a patched
+/// snapshot and a `304` need S), or when the fields are over the head gate:
+/// the engine then gives `LoadUrl` (fail closed).
+pub(super) fn shown_fields(
+    opening: &Opening,
+    response: &Response<'_>,
+    outcome: RqpOutcome,
+) -> Option<Vec<FieldLine>> {
+    let fields = response.head.fields.as_slice();
+    let (request_time, response_time) = (response.sent, response.at);
+    let base = opening.snapshot.as_ref().map(|(_, base)| base);
+    let freshness = match outcome {
+        RqpOutcome::Stored => Freshness::Response {
+            fields,
+            request_time,
+            response_time,
+        },
+        RqpOutcome::Patched => Freshness::Patched {
+            base: base?,
+            fields,
+            request_time,
+            response_time,
+        },
+        RqpOutcome::NotModified => Freshness::NotModified {
+            base: base?,
+            fields,
+            request_time,
+            response_time,
+        },
+        _ => return None,
+    };
+    record::entry_fields(freshness)
 }
 
 /// A `Set-Cookie` or `Set-Cookie2` line (H-63; also an empty value).

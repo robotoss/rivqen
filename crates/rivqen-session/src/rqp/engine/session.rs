@@ -97,7 +97,8 @@ pub(super) struct Exchange {
     pub(super) sent: Now,
     /// The head and the wall time of its arrival.
     pub(super) head: Option<(Box<RqpResponseHead>, UnixTime)>,
-    /// The buffered body, at most `max_document_bytes`.
+    /// The buffered body, at most the F limit of H-158
+    /// (`TemplateLimits::max_full_bytes` of the navigation, DL-253).
     pub(super) body: Vec<u8>,
 }
 
@@ -385,8 +386,11 @@ impl Session {
     }
 
     /// Body bytes of the current exchange after its head, buffered up to
-    /// `max_document_bytes`; over it the session ends with a normal load
-    /// and `DOCUMENT_TOO_LARGE`. Bytes before the head give no effect.
+    /// the F limit of H-158 (DL-253): `TemplateLimits::max_full_bytes` of
+    /// the navigation limits, the limit of O plus the largest manifest
+    /// element (65 593 bytes), the limit that `decide` applies to F. Over it
+    /// the session ends with a normal load and `DOCUMENT_TOO_LARGE`. Bytes
+    /// before the head give no effect.
     fn on_chunk(
         &mut self,
         config: &RqpEngineConfig,
@@ -404,7 +408,7 @@ impl Session {
             .body
             .len()
             .checked_add(bytes.len())
-            .is_some_and(|total| total <= config.max_document_bytes);
+            .is_some_and(|total| total <= max_body_bytes(config));
         if !fits {
             return self.fail(ErrorCode::DocumentTooLarge, out);
         }
@@ -524,6 +528,9 @@ impl Session {
             plan: &plan,
         };
         let txn = write::transaction(config, self, &opening, &response, &decision);
+        // H-169: the page fields of the shown document, read before S moves
+        // out of the opening; `None` gives `LoadUrl` (fail closed).
+        let fields = write::shown_fields(&opening, &response, decision.outcome);
         // DL-238 L-3: the document moves into `Show`; no copy.
         let document = match (decision.outcome, decision.next) {
             (RqpOutcome::Stored, Next::Show) if self.shows_full(&head, &plan) => Some(body),
@@ -534,7 +541,7 @@ impl Session {
                 .map(|(_, entry)| entry.body.page.into_vec()),
             _ => None,
         };
-        self.deliver(document, out);
+        self.deliver(document.zip(fields), out);
         if let Some(txn) = txn {
             out.push(RqpEffect::Cache(Box::new(txn)));
         }
@@ -555,13 +562,14 @@ impl Session {
             && rivqen_url::parse(&head.final_url).is_ok_and(|url| url.binding_url() == session_u)
     }
 
-    /// The delivery of a decision (H-66, DL-234 (a)): `Show` of `document`
-    /// (F, P or S after a `304`), or a normal load by the web view.
-    fn deliver(&mut self, document: Option<Vec<u8>>, out: &mut Vec<RqpEffect>) {
-        match document {
-            Some(document) => {
+    /// The delivery of a decision (H-66, DL-234 (a), H-169): `Show` of a
+    /// document (F, P or S after a `304`) with its page fields, or a normal
+    /// load by the web view.
+    fn deliver(&mut self, shown: Option<(Vec<u8>, Vec<FieldLine>)>, out: &mut Vec<RqpEffect>) {
+        match shown {
+            Some((document, fields)) => {
                 self.shown = true;
-                out.push(RqpEffect::Show { document });
+                out.push(RqpEffect::Show { document, fields });
             }
             None => out.push(RqpEffect::LoadUrl),
         }
@@ -621,6 +629,13 @@ impl Session {
             replaced: outcome == RqpOutcome::Stored && self.opening_s == OpeningS::Usable,
         });
     }
+}
+
+/// The largest body that a session buffers (DL-253): the F limit of H-158,
+/// `TemplateLimits::max_full_bytes` of the navigation limits. `decide`
+/// rejects a larger F, so a larger body never shows.
+fn max_body_bytes(config: &RqpEngineConfig) -> usize {
+    config.navigation.limits.template().max_full_bytes()
 }
 
 /// `Metric` when the decision counts for the kill switch.

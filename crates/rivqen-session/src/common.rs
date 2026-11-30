@@ -44,7 +44,7 @@ pub enum TransportError {
 
 /// The deadlines of the network waits of a session, in milliseconds
 /// (FSM-05; resource limits section 1: `timeoutConnect`,
-/// `timeoutFirstByte`, `timeoutTotal`).
+/// `timeoutFirstByte`, `timeoutTotal`; DL-254).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Deadlines {
     /// From the send of a request to its response head: the adapter cannot
@@ -53,6 +53,11 @@ pub struct Deadlines {
     pub head_ms: u64,
     /// From the send of a request to the end of its body (`timeoutTotal`).
     pub total_ms: u64,
+    /// The progress deadline of a body that streams to the web view
+    /// (DL-254): from its head or its last body byte to the next body byte
+    /// (`timeoutFirstByte`). Only the legacy session reads it (a streamed
+    /// legacy body, session FSM section 5); the RQP session buffers.
+    pub progress_ms: u64,
 }
 
 impl Deadlines {
@@ -66,6 +71,7 @@ impl Deadlines {
         Self {
             head_ms: if head < total { head } else { total },
             total_ms: total,
+            progress_ms: limits.timeout_first_byte_ms,
         }
     }
 }

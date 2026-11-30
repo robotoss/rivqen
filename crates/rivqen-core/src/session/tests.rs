@@ -68,8 +68,15 @@ fn core_session_config_rqp_engine_gets_the_settings_and_the_limits() {
         rqp.deadlines,
         Deadlines {
             head_ms: 5_000,
-            total_ms: 20_000
+            total_ms: 20_000,
+            progress_ms: 3_000,
         }
+    );
+    // DL-253: the RQP engine buffers F up to the F limit of H-158, the
+    // limit of O plus the largest manifest element.
+    assert_eq!(
+        rqp.navigation.limits.template().max_full_bytes(),
+        2 * 1024 * 1024 + 65_593
     );
 }
 

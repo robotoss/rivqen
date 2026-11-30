@@ -168,6 +168,9 @@ fn config(quick: bool) -> LegacyConfig {
         deadlines: Deadlines {
             head_ms: 5_000,
             total_ms: 12_000,
+            // DL-254: shorter than the head deadline, so that random
+            // sequences reach the progress deadline of a stream.
+            progress_ms: 3_000,
         },
         max_sessions: 8,
         support_local_server: false,

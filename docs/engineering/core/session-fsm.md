@@ -130,16 +130,18 @@ The required results above are Rivqen design. They are stricter than upstream in
 | `New` | Before `LegacyEngine::open` | CL-05 | — |
 | `CacheLookup` | Waiting for the lookup, then for the cookie; the cookie answer decides the visible entry | CL-07, CL-08, CL-12, CL-40 | `Lookup`, `ReadCookie`, `Closed`, `Cache` (remove a damaged entry) |
 | `ShowingCache` | The current document is the cached page | CL-10, CL-20 | `LoadData`, `AnswerDocument` |
-| `Fetching` | A request without a head, no visible entry | CL-09, CL-11, CL-18 | `Send`, `StoreCookies` |
-| `Revalidating` | A request without a head, with the validators of a visible entry | CL-09, CL-13 | `Send`, `StoreCookies` |
-| `Streaming` | A first load or a template change whose body is open | CL-16, CL-20, CL-32, CL-33 | `AnswerDocument`, `StreamChunk` |
+| `Fetching` | A request without a head, no visible entry | CL-09, CL-11, CL-18 | `Send`, `StoreCookies`, `ScheduleTimer` |
+| `Revalidating` | A request without a head, with the validators of a visible entry | CL-09, CL-13 | `Send`, `StoreCookies`, `ScheduleTimer` |
+| `Streaming` | A first load or a template change whose body is open | CL-16, CL-20, CL-32, CL-33 | `AnswerDocument`, `StreamChunk`, `ScheduleTimer` |
 | `NotModified` | A `304` (or a `200` with the stored etag) that passed `is_safe_head` | CL-17, DL-226 | `Cache`, `Result` |
-| `DataPatch` | A data update until the end of its body, then a `Rebuilt` | CL-27 to CL-30 | `Message`, `Result`, `Cache` |
-| `TemplateChanged` | A template change after the delivery of the cached page | CL-30, CL-31 | `LoadData` or `LoadUrl` |
+| `DataPatch` | A data update until the end of its body, then a `Rebuilt` | CL-27 to CL-30 | `Message`, `Result`, `Cache`, `ScheduleTimer` |
+| `TemplateChanged` | A template change after the delivery of the cached page | CL-30, CL-31 | `LoadData` or `LoadUrl`, `ScheduleTimer` |
 | `FullReady` | The body ended complete, is not empty and is valid UTF-8 | CL-16, CL-25, CL-32 | `StreamEnd` |
 | `Commit` | A transaction of `record::commit` | CL-26, CL-38 | `Cache` |
 | `Fallback` | A normal load | CL-14, CL-18, CL-19, CL-29, CL-32, CL-33, CL-44 | `LoadUrl`, `AnswerNull`, `Cache` |
 | `Ready` | The result is set; the end is `Closed` | CL-22, CL-34, CL-06 | `Result`, `Closed` |
+
+The effect `ScheduleTimer` (FSM-05) comes in the states with a network wait: the head of a request, or the end of a buffered body. <Badge type="tip" text="FACT" /> Source: `crates/rivqen-session/src/legacy/fsm/session.rs` (`schedule`, `deadline_of`).
 
 ### 5.2 Rules FSM-01 to FSM-07
 

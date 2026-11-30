@@ -37,7 +37,7 @@ The element (tag and attributes) belongs to the template. Its content is the blo
 
 ### Legacy pages (temporary)
 
-Pages that still use VasSonic comment markers work in the optional legacy mode until Rivqen 1.5. Convert them with the `rivqen-migrate` tool. See [Migrate from VasSonic](/guide/migrate-from-vassonic).
+Pages that still use VasSonic comment markers work in the optional legacy mode until Rivqen 1.5. Convert them with the `rivqen-migrate` tool (planned, WP-23). See [Migrate from VasSonic](/guide/migrate-from-vassonic).
 
 ## 3. What the server sends
 

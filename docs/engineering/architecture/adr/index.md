@@ -2,7 +2,7 @@
 
 An **ADR** records one important decision: the context, the options, the decision and its consequences. ADRs make decisions traceable. A decision in an ADR can change only through a new ADR that supersedes it.
 
-**Status:** <Badge type="info" text="DESIGN" /> ADR-005 and ADR-006 are **Accepted** (human, 2026-10-09); ADR-002 and ADR-003 are **Accepted** (human, 2026-11-09, H-135, H-136); ADR-001 and ADR-017 are **Accepted** (human, 2026-11-11, H-139, H-140). All other ADRs below are **Proposed**. Each has an owner work package and the evidence that will close it. ADR-002 and ADR-003 go to the human at G2 (H-127); ADR-002, ADR-003, ADR-009 and ADR-014 have their own files (WP-04 S3); ADR-001 and ADR-017 have their own files (WP-05 S2).
+**Status:** <Badge type="info" text="DESIGN" /> ADR-005 and ADR-006 are **Accepted** (human, 2026-10-09); ADR-002 and ADR-003 are **Accepted** (human, 2026-11-09, H-135, H-136); ADR-001 and ADR-017 are **Accepted** (human, 2026-11-11, H-139, H-140); ADR-004 and ADR-011 are **Accepted** (human, 2026-11-23, H-152, H-153). All other ADRs below are **Proposed**. Each has an owner work package and the evidence that will close it. ADR-002 and ADR-003 go to the human at G2 (H-127); ADR-002, ADR-003, ADR-009 and ADR-014 have their own files (WP-04 S3); ADR-001 and ADR-017 have their own files (WP-05 S2).
 
 [[toc]]
 
@@ -135,7 +135,7 @@ An **ADR** records one important decision: the context, the options, the decisio
 
 - **Status: Accepted** (human, 2026-11-23, H-153; WP-18 checks it against the threat model). File: [ADR-011](/engineering/architecture/adr/ADR-011-cache-encryption) (WP-07 S2; every entry is encrypted, H-151).
 - **Recommendation.** AEAD from an audited crate (the first text named AES-256-GCM or ChaCha20-Poly1305; the direction below chose XChaCha20-Poly1305). Data keys wrapped by Android Keystore / iOS Keychain keys. One key per partition, so logout revokes by key deletion.
-- **Direction (human, 2026-11-15, H-147, [WP-07 S1](/engineering/plan/sprints/WP-07-S1)).** <Badge type="info" text="DESIGN" /> XChaCha20-Poly1305 from `chacha20poly1305` =0.11.0, with a random 192-bit nonce for each seal and `zeroize` =1.9.1 for key buffers; `hmac` =0.13.0 for keyed digests is approved and is added by the session and the adapters (WP-08, DL-206). WP-07 implements the encryption on the host with a test key provider; the platform key wrap is WP-10 and WP-11; WP-18 checks the design against the threat model. Not chosen: AES-256-GCM. The ADR file has the WP-07 evidence (2026-11-22); accepted by the human (H-153).
+- **Direction (human, 2026-11-15, H-147, [WP-07 S1](/engineering/plan/sprints/WP-07-S1)).** <Badge type="info" text="DESIGN" /> XChaCha20-Poly1305 from `chacha20poly1305` =0.11.0, with a random 192-bit nonce for each seal and `zeroize` =1.9.1 for key buffers; `hmac` =0.13.0 for keyed digests is approved. It is a dependency of `rivqen-session` since WP-08 (DL-206); the adapters add it with their code (WP-10, WP-11). WP-07 implements the encryption on the host with a test key provider; the platform key wrap is WP-10 and WP-11; WP-18 checks the design against the threat model. Not chosen: AES-256-GCM. The ADR file has the WP-07 evidence (2026-11-22); accepted by the human (H-153).
 
 ## ADR-012: Release hardening profiles {#adr-012}
 

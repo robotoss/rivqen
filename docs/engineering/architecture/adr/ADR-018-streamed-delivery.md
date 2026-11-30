@@ -20,7 +20,7 @@ This record answers question Q-B of [WP-09 S1](/engineering/plan/sprints/WP-09-S
 | Legacy | Streams the intercept answer while the body arrives | CL-20 item 4; `Effect::StreamChunk` |
 | RQP | Buffers the body; shows F only after `decide` | DL-234 (a); FSM §6.3 |
 
-<Badge type="tip" text="FACT" /> The RQP session buffers the body up to `max_document_bytes`, runs `decide` at the end of the body, and only then gives `Show` or `LoadUrl` ([session state machine](/engineering/core/session-fsm) §6.1, §6.3 "Response", "Delivery"; `crates/rivqen-session/src/rqp/engine/session.rs`, `on_chunk`, `on_end`). The state `Streaming` is "Not in S4" (§6.1).
+<Badge type="tip" text="FACT" /> The RQP session buffers the body up to `max_document_bytes`, runs `decide` at the end of the body, and only then gives `Show` or `LoadUrl` ([session state machine](/engineering/core/session-fsm) §6.1, §6.3 "Response", "Delivery"; `crates/rivqen-session/src/rqp/engine/session.rs`, `on_chunk`, `on_end`). The state `Streaming` is "Not in S4" (§6.1). <Badge type="tip" text="FACT" /> Since WP-09 S1 T-08 (DL-253) the limit is `max_full_bytes` (the F limit of H-158).
 
 <Badge type="info" text="DESIGN" /> The question is a security boundary (B2 network, B5 partition; [threat model](/engineering/security/threat-model) §3). A check that ends after the web view has bytes cannot stop what those bytes already did.
 
@@ -60,12 +60,12 @@ Notes on the table:
 
 - `Show` of F only for the outcome `Stored` with `next: show` and `shows_full` (H5). Tests: `rqp_engine_response_full_document_shows_f`, `rqp_engine_response_redirected_full_document_is_not_shown`, `rqp_engine_response_fallback_load_full_document_shows_f`.
 - Every check failure of F gives `LoadUrl`, also `MANIFEST_INVALID` with `next: show`. Test: `rqp_engine_response_normal_page_and_invalid_manifest_load_normally`.
-- A body over `max_document_bytes` gives `LoadUrl` and `DOCUMENT_TOO_LARGE` (`rqp_engine_response_body_over_the_document_limit_loads_normally`). A transport failure after the head gives `LoadUrl` (`rqp_engine_failure_after_the_head_loads_normally`). The body deadline gives `TIMEOUT_TOTAL` (`rqp_engine_deadline_of_the_body`).
+- A body over `max_document_bytes` gives `LoadUrl` and `DOCUMENT_TOO_LARGE` (`rqp_engine_response_body_over_the_document_limit_loads_normally`). A transport failure after the head gives `LoadUrl` (`rqp_engine_failure_after_the_head_loads_normally`). The body deadline gives `TIMEOUT_TOTAL` (`rqp_engine_deadline_of_the_body`). Since T-08 (DL-253) the limit is `max_full_bytes`.
 - The cache write comes only from a decision (FSM-07; tests `rqp_engine_cache_*`).
 
-<Badge type="tip" text="FACT" /> **The protocol is less strict than the engine for an invalid manifest.** Manifest and patch §1.8 and negotiation §6.3 item 3 say: on `MANIFEST_INVALID` the client "shows the document as a normal page" and stores no snapshot. The engine gives `LoadUrl` (a second request). DL-252 (security review F-2, H-80) keeps the engine rule, and the protocol text changes to "the web view loads the URL normally"; the text change is not made at the date of this record.
+<Badge type="tip" text="FACT" /> **The protocol is less strict than the engine for an invalid manifest.** Manifest and patch §1.8 and negotiation §6.3 item 3 say: on `MANIFEST_INVALID` the client "shows the document as a normal page" and stores no snapshot. The engine gives `LoadUrl` (a second request). DL-252 (security review F-2, H-80) keeps the engine rule, and the protocol text changes to "the web view loads the URL normally"; the text change is not made at the date of this record. <Badge type="tip" text="FACT" /> Since WP-09 S1 T-08 (DL-252) the protocol text says that the web view loads the URL normally: the two agree.
 
-<Badge type="tip" text="FACT" /> **A shown or stored RQP document has no response fields (security review F-1).** The facade maps `Show` to `LoadDocument` with `fields: Vec::new()` (`crates/rivqen-core/src/session/rqp.rs`, the `RqpEffect::Show` arm; `crates/rivqen-core/src/action.rs`, `Document::fields`: "empty for RQP"; [data model](/engineering/core/data-model) §5.1). The cache write passes `&[]` as `page_fields` to `record::commit` (`crates/rivqen-session/src/rqp/engine/write.rs`), so a stored snapshot has no fields either. A normal load gives the web view the fields of the response, for example `Content-Security-Policy`. This breaks INV-03 ("Acceleration never disables … CSP") and rule 3 of the Accepted [ADR-003](/engineering/architecture/adr/ADR-003-ios-navigation) (the SDK gives the CSP field of the fetched or stored response to `loadSimulatedRequest` unchanged). It is the same for a buffered and a streamed F. The fix is a separate decision of the human (F-1, pending); options (b) to (d) depend on it.
+<Badge type="tip" text="FACT" /> **A shown or stored RQP document has no response fields (security review F-1).** The facade maps `Show` to `LoadDocument` with `fields: Vec::new()` (`crates/rivqen-core/src/session/rqp.rs`, the `RqpEffect::Show` arm; `crates/rivqen-core/src/action.rs`, `Document::fields`: "empty for RQP"; [data model](/engineering/core/data-model) §5.1). The cache write passes `&[]` as `page_fields` to `record::commit` (`crates/rivqen-session/src/rqp/engine/write.rs`), so a stored snapshot has no fields either. A normal load gives the web view the fields of the response, for example `Content-Security-Policy`. This breaks INV-03 ("Acceleration never disables … CSP") and rule 3 of the Accepted [ADR-003](/engineering/architecture/adr/ADR-003-ios-navigation) (the SDK gives the CSP field of the fetched or stored response to `loadSimulatedRequest` unchanged). It is the same for a buffered and a streamed F. The fix is a separate decision of the human (F-1, pending); options (b) to (d) depend on it. <Badge type="tip" text="FACT" /> **Fixed in WP-09 S1 T-08 (H-169):** F, P and S now carry the filtered page fields (`rivqen_session::rqp::fields`, CL-21 without `Content-Type`), and the cache entry stores the same lines. The text above records the state that the review found.
 
 ### Evidence: legacy streaming
 
@@ -77,7 +77,7 @@ Notes on the table:
 - Progressive: valid UTF-8 (only the valid prefix is streamed; an incomplete tail is never sent) and a body that is not empty (an intercept waits for the first byte). Test: `legacy_engine_classify_failed_body_streams_only_the_valid_prefix`.
 - Whole body: the SHA-1 of the page against the etag and the template tag (CL-25). A failure gives no commit, and "the page is still shown" (CL-25).
 - A body error after the stream started ends the stream incomplete, then `load_url` (CL-33). Test: `legacy_engine_outcome_cut_stream_ends_incomplete_then_load_url`.
-- A streamed body has no deadline (FSM §5.1, `deadline_of`). DL-254 (security review F-3) adds a progress deadline: no new byte within `timeoutFirstByte` ends the stream with the CL-33 load; WP-09 S2 turns it on.
+- A streamed body has no deadline (FSM §5.1, `deadline_of`). DL-254 (security review F-3) adds a progress deadline: no new byte within `timeoutFirstByte` ends the stream with the CL-33 load; WP-09 S2 turns it on. Since WP-09 S1 T-08 the progress deadline is built (`Deadlines::progress_ms`); the old text "no deadline" was not exact: the total deadline applied.
 
 <Badge type="info" text="DESIGN" /> So the legacy protocol already shows bytes whose integrity check comes later. INV-01 keeps this behavior while the legacy module exists. This record does not change it.
 
@@ -98,7 +98,7 @@ Notes on the table:
 
 <Badge type="tip" text="FACT" /> iOS has no public API that streams an `https` main document (CAP-I-07). [ADR-003](/engineering/architecture/adr/ADR-003-ios-navigation) (Accepted, H-136): public pages and offline snapshots use `loadSimulatedRequest`, which takes one `Data` for the whole body; authenticated pages (IOS-P2) show the cached snapshot first through `loadSimulatedRequest`, then use a real navigation, where WebKit loads the page itself; only the own scheme streams, and never for a page of a site. So no option of this record gives a progressive RQP page on iOS. Only Android can gain.
 
-<Badge type="tip" text="FACT" /> The core gives no response fields for the RQP documents that iOS loads with `loadSimulatedRequest`: a fetched F of a public page, an offline snapshot, and the cached snapshot of the first IOS-P2 step (F-1, "What the RQP engine shows today"). So an adapter that follows ADR-003 rule 3 has no `Content-Security-Policy` field to give. This does not depend on a stream.
+<Badge type="tip" text="FACT" /> The core gives no response fields for the RQP documents that iOS loads with `loadSimulatedRequest`: a fetched F of a public page, an offline snapshot, and the cached snapshot of the first IOS-P2 step (F-1, "What the RQP engine shows today"). So an adapter that follows ADR-003 rule 3 has no `Content-Security-Policy` field to give. This does not depend on a stream. Fixed by T-08 (H-169).
 
 ### Evidence: the web SDK of the page
 
@@ -185,7 +185,7 @@ Notes:
    - **History.** The partial page has a history entry, and can have a back-forward cache entry. The reload must replace that entry, not add one. <Badge type="warning" text="RESEARCH" /> A public Android API that reloads in place of the entry of a partial page: NOT FOUND.
 
    This is a correctness cost for the site, not an attacker gain.
-9. <Badge type="tip" text="FACT" /> **Response fields (F-1).** A shown RQP F has no response fields today (`LoadDocument`, empty `fields`), so it has no `Content-Security-Policy` field; a normal load has it. This breaks INV-03 (acceleration never disables CSP) and rule 3 of the Accepted ADR-003. It applies to a buffered F too, so a stream does not make it worse and does not fix it. Options (b) to (d) depend on the fix of F-1: a stream must not widen a path that breaks an invariant.
+9. <Badge type="tip" text="FACT" /> **Response fields (F-1).** A shown RQP F has no response fields today (`LoadDocument`, empty `fields`), so it has no `Content-Security-Policy` field; a normal load has it. This breaks INV-03 (acceleration never disables CSP) and rule 3 of the Accepted ADR-003. It applies to a buffered F too, so a stream does not make it worse and does not fix it. Options (b) to (d) depend on the fix of F-1: a stream must not widen a path that breaks an invariant. Fixed by T-08 (H-169): the shown and stored RQP documents carry the filtered page fields.
 
 ## Options
 
@@ -278,7 +278,7 @@ For (a), [Streaming](/engineering/core/streaming) states the RQP rule. For (b), 
 ### Not decided by this record
 
 - The ABI of the byte channel: the status codes, the "no bytes yet" code, the sequence number (Q-A; ADR-009 items 3 and 7).
-- The fix of F-1: a shown or stored RQP document has no response fields (note 9). This is not an open question: today it breaks INV-03 and rule 3 of the Accepted ADR-003, with or without a stream. The human decided the fix on 2026-11-30 (H-169, task T-08 of WP-09 S1); options (b) to (d) depend on it.
+- The fix of F-1: a shown or stored RQP document has no response fields (note 9). This is not an open question: today it breaks INV-03 and rule 3 of the Accepted ADR-003, with or without a stream. The human decided the fix on 2026-11-30 (H-169, task T-08 of WP-09 S1); options (b) to (d) depend on it. T-08 built the fix (H-169).
 - Legacy behavior (INV-01) and the iOS load paths (ADR-003).
 
 Decided elsewhere (security review, 2026-11-30):

@@ -64,7 +64,7 @@ Notes:
 2. <Badge type="tip" text="FACT" /> D-07 and D-11 are not observable on the wire. They show as `profiles_same` or as equal `fields` in the `expected.json` files.
 3. <Badge type="tip" text="FACT" /> D-08: the runner compares data bodies as JSON values, so the key order and the escaping do not fail a case.
 4. <Badge type="tip" text="FACT" /> The four D-13 profile fixtures of Java and PHP (`TITLE-SEVERAL-DATA` and `TITLE-SEVERAL-FIRST`) carry `not_reproduced: "U-11"`. They expect the canonical title rule and keep the other behaviors of the profile (DL-069). The Node.js fixtures of these two IDs list D-09 only.
-5. <Badge type="tip" text="FACT" /> The U-13 fixtures `REDIRECT`, `PASS-NOT-FOUND` and `PASS-POST` (J, N, P) and `PASS-HEAD` (J, P) carry `not_reproduced: "U-13"`. They expect the C-01 pass-through (DL-082). `PASS-HEAD` has no Node.js fixture: Node.js passes a `HEAD` through, so `legacy-node` is in `profiles_same` of the canonical fixture.
+5. <Badge type="tip" text="FACT" /> The U-13 server profile fixtures `REDIRECT`, `PASS-NOT-FOUND` and `PASS-POST` (J, N, P) and `PASS-HEAD` (J, P) carry `not_reproduced: "U-13"`. They expect the C-01 pass-through (DL-082). `PASS-HEAD` has no Node.js fixture: Node.js passes a `HEAD` through, so `legacy-node` is in `profiles_same` of the canonical fixture.
 6. <Badge type="tip" text="FACT" /> D-14 and D-15 come from the live run of 2026-10-31 (traces S22, S23 and S24; [server trace report](/engineering/protocol/legacy-traces#_9-live-run-of-2026-10-31)). D-15 also shows in the older traces S03 and S04.
 7. <Badge type="tip" text="FACT" /> The client divergences (section 2) have no fixture. The client part of the fixtures is added before P3 (H-110).
 

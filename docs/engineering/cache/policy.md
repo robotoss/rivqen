@@ -146,6 +146,16 @@ Tests: `crates/rivqen-session/tests/rqp_record_commit.rs` (`rqp_record_commit_po
 
 <Badge type="tip" text="FACT" /> **Tests.** `crates/rivqen-cache/tests/policy_matrix.rs` runs every row of the policy matrix `fixtures/cache/policy/` (`lookup.json`, `failure.json`, `store.json`, `legacy.json`; the legacy rows only with the feature `legacy`). It builds the inputs with the parsers of §1.1. `policy_freshness.rs` and `policy_store.rs` check each boundary on both sides. `policy_prop.rs` checks that `no-store` never stores, that the use of an entry only gets stricter as time passes, that a larger `ttl_seconds` never gives a stricter result, and that no input panics.
 
+<Badge type="tip" text="FACT" /> **Types of these functions** (`crates/rivqen-cache/src/`).
+
+| Name in the code | Kind | What it does |
+|---|---|---|
+| `header::CacheControl` | Struct | The directives that the cache uses, as flags and numbers: `no_store`, `no_cache`, `private`, `valid_private` (H-150, DL-207), `public`, `must_revalidate`, `max_age`, `stale_while_revalidate`, `stale_if_error` and `invalid_freshness` (the stale reading of RFC 9111 §4.2.1). `parse_cache_control` gives it |
+| `policy::StoreInput` | Struct | The inputs of `store_decision`: `status`, `request` and `response` (`&CacheControl`), `vary`, `credentials`, `set_cookie`, `authenticated_cache` and `protocol` |
+| `policy::StoreDecision` | Enum | `Store`, or `Skip(SkipReason)`. An entry of the key is removed after a `Skip`, except for `SkipReason::TransientStatus` |
+| `header::CacheOffline` (feature `legacy`) | Enum | The value of `cache-offline`: `True`, `False` (also an absent field or any other value, CL-15, D-30), `Store`, `Http`. `parse_cache_offline` gives it |
+| `policy::legacy::LegacyCacheOutcome` (feature `legacy`) | Struct | The result of `legacy_cache_outcome`: `commit` (bool), `remove_entry` (bool), `disable_key_ms` (`Option<u64>`) |
+
 ## 3. Sensitive content
 
 1. The app can mark routes as **sensitive**. Sensitive routes never show stale content without a visible stale state.
@@ -173,6 +183,18 @@ Tests: `crates/rivqen-session/tests/rqp_record_commit.rs` (`rqp_record_commit_po
 1. Identical requests in the same partition share one network request.
 2. Revalidation of one key runs once at a time.
 3. Prefetch never runs on metered networks when data saver is on.
+
+<Badge type="tip" text="FACT" /> Rule 1 is `rivqen_cache::inflight::InFlight` (`crates/rivqen-cache/src/inflight.rs`). The table keeps the requests in flight by request partition and key.
+
+| Name in the code | What it does |
+|---|---|
+| `InFlight::join(partition, key, request)` | Adds a request. Gives `Join::Leader` when no request of that partition and key is in flight (this request goes to the network). Gives `Join::Follower(leader)` otherwise (wait for the result of the leader) |
+| `InFlight::finish(partition, key)` | The leader ended. Removes the key and gives its followers in the order of their joins |
+| `InFlight::cancel_partition(partition)` | Removes every key of a request partition (R-CACHE-04) and gives all its requests, the leader of each key first. The caller cancels them |
+
+## 6. Quota and eviction
+
+<Badge type="tip" text="FACT" /> The trigger "Quota exceeded" of section 4 uses `rivqen_cache::quota::plan_eviction`. Its input is a list of `quota::EntryUsage`: `partition`, `key`, `size_bytes` and `last_used_at` of each stored entry. The order of eviction is in [Storage and memory](/engineering/cache/storage#_4-memory-management). Source: `crates/rivqen-cache/src/quota.rs`.
 
 ## Related
 

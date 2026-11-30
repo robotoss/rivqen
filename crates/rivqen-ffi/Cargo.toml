@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: The Rivqen Authors
+[package]
+name = "rivqen-ffi"
+description = "Rivqen FFI layer: the handle table, the C ABI byte channel and the control plane for Kotlin and Swift (ADR-002, ADR-009)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rivqen-model.workspace = true
+rivqen-stream.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+# Not the workspace lints: this is the one crate with `unsafe` (DL-143, DL-242).
+# The same list as [workspace.lints] of the root manifest, with `unsafe_code` at
+# deny (the modules of `src/abi/` allow it) and the lints for unsafe blocks.
+# tools/rust-core/check-unsafe.sh checks the rules of DL-242.
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+let_underscore_must_use = "deny"
+let_underscore_future = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+indexing_slicing = "deny"
+arithmetic_side_effects = "deny"
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+print_stdout = "deny"
+print_stderr = "deny"

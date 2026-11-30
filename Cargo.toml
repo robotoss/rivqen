@@ -48,6 +48,8 @@ idna_adapter = "=1.0.0"
 rivqen-cache = { path = "crates/rivqen-cache", default-features = false }
 rivqen-core = { path = "crates/rivqen-core" }
 rivqen-diff = { path = "crates/rivqen-diff", default-features = false }
+# The FFI layer (WP-09). The one crate with `unsafe` (DL-143, DL-242).
+rivqen-ffi = { path = "crates/rivqen-ffi" }
 # No default features: a crate that needs SHA-1 enables `legacy` (DL-164).
 rivqen-integrity = { path = "crates/rivqen-integrity", default-features = false }
 rivqen-model = { path = "crates/rivqen-model" }
@@ -57,6 +59,7 @@ rivqen-proto-legacy = { path = "crates/rivqen-proto-legacy" }
 # No default features: a crate that needs the legacy session enables `legacy` (DL-222).
 rivqen-session = { path = "crates/rivqen-session", default-features = false }
 rivqen-store = { path = "crates/rivqen-store" }
+rivqen-stream = { path = "crates/rivqen-stream" }
 rivqen-template = { path = "crates/rivqen-template", default-features = false }
 rivqen-testkit = { path = "crates/rivqen-testkit" }
 rivqen-url = { path = "crates/rivqen-url" }

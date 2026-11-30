@@ -411,6 +411,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rivqen-ffi"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "rivqen-model",
+ "rivqen-stream",
+]
+
+[[package]]
 name = "rivqen-integrity"
 version = "0.1.0"
 dependencies = [
@@ -485,6 +494,14 @@ dependencies = [
  "rivqen-testkit",
  "rusqlite",
  "zeroize",
+]
+
+[[package]]
+name = "rivqen-stream"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "rivqen-model",
 ]
 
 [[package]]

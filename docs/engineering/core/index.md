@@ -28,16 +28,16 @@ The Rust core is the single implementation of Rivqen's logic for Android and iOS
 | `rivqen-cache` | Cache keys, partitions, policy (RFC 9111 + legacy), snapshots, transactions, quotas | `integrity`, `model`, `proto` | `SonicCacheInterceptor`, `SonicDataHelper` |
 | `rivqen-store` | <Badge type="tip" text="FACT" /> Reference storage driver (WP-07 S2): sealed entry files and SQLite metadata, atomic commit, recovery, encryption at rest with a key port (H-146, H-147, H-151; ADR-004, ADR-011). Not a core crate: it does I/O and is outside the graph of section 3 (DL-180) | `cache`, `integrity`, `model`, `proto`; external `chacha20poly1305`, `rusqlite`, `zeroize` | `SonicFileUtils`, `SonicDataHelper` |
 | `rivqen-url` | <Badge type="tip" text="FACT" /> URL parser (WP-08, H-156, DL-218): the canonical URL of the cache key and the URL U of the delta binding, on the crate `url` with ASCII hosts only and no host label `xn--` (DL-225). The only crate with that dependency | external `url`, `idna_adapter` only | — |
-| `rivqen-stream` | <Badge type="info" text="PLANNED" /> (not in `crates/`) Bounded chunk buffers, backpressure, split of cached prefix + network rest | planned | `SonicSessionStream` |
+| `rivqen-stream` | <Badge type="tip" text="FACT" /> WP-09 S1 contract: the crate exists with the value types `StreamLimits`, `ReadOutcome` and `StreamState` and a stub of `DocumentStream`; the stream calls come with task T-01 ([WP-09 S1](/engineering/plan/sprints/WP-09-S1)). <Badge type="info" text="DESIGN" /> Bounded document stream, pull model, backpressure (ADR-009) | `model` | `SonicSessionStream` |
 | `rivqen-integrity` | SHA-1 (legacy compatibility only), SHA-256 (RQP), revision identifiers | external `base64`, `sha2`; `sha1` (feature `legacy`) | SHA-1 helpers |
 | `rivqen-model` | Identifiers, secret-safe wrappers, the error catalog, safe error context, resource limits, the clock contract (DL-143) | — | — |
-| `rivqen-ffi` | <Badge type="info" text="PLANNED" /> (not in `crates/`) Stable, minimal ABI for Kotlin and Swift; handle lifetimes | planned (`core`) | — |
+| `rivqen-ffi` | <Badge type="tip" text="FACT" /> WP-09 S1 contract: the crate exists with `handle::Handle`; the handle table (T-02) and the C ABI byte channel (T-06) come in S1, the control plane in S2. The one crate with `unsafe` code, under the rules of DL-242 (`tools/rust-core/check-unsafe.sh`). Outside the graph of section 3 | `model`, `stream` | — (new) |
 | `rivqen-telemetry` | <Badge type="info" text="PLANNED" /> (not in `crates/`) Typed metrics and spans with privacy redaction | planned | Statistics callbacks |
 | `rivqen-testkit` | Fixtures loader, fake clock, fake transport, property-test generators | `cache`, `integrity`, `model`, `proto`, `url`; `session`, `proto-legacy`, `template` (feature `legacy`); external `serde_json` | — |
 
 ## 3. Dependency graph
 
-The graph shows the normal compile-time dependencies from the `Cargo.toml` files (<Badge type="tip" text="FACT" />). `rivqen-store` and `rivqen-testkit` are outside it. `rivqen-stream` and `rivqen-telemetry` are planned and have no node. Dashed arrows are optional (feature `legacy`) or planned. Arrows point from a crate to the crates it uses. There are no cycles.
+The graph shows the normal compile-time dependencies from the `Cargo.toml` files (<Badge type="tip" text="FACT" />). `rivqen-store`, `rivqen-testkit` and `rivqen-ffi` are outside it. `rivqen-stream` has no node until a session uses it (WP-09 S2); `rivqen-telemetry` is planned and has no node. Dashed arrows are optional (feature `legacy`) or planned. Arrows point from a crate to the crates it uses. There are no cycles.
 
 ```mermaid
 flowchart TD

@@ -871,7 +871,7 @@ The session of `rivqen-session` (feature `legacy`) gets the deadlines and the fo
 | Name in the code | Kind | What it does | Source |
 |---|---|---|---|
 | `request::LegacyRequest` | Struct | The input of one legacy request (CL-09): `accept_diff`, `entry` (validators of the visible entry) and `cookie`. `request_fields` builds the request fields from it | `request.rs` |
-| `response::etag_field_name` | Function | The name of the etag field (CL-14): the first non-empty `sonic-etag-key` value, else `etag`. NOT FOUND: a function `request::etag_field`; this function is in `response.rs` | `response.rs` |
+| `response::etag_field_name` | Function | The name of the etag field (CL-14): the first non-empty `sonic-etag-key` value, else `etag`. | `response.rs` |
 | `response::is_html_response` | Function | True for exactly one `Content-Type` line with the media type `text/html` (CL-14, DL-125) | `response.rs` |
 | `body::DataBody` | Struct | A data body that passed the read rules. `data()` gives the blocks; `into_data()` moves them out | `body.rs` |
 | `body::BodyMember` | Enum (`non_exhaustive`) | A member of the data body that has a value of another type than a string (`HtmlSha1`, `TemplateTag`, `Diff`) | `body.rs` |

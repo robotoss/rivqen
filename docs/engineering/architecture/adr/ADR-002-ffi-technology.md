@@ -103,7 +103,7 @@ Cost of the recommendation: two mechanisms to maintain and review, and JNA in th
 
 ## Decision
 
-<Badge type="info" text="DESIGN" /> **Accepted (H-135, human, 2026-11-09): option 3, the hybrid, with the copy budget.** UniFFI carries the control plane; a narrow C ABI byte channel (JNI on Android, a C header in Swift) carries document bytes in both directions; each document byte is copied at most once per direction across the boundary, visible in `ffi_copy_bytes`. WP-09 verifies it on a device and in the direction into the core.
+<Badge type="info" text="DESIGN" /> **Accepted (H-135, human, 2026-11-09): option 3, the hybrid, with the copy budget.** UniFFI carries the control plane; a narrow C ABI byte channel (JNI on Android, a C header in Swift) carries document bytes in both directions; each document byte is copied at most once per direction across the boundary, visible in `ffi_copy_bytes`. WP-09 verifies it on a device and in the direction into the core. The device part of the check is replaced by a quiet run on the lab emulator and the simulator (H-165, human, 2026-11-30); device numbers are a benchmark item of WP-19.
 
 ## Consequences
 
@@ -138,7 +138,7 @@ Cost of the recommendation: two mechanisms to maintain and review, and JNA in th
 
 <Badge type="danger" text="GATE" /> WP-09 checks the decision before it builds on it:
 
-1. Run the benchmark of CONTRACT §10 on a mid-range Android device and an iPhone (H-129), in both directions (Rust to foreign, foreign to Rust), 1 MiB in 16 KiB and 64 KiB chunks.
+1. Run the benchmark of CONTRACT §10 on the lab emulator and the simulator with a quiet host (load average below 5; H-165, human, 2026-11-30: this replaces the device run of the first text; absolute numbers on devices are a benchmark item of WP-19), in both directions (Rust to foreign, foreign to Rust), 1 MiB in 16 KiB and 64 KiB chunks.
 2. Count the copies per byte for each direction. They must meet the copy budget.
 3. Run the tests of [FFI boundary](/engineering/core/ffi) §5 on the chosen mechanism: use after close, panic guard, leak check, cancel races, fuzz.
 

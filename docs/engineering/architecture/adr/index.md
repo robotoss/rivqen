@@ -80,7 +80,7 @@ An **ADR** records one important decision: the context, the options, the decisio
 
 ## ADR-002: FFI technology {#adr-002}
 
-**Status: Accepted** (human, 2026-11-09, H-135). File: [ADR-002](/engineering/architecture/adr/ADR-002-ffi-technology). Recommendation: UniFFI for the control plane and a narrow C ABI byte channel for document bytes. Measured (indicative, H-129): UniFFI takes 21 to 108 times the time of the C ABI and copies each byte 3 or 4 times, against once. Verification: WP-09 on a device, both directions.
+**Status: Accepted** (human, 2026-11-09, H-135). File: [ADR-002](/engineering/architecture/adr/ADR-002-ffi-technology). Recommendation: UniFFI for the control plane and a narrow C ABI byte channel for document bytes. Measured (indicative, H-129): UniFFI takes 21 to 108 times the time of the C ABI and copies each byte 3 or 4 times, against once. Verification: WP-09 on a device, both directions. The device part of the check is replaced by a quiet run on the lab emulator and the simulator (H-165, human, 2026-11-30); device numbers are a benchmark item of WP-19.
 
 ## ADR-003: iOS navigation strategy {#adr-003}
 

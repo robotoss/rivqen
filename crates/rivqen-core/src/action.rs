@@ -208,7 +208,9 @@ pub struct LookupSpec {
 pub struct Document {
     /// The status (`200`).
     pub status: u16,
-    /// The page fields (legacy CL-21); empty for RQP.
+    /// The page fields: legacy CL-21; for RQP the filtered page fields of
+    /// the document (`rivqen_session::rqp::fields`: CL-21 without
+    /// `Content-Type`, H-169), the same lines that its cache entry stores.
     pub fields: Vec<FieldLine>,
     /// The document bytes (a leading UTF-8 byte order mark stays).
     pub body: PageBytes,

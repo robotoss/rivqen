@@ -36,7 +36,26 @@
 //!   the snapshot values in `Validators::rqp`, the policy (below), and the
 //!   response time as the store time and the last use.
 //! - `SnapshotBody`: the original document O as the page, no template, no
-//!   data block, the page fields.
+//!   data block, the page fields of [`entry_fields`] (H-169).
+//!
+//! # The page fields (H-169)
+//!
+//! The record takes the page fields from the freshness inputs
+//! ([`entry_fields`]), so the caller cannot store other fields than the web
+//! view gets:
+//!
+//! - [`Freshness::Response`] (F): [`fields::page_fields`] of the response
+//!   fields (the filter of legacy CL-21 without `Content-Type`).
+//! - [`Freshness::Patched`] (P): the page fields of the base entry S. The
+//!   delta response is about the delta (RQP-01), not about the page.
+//! - [`Freshness::NotModified`] (S after a `304`):
+//!   [`fields::merge_page_fields`] of the stored page fields of S and the
+//!   fields of the `304`: each name of the `304` replaces the stored lines
+//!   of that name (RFC 9111 section 4.3.4, as legacy CL-17).
+//!
+//! A stored `Content-Security-Policy` with a nonce goes again with every
+//! later show of the entry, as in an HTTP cache: the nonce of a stored page
+//! does not change until a new F or a `304` with a new field replaces it.
 //!
 //! # The policy of a commit
 //!
@@ -64,8 +83,8 @@
 //!   field line, else the stored `Expires` of S; `Date` and `Age` of the
 //!   `304` (with the rule of [`rivqen_cache::policy::from_response_fields`]);
 //!   the request time and the response time of the `304`. The entry keeps
-//!   its page, its page fields, its `Vary` entries and its snapshot values:
-//!   a `304` has no content.
+//!   its page, its `Vary` entries and its snapshot values (a `304` has no
+//!   content); its page fields are updated by name (above).
 //!
 //! # Fail closed
 //!
@@ -92,6 +111,9 @@
 //!   in the target partition (a `304` never moves S), not under the key of
 //!   the basis, another host, a precondition other than the version of S,
 //!   or a page or snapshot values other than the ones of the snapshot;
+//! - the page fields ([`entry_fields`]) are over the head gate
+//!   ([`fields::within_head_limits`]: 64 KiB for one line, 256 KiB for all
+//!   lines; only the merge of a `304` can pass it);
 //! - the full document has `Vary: *`;
 //! - for [`Freshness::Patched`] and [`Freshness::NotModified`], the `Vary`
 //!   of the delta or of the `304` is `*` or names a field, other than the
@@ -104,9 +126,10 @@
 //! A read runs one markup analysis of the stored page with the limits of
 //! the caller (`split_rqp`: linear, bounded by `max_document_bytes`), one
 //! digest for each stored `Vary` entry (linear in the request fields, after
-//! one sort of them) and copies the page once. A commit copies the page, the page fields and the
-//! snapshot values once and parses U once (at most 8 192 bytes,
-//! `rivqen_url::MAX_URL_BYTES`).
+//! one sort of them) and copies the page once. A commit copies the page and
+//! the snapshot values once, filters the page fields once (`O(n log n)` in
+//! the lines; at most 256 KiB are stored) and parses U once (at most 8 192
+//! bytes, `rivqen_url::MAX_URL_BYTES`).
 //!
 //! `Debug` of the types of this module writes no URL, field value, digest
 //! or page byte: only versions, counts and lengths.
@@ -127,6 +150,7 @@ use rivqen_template::limits::TemplateLimits;
 use rivqen_template::rqp::{RqpDocument, split_rqp};
 use rivqen_url::ParsedUrl;
 
+use super::fields;
 use super::types::{NewSnapshot, StoredRqp};
 use crate::vary;
 pub use crate::vary::{RequestValues, VaryKey};
@@ -294,13 +318,11 @@ impl core::fmt::Debug for Freshness<'_> {
 }
 
 /// The transaction that stores `snapshot` under the key of `basis`: a
-/// replace with the original document, the page fields, the snapshot values
-/// in `Validators::rqp`, the policy of `freshness` and the `Vary` entries
-/// (module documentation): of the full document fields with `values` and
-/// `key` ([`Freshness::Response`]), or of the base entry S
-/// ([`Freshness::Patched`], [`Freshness::NotModified`]). For
-/// [`Freshness::NotModified`] the page fields are the stored page fields of
-/// S, and `page_fields` is not read.
+/// replace with the original document, the page fields of [`entry_fields`],
+/// the snapshot values in `Validators::rqp`, the policy of `freshness` and
+/// the `Vary` entries (module documentation): of the full document fields
+/// with `values` and `key` ([`Freshness::Response`]), or of the base entry
+/// S ([`Freshness::Patched`], [`Freshness::NotModified`]).
 ///
 /// `None` (no transaction) when the target of `basis` is neither the
 /// request partition nor `public` (DL-233 L-2): the navigation never writes
@@ -313,7 +335,6 @@ pub fn commit(
     basis: &WriteBasis,
     snapshot: &NewSnapshot,
     host: &str,
-    page_fields: &[FieldLine],
     freshness: Freshness<'_>,
     values: &RequestValues<'_>,
     key: &VaryKey,
@@ -325,6 +346,9 @@ pub fn commit(
         return remove(basis);
     }
     let Some(vary) = vary_of(freshness, values, key) else {
+        return remove(basis);
+    };
+    let Some(fields) = entry_fields(freshness) else {
         return remove(basis);
     };
     let policy = policy_of(freshness, &snapshot.meta);
@@ -343,10 +367,6 @@ pub fn commit(
         stored_at: policy.response_time,
         last_used_at: policy.response_time,
     };
-    let fields = match freshness {
-        Freshness::NotModified { base, .. } => base.body.fields.clone(),
-        Freshness::Response { .. } | Freshness::Patched { .. } => page_fields.to_vec(),
-    };
     let body = SnapshotBody {
         page: PageBytes::new(snapshot.original.clone()),
         template: None,
@@ -360,6 +380,22 @@ pub fn commit(
         },
         pre: basis.preconditions(),
     })
+}
+
+/// The page fields of a write with `freshness` (module documentation, "The
+/// page fields"; H-169), or `None` when they are over the head gate
+/// ([`fields::within_head_limits`]). The engine gives the web view the same
+/// fields with the shown document, also when the decision writes nothing.
+#[must_use]
+pub fn entry_fields(freshness: Freshness<'_>) -> Option<Vec<FieldLine>> {
+    let page = match freshness {
+        Freshness::Response { fields, .. } => fields::page_fields(fields),
+        Freshness::Patched { base, .. } => fields::page_fields(&base.body.fields),
+        Freshness::NotModified { base, fields, .. } => {
+            fields::merge_page_fields(&base.body.fields, fields)
+        }
+    };
+    fields::within_head_limits(&page).then_some(page)
 }
 
 /// The transaction that removes the entry of `basis`, or `None` when the

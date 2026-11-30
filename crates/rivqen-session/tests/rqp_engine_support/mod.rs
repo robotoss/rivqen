@@ -52,6 +52,7 @@ pub fn engine_config(navigation: RqpConfig) -> RqpEngineConfig {
         deadlines: Deadlines {
             head_ms: HEAD_MS,
             total_ms: TOTAL_MS,
+            progress_ms: TOTAL_MS,
         },
     }
 }
@@ -127,7 +128,6 @@ pub fn entry_of(s: &StoredRqp, fields: &[FieldLine]) -> StoredEntry {
         &basis,
         &snapshot,
         "shop.example.com",
-        &[],
         freshness,
         &values,
         &vary_key(),
@@ -260,7 +260,7 @@ pub fn writes(effects: &[RqpEffect]) -> Vec<&CacheTransaction> {
 /// The document of the one `Show` effect, if any.
 pub fn shown(effects: &[RqpEffect]) -> Option<&[u8]> {
     effects.iter().find_map(|e| match e {
-        RqpEffect::Show { document } => Some(document.as_slice()),
+        RqpEffect::Show { document, .. } => Some(document.as_slice()),
         _ => None,
     })
 }

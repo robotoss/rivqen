@@ -4,10 +4,12 @@
 //! The refresh of the stored snapshot S after a `304` that confirmed it
 //! (WP-08 S4 T-01; DL-233 CR-1; RFC 9111 section 4.3.4):
 //! `record::commit` with `Freshness::NotModified`. The entry keeps its
-//! page, its page fields, its `Vary` entries and its snapshot values; its
+//! page, its `Vary` entries and its snapshot values; its page fields are
+//! updated by name with the page fields of the `304` (WP-09 S1, H-169); its
 //! policy takes `Date`, `Age` and the times of the `304`, and its
 //! `Cache-Control` and `Expires` when the `304` has these fields. A base
-//! that is not the entry of the basis gives the removal (fail closed).
+//! that is not the entry of the basis, or page fields over the head gate,
+//! give the removal (fail closed).
 
 #![allow(
     clippy::unwrap_used,
@@ -154,7 +156,6 @@ fn base_in(partition: Partition, fields: &[FieldLine]) -> StoredEntry {
         &basis_for(partition, Expect::Absent),
         &snapshot_in(partition),
         HOST,
-        &[line("content-type", "text/html; charset=utf-8")],
         Freshness::Response {
             fields: &response,
             request_time: UnixTime(NOW.0 - 101),
@@ -187,7 +188,6 @@ fn refresh(
         basis,
         snapshot,
         HOST,
-        &[line("x-not-read", "1")],
         Freshness::NotModified {
             base,
             fields,
@@ -208,7 +208,7 @@ fn rqp_record_refresh_keeps_the_content_the_vary_entries_and_the_values() {
     assert_eq!(pre, basis().preconditions());
     assert_eq!(pre.writer, Writer::request(me(), Epoch(4)));
     let (meta, body) = replaced(txn);
-    assert_eq!(body, base.body, "the page and the page fields of S");
+    assert_eq!(body, base.body, "the page; the 304 has no page field");
     assert_eq!(meta.vary, base.meta.vary);
     assert_eq!(meta.validators, base.meta.validators);
     assert_eq!(meta.key, base.meta.key);
@@ -398,7 +398,6 @@ fn rqp_record_refresh_removes_for_a_vary_that_s_does_not_check() {
         &basis(),
         &snapshot(),
         HOST,
-        &[],
         Freshness::NotModified {
             base: &base,
             fields: &[],
@@ -417,6 +416,65 @@ fn rqp_record_refresh_gives_no_transaction_for_another_scoped_target() {
     let other = PartitionId::from_bytes([2; 32]);
     let basis = basis_for(Partition::Scoped(other), Expect::Version(VERSION));
     assert!(refresh(&basis, &snapshot(), &base, &[]).is_none());
+}
+
+#[test]
+fn rqp_record_refresh_updates_the_page_fields_by_name() {
+    let base = base(&[
+        line("cache-control", "max-age=60"),
+        line("Content-Security-Policy", "script-src 'nonce-b2xk'"),
+        line("Referrer-Policy", "no-referrer"),
+    ]);
+    assert_eq!(base.body.fields.len(), 2, "the page fields of S");
+    let fields = [
+        line("ETag", "\"x\""),
+        line("Content-Security-Policy", "script-src 'nonce-bmV3'"),
+        line("Content-Type", "text/plain"),
+        line("Permissions-Policy", "camera=()"),
+    ];
+    let txn = refresh(&basis(), &snapshot(), &base, &fields);
+    let (_, body) = replaced(txn);
+    let want = vec![
+        line("content-security-policy", "script-src 'nonce-bmV3'"),
+        line("permissions-policy", "camera=()"),
+        line("referrer-policy", "no-referrer"),
+    ];
+    assert_eq!(body.fields, want);
+    let freshness = Freshness::NotModified {
+        base: &base,
+        fields: &fields,
+        request_time: NOW,
+        response_time: NOW,
+    };
+    assert_eq!(record::entry_fields(freshness), Some(want));
+}
+
+#[test]
+fn rqp_record_refresh_removes_when_the_merged_fields_are_over_the_head_gate() {
+    // 4 stored lines of 60 000 bytes pass the 256 KiB gate; a `304` that
+    // adds a fifth name of 30 000 bytes does not: the record cannot keep
+    // S with these fields (fail closed).
+    let big = "v".repeat(60_000);
+    let lines: Vec<FieldLine> = ["x-a", "x-b", "x-c", "x-d"]
+        .iter()
+        .map(|n| line(n, &big))
+        .collect();
+    let base = base(&lines);
+    assert_eq!(base.body.fields.len(), 4);
+    let over = [line("x-e", &"w".repeat(30_000))];
+    let freshness = Freshness::NotModified {
+        base: &base,
+        fields: &over,
+        request_time: NOW,
+        response_time: NOW,
+    };
+    assert_eq!(record::entry_fields(freshness), None);
+    let txn = refresh(&basis(), &snapshot(), &base, &over);
+    assert!(is_removal(txn.as_ref(), &basis()), "{txn:?}");
+    // The same size under another name that S has: a replace.
+    let same = [line("x-a", &"w".repeat(30_000))];
+    let (_, body) = replaced(refresh(&basis(), &snapshot(), &base, &same));
+    assert_eq!(body.fields.len(), 4);
 }
 
 #[test]
@@ -465,7 +523,6 @@ proptest! {
             &basis(),
             &snapshot(),
             HOST,
-            &[],
             Freshness::NotModified {
                 base: &base,
                 fields: &fields,

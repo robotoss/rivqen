@@ -6,7 +6,6 @@
 
 use rivqen_cache::partition::readable;
 use rivqen_model::ids::PartitionId;
-use rivqen_model::limits::Limit;
 use rivqen_url::{ParsedUrl, Scheme};
 
 use super::super::types::{Build, RqpConfig, StoredRqp};
@@ -46,11 +45,9 @@ pub(super) fn same_key(url: &ParsedUrl, snapshot: &StoredRqp) -> bool {
 /// `maxHeaderBytes` for one line and for all lines. The adapter checks the
 /// head with its configured values first (`ResponseView::fields`); the
 /// configuration of the navigation has no head limit, so this gate bounds
-/// every field read of the core even when an adapter does not.
+/// every field read of the core even when an adapter does not. The same
+/// gate bounds the page fields of a shown or stored document
+/// (`rqp::fields::within_head_limits`, H-169).
 pub(super) fn head_limits() -> (usize, usize) {
-    let to_usize = |limit: Limit| usize::try_from(limit.range().max()).unwrap_or(usize::MAX);
-    (
-        to_usize(Limit::MaxHeaderBytes),
-        to_usize(Limit::MaxHeadersTotalBytes),
-    )
+    super::super::fields::head_limits()
 }

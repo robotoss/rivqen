@@ -127,6 +127,7 @@ fn config_of(inputs: &ClientInputs) -> RqpEngineConfig {
         deadlines: Deadlines {
             head_ms: 1_000,
             total_ms: 5_000,
+            progress_ms: 5_000,
         },
     }
 }
@@ -182,7 +183,6 @@ fn stored_s(inputs: &ClientInputs, url: &ParsedUrl) -> Result<Option<StoredEntry
         &basis,
         &snapshot,
         url.host(),
-        &[],
         freshness,
         &values,
         &vary_key(),
@@ -329,7 +329,7 @@ fn run(inputs: &ClientInputs, url: ParsedUrl) -> Result<Run, String> {
     });
     let result = last.map(|(result, _)| result);
     let document = effects.iter().find_map(|e| match e {
-        RqpEffect::Show { document } => Some(document.clone()),
+        RqpEffect::Show { document, .. } => Some(document.clone()),
         _ => None,
     });
     let delivery = if effects

@@ -20,9 +20,12 @@
 //!
 //! The engine gives the web view a complete document as UTF-8 bytes
 //! ([`RqpEffect::Show`]): the full document F, the patched snapshot P or the
-//! stored snapshot S after a `304`. A normal page (no RQP for this
-//! navigation) is [`RqpEffect::LoadUrl`]: the web view loads the URL itself.
-//! The engine buffers the body up to the document limit; streaming is
+//! stored snapshot S after a `304`, each with its page fields (H-169,
+//! [`super::fields`]): F the filtered fields of its response, P the fields
+//! of S, S its stored fields updated by name with the `304`. The cache
+//! entry stores the same fields. A normal page (no RQP for this navigation)
+//! is [`RqpEffect::LoadUrl`]: the web view loads the URL itself. The engine
+//! buffers the body up to the F limit of H-158 (DL-253); streaming is
 //! WP-09. The bridge patch to a page that already shows S is not in S4.
 //!
 //! # Deadlines (FSM-05)
@@ -49,7 +52,11 @@
 //!   parses to the U of the request and of the session and the response
 //!   did not come through a redirect (DL-238 M-1); else `LoadUrl`, and the
 //!   web view follows the redirect itself. The result does not change.
-//! - A failure (transport, deadline, the document limit, the lookup
+//! - The page fields of a shown document over the head gate (only the merge
+//!   of a `304` can be; `rqp::fields::within_head_limits`): `LoadUrl` in
+//!   place of `Show`, and the write of the decision is the removal of S
+//!   (H-169, fail closed). The result does not change.
+//! - A failure (transport, deadline, the F limit, the lookup
 //!   deadline): `LoadUrl`,
 //!   `Result` with the code, `Closed`. A stop (a partition change, a later
 //!   lookup with other epochs, DL-229 (a), or [`RqpEngine::stop`]):
@@ -69,8 +76,10 @@
 //! once. A session holds its URL, its platform fields, S (at most the size
 //! that the store gives) and the metadata of its stored entry (the page of
 //! S once, DL-238 L-3), the head of its current exchange and its body, at
-//! most `max_document_bytes` (the check is before the copy, with checked
-//! arithmetic). At most two exchanges per session. The document of `Show`
+//! most `TemplateLimits::max_full_bytes` of the navigation limits (the F
+//! limit of H-158, DL-253; the check is before the copy, with checked
+//! arithmetic). The page fields of a `Show` are at most the head gate (64
+//! KiB for one line, 256 KiB for all lines). At most two exchanges per session. The document of `Show`
 //! moves out of the session (the body of F, P of the decision, the page of
 //! S): no copy. The refresh after a `304` copies the page of S once into
 //! its `NewSnapshot` (`record::commit` copies it once more into the
@@ -106,8 +115,12 @@ pub struct RqpEngineConfig {
     /// The configuration of the navigation (allowlist, build, `public`,
     /// consent, limits).
     pub navigation: RqpConfig,
-    /// The largest body that the engine buffers (`maxDocumentBytes`); a
-    /// larger body ends the navigation with a web view load.
+    /// `maxDocumentBytes` as the facade configures it. Not read by the
+    /// engine since DL-253: the engine buffers a body up to the F limit of
+    /// H-158, `navigation.limits.template().max_full_bytes()` (the same
+    /// `maxDocumentBytes`, capped at the M-01 input limit, plus the largest
+    /// manifest element); a larger body ends the navigation with a web view
+    /// load and `DOCUMENT_TOO_LARGE`.
     pub max_document_bytes: usize,
     /// The largest number of open sessions (`maxActiveSessions`); an open
     /// over it gives a web view load and no session.
@@ -304,10 +317,16 @@ pub enum RqpEffect {
     Send(RqpRequest),
     /// Give this complete document to the web view as `text/html` with the
     /// encoding `utf-8` and the URL of the session as its base URL (H-66,
-    /// DL-040).
+    /// DL-040), with the response fields `fields` (H-169).
     Show {
         /// The document bytes (a leading UTF-8 byte order mark stays).
         document: Vec<u8>,
+        /// The page fields of the document (`rqp::fields`: the filter of
+        /// legacy CL-21 without `Content-Type`, names in lower case, in a
+        /// stable order by name): of the response of F, of S for P, of S
+        /// updated by name with the `304` for S. The cache entry of the
+        /// decision stores the same lines (`record::entry_fields`).
+        fields: Vec<FieldLine>,
     },
     /// The web view loads the URL of the session itself (a normal load,
     /// FSM-06).
@@ -347,9 +366,10 @@ impl fmt::Debug for RqpEffect {
                 .field("public", public)
                 .finish(),
             Self::Send(request) => f.debug_tuple("Send").field(request).finish(),
-            Self::Show { document } => f
+            Self::Show { document, fields } => f
                 .debug_struct("Show")
                 .field("len", &document.len())
+                .field("fields", &fields.len())
                 .finish(),
             Self::LoadUrl => f.write_str("LoadUrl"),
             Self::Cache(_) => f.write_str("Cache(..)"),

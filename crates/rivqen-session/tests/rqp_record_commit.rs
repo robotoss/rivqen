@@ -64,19 +64,10 @@ fn commit(
     basis: &WriteBasis,
     snapshot: &NewSnapshot,
     host: &str,
-    page_fields: &[FieldLine],
     freshness: Freshness<'_>,
 ) -> CacheTransaction {
-    record::commit(
-        basis,
-        snapshot,
-        host,
-        page_fields,
-        freshness,
-        &NO_VALUES,
-        &vary_key(),
-    )
-    .expect("a target that the navigation may write")
+    record::commit(basis, snapshot, host, freshness, &NO_VALUES, &vary_key())
+        .expect("a target that the navigation may write")
 }
 
 /// [`record::remove`] for a basis whose target the navigation may write.
@@ -144,11 +135,13 @@ fn public_policy() -> Policy {
     }
 }
 
-/// Page fields in the form of CL-21, as the session commits them.
+/// The page fields that a commit of the response fields of
+/// `rqp_record_commit_is_a_replace_of_the_snapshot` stores (H-169: the
+/// filter of CL-21 without `Content-Type`, lower case, sorted by name).
 fn page_fields() -> Vec<FieldLine> {
     vec![
         line("content-security-policy", "default-src 'self'"),
-        line("content-type", "text/html; charset=utf-8"),
+        line("referrer-policy", "no-referrer"),
     ]
 }
 
@@ -197,7 +190,6 @@ fn policy_of(snapshot: &NewSnapshot, freshness: Freshness<'_>) -> EntryPolicy {
         &basis_for(target, Expect::Any),
         &snapshot,
         HOST,
-        &[],
         freshness,
     ));
     meta.policy
@@ -205,13 +197,7 @@ fn policy_of(snapshot: &NewSnapshot, freshness: Freshness<'_>) -> EntryPolicy {
 
 /// A stored base entry S with `policy`.
 fn base_entry(policy: EntryPolicy) -> StoredEntry {
-    let txn = commit(
-        &basis(Expect::Any),
-        &snapshot(),
-        HOST,
-        &page_fields(),
-        response(&[]),
-    );
+    let txn = commit(&basis(Expect::Any), &snapshot(), HOST, response(&[]));
     let (mut meta, body) = replaced(txn);
     meta.policy = policy;
     StoredEntry {
@@ -292,8 +278,14 @@ fn rqp_record_key_keeps_every_query_parameter() {
 fn rqp_record_commit_is_a_replace_of_the_snapshot() {
     let snapshot = snapshot();
     let basis = basis(Expect::Version(EntryVersion(3)));
-    let fields = [line("cache-control", "max-age=60")];
-    let txn = commit(&basis, &snapshot, HOST, &page_fields(), response(&fields));
+    let fields = [
+        line("cache-control", "max-age=60"),
+        line("Referrer-Policy", "no-referrer"),
+        line("Content-Type", "text/html; charset=utf-8"),
+        line("Content-Security-Policy", "default-src 'self'"),
+        line("Set-Cookie", "a=1"),
+    ];
+    let txn = commit(&basis, &snapshot, HOST, response(&fields));
     assert_eq!(txn.pre, basis.preconditions());
     let (meta, body) = replaced(txn);
     assert_eq!(meta.key, basis.key);
@@ -315,6 +307,26 @@ fn rqp_record_commit_is_a_replace_of_the_snapshot() {
     assert_eq!(body.template, None);
     assert_eq!(body.data, Vec::new());
     assert_eq!(body.fields, page_fields());
+}
+
+#[test]
+fn rqp_record_commit_entry_fields_are_the_stored_page_fields() {
+    // H-169: the record takes the page fields from the freshness inputs,
+    // and `entry_fields` gives the same lines (the engine shows them).
+    let fields = [
+        line("Content-Type", "text/html; charset=utf-8"),
+        line("Content-Security-Policy", "default-src 'self'"),
+        line("Set-Cookie", "a=1"),
+        line("Connection", "x-hop"),
+        line("x-hop", "1"),
+    ];
+    let freshness = response(&fields);
+    let (_, body) = replaced(commit(&basis(Expect::Absent), &snapshot(), HOST, freshness));
+    assert_eq!(
+        body.fields,
+        [line("content-security-policy", "default-src 'self'")]
+    );
+    assert_eq!(record::entry_fields(freshness), Some(body.fields));
 }
 
 #[test]
@@ -388,7 +400,7 @@ fn rqp_record_commit_policy_takes_the_manifest_members() {
 fn rqp_record_commit_into_public_with_mode_public() {
     let snapshot = snapshot_with(Partition::Public, Some(public_policy()), None);
     let basis = basis_for(Partition::Public, Expect::Absent);
-    let txn = commit(&basis, &snapshot, HOST, &[], response(&[]));
+    let txn = commit(&basis, &snapshot, HOST, response(&[]));
     assert_eq!(txn.pre, basis.preconditions());
     let (meta, _) = replaced(txn);
     assert_eq!(meta.partition, Partition::Public);
@@ -404,7 +416,7 @@ fn rqp_record_commit_fails_closed_into_a_removal() {
     // The snapshot is in another partition than the target.
     let public_snapshot = snapshot_with(Partition::Public, Some(public_policy()), None);
     let mismatch = basis(Expect::Any);
-    let txn = commit(&mismatch, &public_snapshot, HOST, &[], response(&[]));
+    let txn = commit(&mismatch, &public_snapshot, HOST, response(&[]));
     assert_eq!(txn.op, removal(&mismatch));
     assert_eq!(txn.pre, mismatch.preconditions());
 
@@ -421,7 +433,7 @@ fn rqp_record_commit_fails_closed_into_a_removal() {
         let snapshot = snapshot_with(Partition::Public, policy, None);
         let basis = basis_for(Partition::Public, Expect::Any);
         assert_eq!(
-            commit(&basis, &snapshot, HOST, &[], response(&[])).op,
+            commit(&basis, &snapshot, HOST, response(&[])).op,
             removal(&basis)
         );
     }
@@ -434,13 +446,13 @@ fn rqp_record_commit_fails_closed_into_a_removal() {
         .to_owned();
     let basis = basis(Expect::Any);
     assert_eq!(
-        commit(&basis, &other_url, HOST, &[], response(&[])).op,
+        commit(&basis, &other_url, HOST, response(&[])).op,
         removal(&basis)
     );
     let mut wrong_key = basis;
     wrong_key.key = entry_key(Partition::Public, &url(URL));
     assert_eq!(
-        commit(&wrong_key, &snapshot(), HOST, &[], response(&[])).op,
+        commit(&wrong_key, &snapshot(), HOST, response(&[])).op,
         removal(&wrong_key)
     );
 
@@ -449,7 +461,7 @@ fn rqp_record_commit_fails_closed_into_a_removal() {
         let mut bad = snapshot();
         bad.url = text.to_owned();
         assert_eq!(
-            commit(&basis, &bad, HOST, &[], response(&[])).op,
+            commit(&basis, &bad, HOST, response(&[])).op,
             removal(&basis),
             "{text:?}"
         );
@@ -462,13 +474,7 @@ fn rqp_record_commit_accepts_u_with_the_same_canonical_url() {
     // of the request URL.
     let mut snapshot = snapshot();
     snapshot.url = "https://SHOP.example:443/catalog?id=7#top".to_owned();
-    let (meta, _) = replaced(commit(
-        &basis(Expect::Any),
-        &snapshot,
-        HOST,
-        &[],
-        response(&[]),
-    ));
+    let (meta, _) = replaced(commit(&basis(Expect::Any), &snapshot, HOST, response(&[])));
     assert_eq!(meta.key, basis(Expect::Any).key);
 }
 
@@ -482,15 +488,7 @@ fn rqp_record_commit_gives_no_transaction_for_another_scoped_target() {
     let theirs = snapshot_with(other, None, None);
     let base = base_entry(base_policy());
     let call = |snapshot: &NewSnapshot, host: &str, freshness: Freshness<'_>| {
-        record::commit(
-            &basis,
-            snapshot,
-            host,
-            &[],
-            freshness,
-            &NO_VALUES,
-            &vary_key(),
-        )
+        record::commit(&basis, snapshot, host, freshness, &NO_VALUES, &vary_key())
     };
     assert_eq!(call(&theirs, HOST, response(&[])), None);
     assert_eq!(
@@ -515,7 +513,6 @@ fn rqp_record_commit_gives_no_transaction_for_another_scoped_target() {
                 &basis,
                 &snapshot,
                 HOST,
-                &[],
                 response(&[]),
                 &NO_VALUES,
                 &vary_key()
@@ -543,7 +540,7 @@ fn rqp_record_commit_removes_when_host_is_not_the_host_of_u() {
         "",
         "https://shop.example",
     ] {
-        let txn = commit(&basis, &snapshot(), host, &[], response(&[]));
+        let txn = commit(&basis, &snapshot(), host, response(&[]));
         assert_eq!(
             txn.op,
             TxnOp::Remove {
@@ -556,7 +553,7 @@ fn rqp_record_commit_removes_when_host_is_not_the_host_of_u() {
     // U with an upper-case host and a port gives the lower-case host.
     let mut upper = snapshot();
     upper.url = "https://SHOP.example:443/catalog?id=7#top".to_owned();
-    let (meta, _) = replaced(commit(&basis, &upper, HOST, &[], response(&[])));
+    let (meta, _) = replaced(commit(&basis, &upper, HOST, response(&[])));
     assert_eq!(meta.host, HOST);
 }
 
@@ -590,9 +587,9 @@ fn rqp_record_commit_host_of_u_without_scheme_and_port() {
         };
         let mut snapshot = snapshot();
         snapshot.url = parsed.binding_url().to_owned();
-        let (meta, _) = replaced(commit(&basis, &snapshot, host, &[], response(&[])));
+        let (meta, _) = replaced(commit(&basis, &snapshot, host, response(&[])));
         assert_eq!(meta.host, host, "{text}");
-        let txn = commit(&basis, &snapshot, other, &[], response(&[]));
+        let txn = commit(&basis, &snapshot, other, response(&[]));
         assert!(matches!(txn.op, TxnOp::Remove { .. }), "{text} {other}");
     }
 }
@@ -613,16 +610,15 @@ fn rqp_record_commit_removes_when_the_kind_or_the_base_differs() {
     let base = base_entry(base_policy());
     // A patched snapshot with the freshness of a full document, and a full
     // document with the freshness of a patched snapshot.
-    let txn = commit(&mine, &from_delta(snapshot()), HOST, &[], response(&[]));
+    let txn = commit(&mine, &from_delta(snapshot()), HOST, response(&[]));
     assert_eq!(txn.op, removal(&mine));
-    let txn = commit(&mine, &snapshot(), HOST, &[], patched(&base, &[], NOW, NOW));
+    let txn = commit(&mine, &snapshot(), HOST, patched(&base, &[], NOW, NOW));
     assert_eq!(txn.op, removal(&mine));
     // The base as it is: a replace.
     let txn = commit(
         &mine,
         &from_delta(snapshot()),
         HOST,
-        &[],
         patched(&base, &[], NOW, NOW),
     );
     assert!(matches!(txn.op, TxnOp::Replace { .. }));
@@ -655,7 +651,6 @@ fn rqp_record_commit_removes_when_the_kind_or_the_base_differs() {
             &mine,
             &from_delta(snapshot()),
             HOST,
-            &[],
             patched(&edited, &[], NOW, NOW),
         );
         assert_eq!(txn.op, removal(&mine), "{name}");
@@ -670,7 +665,6 @@ fn rqp_record_commit_removes_when_the_kind_or_the_base_differs() {
         &mine,
         &from_delta(snapshot()),
         HOST,
-        &[],
         patched(&public_base, &[], NOW, NOW),
     );
     assert!(matches!(txn.op, TxnOp::Replace { .. }));
@@ -686,7 +680,6 @@ fn rqp_record_commit_removes_when_the_kind_or_the_base_differs() {
         &public,
         &public_snapshot,
         HOST,
-        &[],
         patched(&base, &[], NOW, NOW),
     );
     assert_eq!(txn.op, removal(&public));
@@ -694,7 +687,6 @@ fn rqp_record_commit_removes_when_the_kind_or_the_base_differs() {
         &public,
         &public_snapshot,
         HOST,
-        &[],
         patched(&public_base, &[], NOW, NOW),
     );
     assert!(matches!(txn.op, TxnOp::Replace { .. }));
@@ -771,7 +763,13 @@ fn rqp_record_freshness_test_dates_parse_back() {
 
 #[test]
 fn rqp_record_freshness_patched_keeps_the_directives_and_expires_of_s() {
-    let base = base_entry(base_policy());
+    let mut base = base_entry(base_policy());
+    // H-169: P takes the page fields of S (filtered again: a stored line
+    // that never goes to the web view is dropped), not of the delta.
+    base.body.fields = vec![
+        line("content-security-policy", "default-src 'self'"),
+        line("set-cookie", "old=1"),
+    ];
     let snapshot = snapshot_with(
         Partition::Scoped(me()),
         Some(Policy {
@@ -795,10 +793,13 @@ fn rqp_record_freshness_patched_keeps_the_directives_and_expires_of_s() {
         &basis(Expect::Version(base.version)),
         &from_delta(snapshot),
         HOST,
-        &page_fields(),
         patched(&base, &fields, NOW.plus(100), NOW.plus(101)),
     );
-    let (meta, _) = replaced(txn);
+    let (meta, body) = replaced(txn);
+    assert_eq!(
+        body.fields,
+        [line("content-security-policy", "default-src 'self'")]
+    );
     let p = meta.policy;
     let s = base_policy();
     // Kept as stored.
@@ -1097,19 +1098,17 @@ fn rqp_record_writes_name_the_request_partition() {
         let snapshot = snapshot_with(target, Some(public_policy()), None);
         let base = base_entry(base_policy());
         for txn in [
-            commit(&basis, &snapshot, HOST, &[], response(&[])),
+            commit(&basis, &snapshot, HOST, response(&[])),
             commit(
                 &basis,
                 &from_delta(snapshot.clone()),
                 HOST,
-                &[],
                 patched(&base, &[], NOW, NOW),
             ),
             commit(
                 &basis,
                 &snapshot_with(target, None, None),
                 HOST,
-                &[],
                 response(&[]),
             ),
             remove(&basis),
@@ -1169,7 +1168,7 @@ fn rqp_record_writes_into_public_are_refused_after_a_revoke_of_the_request_parti
     let snapshot = snapshot_with(Partition::Public, Some(public_policy()), None);
     assert_eq!(
         store
-            .apply(commit(&basis, &snapshot, HOST, &[], response(&[])))
+            .apply(commit(&basis, &snapshot, HOST, response(&[])))
             .unwrap(),
         TxnOutcome::Refused(Refused::PartitionRevoked)
     );
@@ -1184,7 +1183,7 @@ fn rqp_record_writes_are_refused_after_a_site_clear_or_a_changed_entry() {
     let mut store = store();
     let basis = basis_of(&mut store, Partition::Scoped(me()), Expect::Absent);
     let first = store
-        .apply(commit(&basis, &snapshot(), HOST, &[], response(&[])))
+        .apply(commit(&basis, &snapshot(), HOST, response(&[])))
         .unwrap();
     assert!(
         matches!(first, TxnOutcome::Applied { version: Some(_) }),
@@ -1193,7 +1192,7 @@ fn rqp_record_writes_are_refused_after_a_site_clear_or_a_changed_entry() {
     // The same basis again: the entry is no longer absent.
     assert_eq!(
         store
-            .apply(commit(&basis, &snapshot(), HOST, &[], response(&[])))
+            .apply(commit(&basis, &snapshot(), HOST, response(&[])))
             .unwrap(),
         TxnOutcome::Refused(Refused::Entry)
     );

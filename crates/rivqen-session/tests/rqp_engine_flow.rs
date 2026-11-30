@@ -23,13 +23,16 @@ use rivqen_cache::key::Partition;
 use rivqen_cache::partition::Credentials;
 use rivqen_cache::policy::Expires;
 use rivqen_cache::txn::{Expect, TxnOp};
+use rivqen_diff::rqp::PatchLimits;
 use rivqen_model::error::ErrorCode;
 use rivqen_model::time::{Instant, UnixTime};
 use rivqen_session::common::{ExchangeId, TransportError};
 use rivqen_session::rqp::engine::{RqpEffect, RqpEngine, RqpInput, RqpResponseHead};
+use rivqen_session::rqp::fields::{merge_page_fields, page_fields};
 use rivqen_session::rqp::navigation::plan_request;
 use rivqen_session::rqp::record::{RequestValues, entry_key, stored_snapshot};
 use rivqen_session::rqp::types::{Build, RqpOutcome};
+use rivqen_template::limits::TemplateLimits;
 use rqp_engine_support::{
     HEAD_MS, PUBLIC_EPOCH, REQUEST_EPOCH, SITE_EPOCH, TOTAL_MS, VERSION, WALL, apply,
     assert_lookup_opened, assert_request_writer, at, chunk, end, engine_config, entry_of, head,
@@ -515,21 +518,45 @@ fn rqp_engine_response_bytes_before_the_head_and_a_second_head_give_no_effect() 
     assert_eq!(shown(&effects), Some(body.as_slice()));
 }
 
+/// The engine configuration whose template limits have the document limit
+/// `max_document_bytes` (the F limit is that plus 65 593 bytes, H-158).
+fn with_document_limit(max_document_bytes: usize) -> rivqen_session::rqp::engine::RqpEngineConfig {
+    let mut navigation = config();
+    let t = *navigation.limits.template();
+    navigation.limits = PatchLimits::new(
+        navigation.limits.max_patch_bytes(),
+        TemplateLimits::new(
+            max_document_bytes,
+            t.max_blocks(),
+            t.max_block_bytes(),
+            t.max_name_bytes(),
+            t.max_open_elements(),
+        ),
+    );
+    engine_config(navigation)
+}
+
 #[test]
-fn rqp_engine_response_body_over_the_document_limit_loads_normally() {
-    let body = body(STORED);
-    for (limit, fits) in [(body.len(), true), (body.len() - 1, false)] {
-        let mut config = engine_config(config());
-        config.max_document_bytes = limit;
-        let mut engine = RqpEngine::new(config);
+fn rqp_engine_response_body_over_the_f_limit_loads_normally() {
+    // DL-253: the engine buffers up to `max_full_bytes`; at the limit the
+    // chunk gives no effect, one byte over ends the session at once.
+    let config = with_document_limit(1_024);
+    let limit = config.navigation.limits.template().max_full_bytes();
+    assert_eq!(limit, 1_024 + 65_593);
+    for (len, fits) in [(limit, true), (limit + 1, false)] {
+        let mut engine = RqpEngine::new(config.clone());
         let (id, _) = engine.open(at(0), open_with(URL, Some(nonce())));
         engine.handle(at(0), id, lookup(None, None));
-        let effects = respond(&mut engine, id, 1, 0, 200, &fields(STORED), &body);
+        engine.handle(at(1), id, head(0, 200, &fields(STORED)));
+        // Two chunks: the check is on the sum, before the copy.
+        let first = engine.handle(at(1), id, chunk(0, &vec![b'a'; len - 1]));
+        assert_eq!(first, [], "under the limit");
+        let effects = engine.handle(at(1), id, chunk(0, b"a"));
         if fits {
-            closed_with(&effects, RqpOutcome::Stored, None);
+            assert_eq!(effects, [], "at the limit the session buffers");
         } else {
             assert_eq!(
-                effects[1..],
+                effects,
                 [
                     RqpEffect::LoadUrl,
                     RqpEffect::Result {
@@ -540,9 +567,23 @@ fn rqp_engine_response_body_over_the_document_limit_loads_normally() {
                     RqpEffect::Closed,
                 ]
             );
-            assert_eq!(writes(&effects).len(), 0);
         }
     }
+}
+
+#[test]
+fn rqp_engine_response_body_over_max_document_bytes_is_still_buffered() {
+    // DL-253: `RqpEngineConfig::max_document_bytes` is not the buffer
+    // limit: a valid F longer than it is stored and shown.
+    let body = body(STORED);
+    let mut config = engine_config(config());
+    config.max_document_bytes = body.len() - 1;
+    let mut engine = RqpEngine::new(config);
+    let (id, _) = engine.open(at(0), open_with(URL, Some(nonce())));
+    engine.handle(at(0), id, lookup(None, None));
+    let effects = respond(&mut engine, id, 1, 0, 200, &fields(STORED), &body);
+    closed_with(&effects, RqpOutcome::Stored, None);
+    assert_eq!(shown(&effects), Some(body.as_slice()));
 }
 
 #[test]
@@ -729,7 +770,16 @@ fn rqp_engine_cache_full_document_commit() {
     let entry = apply(txn, VERSION).expect("a replace");
     assert_eq!(entry.meta.policy.request_time, WALL, "the send time");
     assert_eq!(entry.meta.policy.response_time, UnixTime(WALL.0 + 2));
-    assert!(entry.body.fields.is_empty(), "no response field is stored");
+    // H-169: the page fields of the response (CL-21 without
+    // `Content-Type`), the same lines that `Show` gives.
+    assert_eq!(entry.body.fields, page_fields(&fields(STORED)));
+    assert!(!entry.body.fields.iter().any(|l| l.is("content-type")));
+    let Some(RqpEffect::Show { fields: shown, .. }) =
+        effects.iter().find(|e| matches!(e, RqpEffect::Show { .. }))
+    else {
+        panic!("{effects:?}");
+    };
+    assert_eq!(*shown, entry.body.fields);
     let read = stored_snapshot(
         &entry,
         Partition::Scoped(P),
@@ -838,7 +888,14 @@ fn rqp_engine_cache_304_refreshes_s() {
     assert_request_writer(txn, Partition::Scoped(P));
     assert_eq!(txn.pre.entry, Expect::Version(VERSION));
     let entry = apply(txn, VERSION).expect("a replace");
-    assert_eq!(entry.body, base.body, "the content stays");
+    assert_eq!(entry.body.page, base.body.page, "the content stays");
+    assert_eq!(entry.body.template, base.body.template);
+    assert_eq!(entry.body.data, base.body.data);
+    // H-169: the page fields of the `304` update the stored ones by name.
+    assert_eq!(
+        entry.body.fields,
+        merge_page_fields(&base.body.fields, &confirm)
+    );
     assert_eq!(entry.meta.validators, base.meta.validators);
     assert_eq!(entry.meta.vary, base.meta.vary);
     let policy = entry.meta.policy;

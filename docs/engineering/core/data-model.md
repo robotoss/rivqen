@@ -228,7 +228,7 @@ New actions and payloads:
 |---|---|
 | `SendHttpRequest(RequestSpec)` | `request` (the id of the answers), the protocol field lines, `fallback` (the one RQP fallback load). The request goes to the URL of the session |
 | `CacheLookup(LookupSpec)` | The key of the request partition and, for RQP with the setting on, the `public` key (DL-039) |
-| `LoadDocument(Document)` | `status`, the page fields (legacy CL-21; empty for RQP), the document bytes as `PageBytes`; the adapter gives them as `text/html`, `utf-8` (H-66) |
+| `LoadDocument(Document)` | `status`, the page fields, the document bytes as `PageBytes`; the adapter gives them as `text/html`, `utf-8` (H-66). The page fields: legacy CL-21; RQP (WP-09 S1, H-169) the filter of CL-21 without `Content-Type`, the same lines that the cache entry stores ([session state machine §6.3](/engineering/core/session-fsm#_6-3-contract-readings)) |
 | `LoadNormally(LoadUrl)` | `url`: the URL of the navigation as the adapter gave it |
 | `EmitMetric(Metric)` | `code`: the catalog code for the per-origin kill switch |
 | `Result(NavigationResult)` | `outcome`, `error`, `legacy` (the source and final codes) |

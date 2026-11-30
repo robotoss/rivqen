@@ -15,11 +15,16 @@
 //!   decision with `Protocol::Rqp` (H-150, DL-199, DL-207) and the request
 //!   precondition (DL-220). Lane L2.
 //!
+//! - [`fields`]: the page fields of a shown or stored RQP document: the
+//!   filter of legacy CL-21 without `Content-Type`, the update by name of a
+//!   `304` and the bound of the head gate (WP-09 S1, H-169).
+//!
 //! - [`engine`]: the event loop of an RQP session around these functions:
 //!   the lookup, the request, the response, the fallback load, the delivery
 //!   to the web view, the cache write and the deadlines (WP-08 S4). Lane L1.
 
 pub mod engine;
+pub mod fields;
 pub mod navigation;
 pub mod record;
 pub mod types;

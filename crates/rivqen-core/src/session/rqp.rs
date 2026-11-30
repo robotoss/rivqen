@@ -128,9 +128,11 @@ fn map(out: &mut Out<'_>, effects: Vec<RqpEffect>) {
                 // No request id: the session cannot get its answers.
                 None => out.defect(),
             },
-            RqpEffect::Show { document } => out.push(Action::LoadDocument(Document {
+            // H-169: the page fields of the session (the filter of CL-21
+            // without `Content-Type`), the same lines that the entry stores.
+            RqpEffect::Show { document, fields } => out.push(Action::LoadDocument(Document {
                 status: DOCUMENT_STATUS,
-                fields: Vec::new(),
+                fields,
                 body: PageBytes::new(document),
             })),
             RqpEffect::LoadUrl => out.load_normally(),

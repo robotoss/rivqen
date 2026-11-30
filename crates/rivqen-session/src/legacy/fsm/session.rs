@@ -18,7 +18,12 @@
 //! A network wait has a deadline from the send of its request
 //! (`LegacyConfig::deadlines`): the head of the current request by
 //! `send + head_ms`, and the body of a buffered response (a page or a data
-//! body that an outcome or a stream still reads) by `send + total_ms`. At
+//! body that an outcome or a stream still reads) by `send + total_ms`. A
+//! body that streams to the web view (an open stream) also has a progress
+//! deadline (DL-254): the head or the last body byte that the buffer took,
+//! plus `progress_ms` (`timeoutFirstByte`); the earlier of the two counts.
+//! A stream that starts after such a gap gets a timer that already passed,
+//! so the next `Tick` ends it. At
 //! the end of each input the session gives [`Effect::ScheduleTimer`] for
 //! the earliest deadline when it is not the one already scheduled; with no
 //! wait it gives no timer. A [`Input::Tick`] at or after the deadline of a
@@ -410,7 +415,9 @@ impl Session {
                 status,
                 fields,
             } => self.on_head(env, exchange, status, fields, out),
-            Input::BodyChunk { exchange, bytes } => self.on_chunk(exchange, &bytes, out),
+            Input::BodyChunk { exchange, bytes } => {
+                self.on_chunk(env.now.mono, exchange, &bytes, out);
+            }
             Input::BodyEnd { exchange } => self.on_end(env, exchange, out),
             Input::TransportFailed { exchange, error } => {
                 self.on_failed(exchange, error, out);
@@ -448,7 +455,9 @@ impl Session {
 
     /// The deadline of the network wait of `exchange`, if it has one: the
     /// head of the request of the current generation, or the end of a
-    /// buffered body (an outcome or a stream reads it).
+    /// buffered body (an outcome or a stream reads it). A body with an open
+    /// stream also has the progress deadline of DL-254: the last progress
+    /// (`Exchange::progress_at`) plus `progress_ms`; the earlier one counts.
     fn deadline_of(&self, deadlines: Deadlines, exchange: &Exchange) -> Option<Instant> {
         if exchange.has_ended() {
             return None;
@@ -458,7 +467,14 @@ impl Session {
             Some(_) if exchange.is_buffered() => deadlines.total_ms,
             _ => return None,
         };
-        Some(Instant(exchange.sent_at.0.saturating_add(ms)))
+        let end = Instant(exchange.sent_at.0.saturating_add(ms));
+        // Only a body that has its head has a stream (an intercept waits
+        // for the first body byte), so `progress_at` is set from the head.
+        if exchange.streams.is_empty() {
+            return Some(end);
+        }
+        let progress = Instant(exchange.progress_at.0.saturating_add(deadlines.progress_ms));
+        Some(end.min(progress))
     }
 
     /// The timer of the earliest deadline, when it is not the one already
@@ -708,14 +724,16 @@ impl Session {
             fields,
             time: env.now.wall,
         });
+        exchange.progress_at = env.now.mono;
         if let Some(kind) = kind {
             self.kind = Some(kind);
             self.on_kind(env, id, kind, out);
         }
     }
 
-    /// A body chunk.
-    fn on_chunk(&mut self, id: ExchangeId, bytes: &[u8], out: &mut Vec<Effect>) {
+    /// A body chunk at the monotonic time `now`. A chunk that the buffer
+    /// takes with at least one byte is progress (DL-254).
+    fn on_chunk(&mut self, now: Instant, id: ExchangeId, bytes: &[u8], out: &mut Vec<Effect>) {
         let fresh = self.is_fresh(id);
         let Some(exchange) = self.exchange_mut(id) else {
             return;
@@ -726,6 +744,9 @@ impl Session {
         match exchange.push(bytes) {
             super::exchange::Push::Ignored => {}
             super::exchange::Push::Stored => {
+                if !bytes.is_empty() {
+                    exchange.progress_at = now;
+                }
                 exchange.forward(out);
                 if self.doc_reads(id) && !self.waiting.is_empty() {
                     self.resolve_waiting(out);

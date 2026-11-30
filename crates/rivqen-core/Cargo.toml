@@ -13,6 +13,23 @@ publish.workspace = true
 # The cache types of the actions and events (WP-07 S1, T-07).
 rivqen-cache.workspace = true
 rivqen-model.workspace = true
+# The sessions behind the facade (WP-08 S4, H-161).
+rivqen-proto.workspace = true
+rivqen-session.workspace = true
+rivqen-template.workspace = true
+rivqen-url.workspace = true
+# The data body limits of the legacy session (feature `legacy` only).
+rivqen-proto-legacy = { workspace = true, optional = true }
+
+[features]
+default = ["legacy"]
+# The legacy session (DL-222). WP-23 removes it.
+legacy = [
+    "dep:rivqen-proto-legacy",
+    "rivqen-session/legacy",
+    "rivqen-cache/legacy",
+    "rivqen-template/legacy",
+]
 
 [dev-dependencies]
 proptest.workspace = true

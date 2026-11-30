@@ -124,7 +124,7 @@ The template of a split is never longer than the input, so `split_v1` has no out
 - `split_rqp`: arbitrary bytes.
 - `patch_content`: arbitrary block content.
 
-<Badge type="info" text="DESIGN" /> Acceptance: each target runs 1 h without a crash, one target at a time (H-144). `fuzz_diff_v1` is in WP-08 (DL-160).
+<Badge type="info" text="DESIGN" /> Acceptance: each target runs 1 h without a crash, one target at a time (H-144). The fuzz target `diff_v1` (crate `rivqen-diff`, WP-08 S1) is on the [diff engine](/engineering/core/diff-engine) page; it ran 1 h at the WP-08 close (DL-160).
 
 ## 6. RQP markup analysis
 
@@ -199,6 +199,25 @@ The template of a split is never longer than the input, so `split_v1` has no out
 
 <Badge type="info" text="DESIGN" /> Two copies of the markup analysis exist until the candidate retires. A change of the markup rules changes both copies. The fixture test and `diff.mjs` find a drift of either copy (WP-06 S1, risk R-2).
 
+### 6.3 Public names of the RQP module
+
+<Badge type="tip" text="FACT" /> Source: `crates/rivqen-template/src/rqp/` and `limits.rs`.
+
+| Name in the code | Kind | What it is |
+|---|---|---|
+| `rqp::MarkupCode` | enum, `#[non_exhaustive]` | The code of a `MarkupError`. `as_str()` gives the wire name, shown in the table below. It is not an `ErrorCode`: only `Limit` has a catalog code (`RQP_MARKUP_LIMIT`, [errors](/engineering/core/errors)). The caller maps the other codes to `MANIFEST_INVALID` (full document) or `PATCH_CONTENT_REJECTED` (after a patch) |
+| `rqp::patch::RenderRqpError` | enum, `#[non_exhaustive]` | Why `render_rqp` gives no document. `TooLarge` is `PATCH_TOO_LARGE`; `BadReplacement` (no such block, blocks not in increasing order, a range outside the original) is `PATCH_INVALID`. `reason()` gives a static text |
+| `rqp::scan::Tag::name_span()`, `Attribute::name_span()` | method | The byte span of the raw name |
+| `rqp::scan::Attribute::value_span()` | method | The byte span of the raw value; `None` when the attribute has no value |
+| `rqp::scan::Tag::self_closing()` | method | True when the tag ends with `/>` |
+| `rqp::scan::Tag::in_foreign_region()` | method | True when the tag is in an `svg` or `math` region (M-05 item 4). The region root itself is in HTML context |
+| `rqp::locate::ManifestLocation::manifest_text(full)` | method | The manifest text M inside `full`; `None` when `full` is not the document of this location ([section 7](#_7-full-document)) |
+| `limits::MANIFEST_START_TAG_BYTES` | constant | 48: the length of `<script type="application/rivqen-manifest+json">` (manifest and patch §1.7) |
+| `limits::MANIFEST_END_TAG_BYTES` | constant | 9: the length of `</script>` |
+| `rqp::json::MAX_DEPTH`, `rqp::json::is_json_text(bytes)` | constant, function | Not public: the module `json` is private (`mod json;` in `rqp/mod.rs`). They give the JSON text check of M-25: one JSON text of RFC 8259 §2 with at most 64 open arrays and objects. The check runs inside `split_rqp`; no caller reads these two names |
+
+`MarkupCode` wire names (`as_str()`): `Encoding` is `RQP_MARKUP_ENCODING`, `Limit` is `RQP_MARKUP_LIMIT`, `InvalidId` is `RQP_MARKUP_INVALID_ID`, `ForbiddenElement` is `RQP_MARKUP_FORBIDDEN_ELEMENT`, `Duplicate` is `RQP_MARKUP_DUPLICATE`, `Nested` is `RQP_MARKUP_NESTED`, `Structure` is `RQP_MARKUP_STRUCTURE`, `BadJson` is `RQP_MARKUP_BAD_JSON`, `Reserved` is `RQP_MARKUP_RESERVED`.
+
 ## 7. Full document
 
 <Badge type="tip" text="FACT" /> The client checks of a full RQP document F are in the modules `rivqen_template::rqp::locate` and `rivqen_template::rqp::full` (WP-06 S2 T-01, H-142). They are new code from [manifest and patch](/engineering/protocol/manifest-patch) §1.7 and §1.8 (DL-173). Every error has the code `MANIFEST_INVALID`.
@@ -208,6 +227,8 @@ The template of a split is never longer than the input, so `split_v1` has no out
 | `insertion_point(document, limits)` | A document | The insertion point P of the walk "Document head" (§1.7): the byte after the `>` of the head start tag, the `<` of an implied-head start tag, or `None`. `MarkupError` when the scan stops |
 | `locate_manifest(full, limits)` | F | `ManifestLocation`: the element range, the range of the manifest text M, and O (F without the element), or `LocateError` |
 | `read_full_document(full, origin, path, limits)` | F, the origin and the path of the final URL | `FullDocument`: O, the markup analysis of O and the checked manifest, or `FullDocumentError` |
+
+<Badge type="tip" text="FACT" /> **Size limits (H-158).** `TemplateLimits::max_original_bytes()` is the smaller of `max_document_bytes` and M-01 (5 MiB). `max_full_bytes()` is that value plus `MAX_MANIFEST_ELEMENT_BYTES` (65 593: 48 + 65 536 + 9). `locate_manifest` scans F with `scan_bounded` and the F limit. Order: a text over the O limit without the manifest media type gives M-01 before the scan; F over the F limit gives M-01 before any token; F without the element over the O limit gives M-01. The byte search only chooses the limit. A start tag longer than the server form with an O at the limit is rejected by size. `split_rqp(O)` keeps M-01. Tests: `rqp_full_size`.
 
 <Badge type="tip" text="FACT" /> `read_full_document` does the checks in this order. The first failed check is the error.
 

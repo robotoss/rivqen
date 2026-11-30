@@ -21,7 +21,8 @@
 //   5. every rule of a fixture exists in legacy wire section 10; every rule is covered once
 //      the catalog is complete
 //   6-12. the client part (README "Generator checks of the client part"; src/client-fixture.mjs):
-//      client expected.json and functions/*.json current, client traces, OVERRIDE_NOT_NEEDED,
+//      client expected.json, canonical client exchanges.json (DL-216) and functions/*.json
+//      current, client traces, OVERRIDE_NOT_NEEDED,
 //      OVERRIDE_MISSING, CL rules and rows, stored runs used, function evidence; the coverage of
 //      check 10 and check 11 are problems only when CLIENT_FLOOR is above 0
 // Exit codes: 0 all current (or written), 1 a stale, missing or extra file or a failed
@@ -45,7 +46,7 @@ export const CATALOG_SIZE = 59;
  * client run (check 11) are problems; at 0 they are notes. 104: the client
  * fixtures of WP-01 S2 T-06 (82), T-04c (4) and T-09 (18, the rules of DL-123 to DL-131).
  */
-export const CLIENT_FLOOR = 104;
+export const CLIENT_FLOOR = 106;
 
 const GENERATED = 'expected.json';
 const TRACE_SERVERS = ['java', 'node', 'php'];

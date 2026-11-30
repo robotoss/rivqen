@@ -67,7 +67,7 @@ Flash storage uses wear leveling. Overwriting a file does not guarantee that old
 | Critical pressure | `TRIM_MEMORY_RUNNING_CRITICAL` / `COMPLETE` | Memory warning while backgrounded | Clear L1; cancel background sessions |
 | Process kill | Process death | Jetsam | Nothing to do; L2 is consistent by design |
 
-<Badge type="tip" text="FACT" /> `rivqen_cache::memory::L1Cache` keeps its values within a byte budget: `get` marks a value as the most recently used, and `insert` evicts the least recently used values until the new one fits. A value larger than the budget gives `OverBudget`; an older value of the same key is removed, and no other value changes. On `Moderate` pressure it evicts the least recently used values until at most half of the budget (rounded down) is in use; on `Critical` it clears. `rivqen_cache::quota::plan_eviction` names the L2 entries to remove for a new entry: the least recently used entries of the partition of the writer first, then of the other partitions, in the order of last use and then of the key. `rivqen_cache::inflight::InFlight` gives one leader for each request partition and key (R-CACHE-07); it never uses `public` as a key, so two profiles never share one network request (DL-202). The signals of the platforms and the wiring to sessions are WP-08, WP-10 and WP-11.
+<Badge type="tip" text="FACT" /> `rivqen_cache::memory::L1Cache` keeps its values within a byte budget: `get` marks a value as the most recently used, and `insert` evicts the least recently used values until the new one fits. A value larger than the budget gives `OverBudget`; an older value of the same key is removed, and no other value changes. On `Moderate` pressure it evicts the least recently used values until at most half of the budget (rounded down) is in use; on `Critical` it clears. Its methods are `used_bytes` (the bytes in use, never over the budget), `budget_bytes`, `remove_partition` (removes every value of a partition, R-CACHE-04) and `on_pressure(level)` (the rule above). `rivqen_cache::quota::plan_eviction` names the L2 entries to remove for a new entry: the least recently used entries of the partition of the writer first, then of the other partitions, in the order of last use and then of the key. `rivqen_cache::inflight::InFlight` (methods: [stampede control](/engineering/cache/policy#_5-stampede-control)) gives one leader for each request partition and key (R-CACHE-07); it never uses `public` as a key, so two profiles never share one network request (DL-202). The signals of the platforms and the wiring to sessions are WP-08, WP-10 and WP-11.
 
 ## 5. Library candidates
 
@@ -82,6 +82,92 @@ Flash storage uses wear leveling. Overwriting a file does not guarantee that old
 | Allocator | System allocator | Do not replace the global allocator inside an SDK |
 
 Measure `allocated_bytes`, `peak_live_bytes`, `ffi_copy_bytes`, `retained_cache_bytes`, allocations per page, RSS/PSS and cleanup time. The goal is less memory **without** loss of correctness, not the largest number of libraries.
+
+## 6. Driver contract
+
+<Badge type="tip" text="FACT" /> The core talks to a store only through the trait `rivqen_cache::driver::StorageDriver` (`crates/rivqen-cache/src/driver.rs`). No core crate depends on `rivqen-store` (ADR-001, DL-180).
+
+| Method | What it does | Errors |
+|---|---|---|
+| `recover(now)` | Runs at start, before any other call. Brings the store to one committed version for each entry and removes the disabled-key records whose time is before `now`. Gives a `RecoveryReport` (`orphans_removed`, `entries_removed`) | `Unavailable` |
+| `read(partition, key, now)` | The entry of `key`, checked against its stored hashes. A key that is disabled at `now` has no entry | `Corrupted` (the driver removed the entry), `Unavailable` |
+| `apply(transaction)` | Applies one `CacheTransaction` atomically, or refuses it. Gives a `TxnOutcome` | `Unavailable` (the store holds the state before the call) |
+| `partition_epoch(partition)` | The current epoch of a partition | `Unavailable` |
+| `site_epoch()` | The current epoch of the site clear | `Unavailable` |
+| `key_disabled(partition, key, now)` | True when the key is disabled at `now` (CL-19) | `Unavailable` |
+| `list()` | Every entry as an `EntrySummary`, without content | `Unavailable` |
+| `touch(partition, key, now)` | Records the use of an entry (the eviction order). A driver may keep it in memory and write it later | `Unavailable` |
+
+| Name in the code | Kind | What it does |
+|---|---|---|
+| `StoreError` | Struct | A `StoreErrorKind` and the static name of the driver operation (`op`). It holds no path, key, URL or content |
+| `StoreErrorKind::Unavailable` | Enum variant | The driver cannot read or write: disk full, I/O error, key of the partition not available. Error code `STORAGE_UNAVAILABLE` (H-148) |
+| `StoreErrorKind::Corrupted` | Enum variant | An entry failed its integrity or schema check and the driver removed it. Error code `CACHE_CORRUPTED` (R-CACHE-06) |
+| `EntrySummary` | Struct | One row of `list`: `meta` (`EntryMeta`), `version` and `size_bytes` |
+| `txn::TxnOp` | Enum (`non_exhaustive`) | One change: `Replace`, `UpdateFields`, `Remove`, `DisableKey`, `RevokePartition`, `ClearSite` |
+| `txn::TxnOutcome` | Enum | `Applied { version }` (the new version for `Replace` and `UpdateFields`), or `Refused(Refused)`. A refusal writes nothing |
+| `txn::EntryVersion` | Struct | The version of an entry: a `u64` |
+
+The preconditions of a transaction (`Expect`, `Writer`, the two epochs) and the order of their checks are in the module documentation of `crates/rivqen-cache/src/txn.rs`.
+
+## 7. Code names of `rivqen-store`
+
+<Badge type="tip" text="FACT" /> `rivqen-store` is adapter code. The design of the encryption is in [ADR-011](/engineering/architecture/adr/ADR-011-cache-encryption) and of the format in [ADR-004](/engineering/architecture/adr/ADR-004-cache-storage). This section lists names only.
+
+### Metadata: `rivqen_store::meta`
+
+| Name in the code | Kind | What it does |
+|---|---|---|
+| `MetaDb::open(dir)` | Function | Opens `dir/meta.sqlite` or creates it with every counter at 0. Gives `Corrupted` for a damaged database |
+| `MetaDb::open_or_reset(dir, random)` | Function | As `open`. On `Corrupted` it empties the schema directory and starts a store whose counters start at random 62-bit values. Gives `(MetaDb, Opened)` |
+| `MetaDb::transaction(f)` | Function | Runs `f` in one `BEGIN IMMEDIATE` transaction. It commits when `f` gives `Ok` and rolls back when `f` gives `Err` or panics |
+| `MetaDb::settings()` | Function | The effective `Settings` of the connection |
+| `Settings` | Struct | `journal_mode_wal`, `synchronous_full`, `foreign_keys`, `busy_timeout_ms`, `fullfsync`, `checkpoint_fullfsync`. `Settings::REQUIRED` is what `open` requires |
+| `Opened` | Enum | `Kept` (data kept) or `Reset` (the database was `Corrupted` and was reset) |
+| `MetaTxn` | Struct | The handle that `transaction` passes to `f`. Row operations: `row`, `put_row`, `delete_row`, `delete_rows_of_partition`, `rows`, `rows_of_partition`, `remove_undecodable_rows`, `touch`. Epoch and counter operations: `partition_epoch`, `bump_partition_epoch`, `site_epoch`, `bump_site_epoch`, `next_version`. Disabled-key operations: `disable`, `disabled_until`, `delete_disabled_of_partition`, `delete_all_disabled`, `purge_disabled` |
+| `Row` | Struct | One stored row: `partition`, `key`, `host`, `version`, `file_id`, `content_bytes`, `stored_at`, `last_used_at`, `sealed` |
+
+### Seal, file and row: `rivqen_store::crypto`
+
+| Name in the code | Kind | What it does |
+|---|---|---|
+| `Aad` | Struct | The associated data of a seal: `Aad::new(role, schema_version, partition, key, file_id)` |
+| `FileId` | Struct | A file id: 16 random bytes (`new`, `from_bytes`, `to_hex`, `from_hex`) |
+| `FileContent`, `RowContent` | Struct | The decoded content of an entry file (`page`, `template`, `data`) and of a sealed row (host, store time, protocol, `Vary` entries, validators, freshness inputs, page fields) |
+| `DecodeLimits` | Struct | The size limits of the decoders. `from_resource_limits(&ResourceLimits)` builds them from a core configuration. A value over a limit is `Corrupted` |
+| `encode_file`, `decode_file` | Function | A `SnapshotBody` to the plain file content, and back (with `DecodeLimits`) |
+| `encode_row`, `decode_row` | Function | An `EntryMeta` with its page fields to the plain row content, and back (with `DecodeLimits`) |
+
+Source: `crates/rivqen-store/src/meta.rs`, `meta/txn.rs`, `crypto.rs` and `crypto/`.
+
+### File and row format
+
+<Badge type="tip" text="FACT" /> Constants of `rivqen-store`. The format is in ADR-004 and ADR-011.
+
+| Constant | Value | Meaning | Source |
+|---|---|---|---|
+| `MAGIC` | `RQS1` (4 bytes) | Start of a sealed value | `crypto/seal.rs` |
+| `NONCE_BYTES` | 24 | XChaCha20 nonce | `crypto/seal.rs` |
+| `TAG_BYTES` | 16 | Poly1305 tag | `crypto/seal.rs` |
+| `SEAL_OVERHEAD` | 44 | `MAGIC` + nonce + tag | `crypto/seal.rs` |
+| `SEAL_DOMAIN` | `rivqen-seal-v1` | Domain tag at the start of the associated data | `crypto/seal.rs` |
+| `KEY_BYTES` | 32 | Length of a data key | `crypto.rs` |
+| `FILE_FORMAT` | 1 | Format byte inside a file | `crypto/file.rs` |
+| `ROW_FORMAT` | 2 | Format byte inside a sealed row | `crypto/row.rs` |
+| `META_FORMAT` | 1 | Format of the metadata database | `meta.rs` |
+| `MAX_SEALED_BYTES` | 1 048 576 (1 MiB) | Longest sealed row | `meta.rs` |
+| `MAX_HOST_BYTES` | 253 | Longest host in a row | `meta.rs` |
+| `DB_FILE` | `meta.sqlite` | Name of the database | `meta.rs` |
+| `RESET_MARKER` | `meta.reset` | Name of the reset marker | `meta.rs` |
+| `FILES_DIR` | `files` | Directory of entry files | `driver/layout.rs` |
+| `TMP_DIR` | `tmp` | Directory of files not promoted yet | `driver/layout.rs` |
+| `FILE_EXT` | `rqf` | Extension of an entry file | `driver/layout.rs` |
+| `TEMP_EXT` | `tmp` | Extension of a temporary file | `driver/layout.rs` |
+| `SCHEMA_PREFIX` | `schema-` | Prefix of a schema directory | `driver/layout.rs` |
+
+### Feature `test-support`
+
+<Badge type="tip" text="FACT" /> The feature `test-support` of `rivqen-store` turns on the fault points of `FileStore` (`stop_after`, `fail_at`, `restart`) and the test key provider `HostKeys`. Only the tests of the crate turn it on (H-154; DL-212 item f, DL-214 item e). A release build must **not** turn it on. The step `store-no-test-api` of `tools/fulltest.sh` builds the library without the feature, with `clippy -D warnings` and `cargo doc`, to check that the library works without it.
 
 ## Related
 

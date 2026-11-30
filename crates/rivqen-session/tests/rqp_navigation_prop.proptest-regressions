@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 3d8df731228a446171052a92a619f474dc61475d7230a8abe75ded67da2a8e5d # shrinks to input = Input { fixture: 8, request_outside: false, snapshot: 0, nonce: 0, fallback: false, public_enabled: false, origin_public: false, authenticated_cache: false, status: 0, extra: [], body: 0, cut: 0, final_url: 0, redirected: false, fields_visible: false, credentials: 0, partition_changed: false }
+cc b05e5e64dae54183ece34de6685f1d6aa4bcd6f41e398f76280cb30cca8bbddf # shrinks to input = Input { fixture: 8, request_outside: false, snapshot: 0, nonce: 0, fallback: false, public_enabled: false, origin_public: false, authenticated_cache: false, status: 0, extra: [], body: 0, cut: 0, final_url: 0, redirected: false, fields_visible: false, credentials: 0, partition_changed: false }

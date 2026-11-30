@@ -2,7 +2,7 @@
 
 This page gives the big picture of Rivqen: the parts, their responsibilities, and how one page load flows through them.
 
-**Status:** <Badge type="info" text="DESIGN" /> The architecture is a proposal. ADR-001 … ADR-012 will confirm or change it.
+**Status:** <Badge type="info" text="DESIGN" /> The architecture is a proposal. The ADR register (ADR-001 … ADR-017) confirms or changes it. Accepted so far: ADR-001, ADR-002, ADR-003, ADR-004, ADR-005, ADR-006, ADR-011 and ADR-017 (see the [ADR register](/engineering/architecture/adr/)).
 
 [[toc]]
 

@@ -27,8 +27,12 @@ Each sprint has one record. The record is the shared memory of the work: the pla
 | [WP-05-S2](/engineering/plan/sprints/WP-05-S2) | WP-05 | Delta checks, fixture checks, core facade, fuzz targets | Closed (merged #10) |
 | [WP-06-S1](/engineering/plan/sprints/WP-06-S1) | WP-06 | Canonical legacy split and SHA-1, port of the RQP markup analysis, golden tests, three fuzz targets | Closed (2026-11-12) |
 | [WP-06-S2](/engineering/plan/sprints/WP-06-S2) | WP-06 | Manifest locator and full document checks, build and check of the patched document, patch content rule, the 104 ledger fixtures, fuzz target `patch_content` | Closed (2026-11-14) |
-| [WP-07-S1](/engineering/plan/sprints/WP-07-S1) | WP-07 | Cache key and partition rules, RFC 9111 and legacy policy with the policy matrix, transactions and quotas on a fake store with fault injection | Closed |
-| [WP-07-S2](/engineering/plan/sprints/WP-07-S2) | WP-07 | The reference driver `rivqen-store`: sealed entry files, SQLite metadata, recovery, kill tests; ADR-004 and ADR-011 | Closed |
+| [WP-07-S1](/engineering/plan/sprints/WP-07-S1) | WP-07 | Cache key and partition rules, RFC 9111 and legacy policy with the policy matrix, transactions and quotas on a fake store with fault injection | Closed (2026-11-18) |
+| [WP-07-S2](/engineering/plan/sprints/WP-07-S2) | WP-07 | The reference driver `rivqen-store`: sealed entry files, SQLite metadata, recovery, kill tests; ADR-004 and ADR-011 | Closed (merged 2026-11-23, #13) |
+| [WP-08-S1](/engineering/plan/sprints/WP-08-S1) | WP-08 | Foundations of the session: legacy wire codec, legacy data diff and patch plan, URL parser, session contracts, client fixtures that run without Node.js | Closed (2026-11-24) |
+| [WP-08-S2](/engineering/plan/sprints/WP-08-S2) | WP-08 | The legacy session (Quick and Standard) in `rivqen-session`, one cache entry per URL (H-160), the runner of the canonical legacy client fixtures | Closed (2026-11-24) |
+| [WP-08-S3](/engineering/plan/sprints/WP-08-S3) | WP-08 | The RQP navigation (request and response decision), the cache record of an RQP snapshot, the 153 RQP client fixtures | Closed (2026-11-29) |
+| [WP-08-S4](/engineering/plan/sprints/WP-08-S4) | WP-08 | The event loop of the RQP session, the deadlines, the facade of `rivqen-core` (H-161, H-162), the FSM property tests, the 1 h fuzz runs, the acceptance of WP-08 | Closed (2026-11-30) |
 
 ## How to add a record
 

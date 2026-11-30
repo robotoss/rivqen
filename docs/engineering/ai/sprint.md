@@ -58,7 +58,7 @@ tests:
 checks:                  # commands the lane runs before it reports
   - cargo fmt --check
   - cargo clippy --all-targets -- -D warnings
-  - cargo nextest run -p rivqen-template
+  - cargo test -p rivqen-template
 docs:                    # pages this lane updates
   - docs/engineering/core/template-engine.md §4
 non_goals:
@@ -77,7 +77,7 @@ status: DONE            # DONE | BLOCKED | RESCOPE
 summary: What changed, in 3 lines
 changed_paths: [list]
 checks:                 # command → result
-  cargo nextest run -p rivqen-template: 42 passed
+  cargo test -p rivqen-template: 42 passed
 mutation: 37/44 killed (84 %); 3 equivalent (reasons); 4 survived → tests added
 docs_updated: [pages]
 shared_file_requests:   # changes for files the lane does not own

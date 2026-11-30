@@ -15,11 +15,11 @@
 use rivqen_cache::key::Partition;
 use rivqen_cache::memory::PressureLevel;
 use rivqen_cache::txn::{
-    CacheTransaction, EntryVersion, Epoch, Expect, Preconditions, StoredEntry, TxnOp,
+    CacheTransaction, EntryVersion, Epoch, Expect, Preconditions, StoredEntry, TxnOp, Writer,
 };
 use rivqen_core::action::{Action, CacheKey, CacheTxn, DocumentRef, Outcome};
 use rivqen_core::config::{ConfigError, Engine, EngineConfig, Violation};
-use rivqen_core::event::{Event, Snapshot};
+use rivqen_core::event::{Event, LookupResult, Snapshot};
 use rivqen_model::ids::CacheKey as ModelCacheKey;
 use rivqen_model::limits::{Limit, ResourceLimits};
 use rivqen_model::time::Instant;
@@ -43,7 +43,7 @@ fn core_types_cache_txn_debug_names_the_kind() {
     let (meta, body) = sample_entry(Partition::Public, key, "example.com", "tag", 7);
     let pre = Preconditions {
         entry: Expect::Any,
-        request: None,
+        writer: Writer::Maintenance,
         partition_epoch: Epoch(0),
         site_epoch: Epoch(0),
     };
@@ -89,7 +89,7 @@ fn core_types_debug_has_no_content() {
     let (meta, body) = sample_entry(Partition::Public, key, MARKER, MARKER, 7);
     let pre = Preconditions {
         entry: Expect::Any,
-        request: None,
+        writer: Writer::Maintenance,
         partition_epoch: Epoch(0),
         site_epoch: Epoch(0),
     };
@@ -122,7 +122,14 @@ fn core_types_debug_has_no_content() {
         ("Snapshot", format!("{snapshot:?}")),
         (
             "Event",
-            format!("{:?}", Event::CacheResult(Some(snapshot.clone()))),
+            format!(
+                "{:?}",
+                Event::CacheResult(LookupResult::new(
+                    Some(snapshot.clone()),
+                    Epoch(1),
+                    Epoch(2)
+                ))
+            ),
         ),
         (
             "Event",
@@ -182,8 +189,8 @@ fn core_types_debug_has_no_markers() {
     ];
     for event in [
         Event::WebViewReady,
-        Event::CacheResult(None),
-        Event::HttpCompleted,
+        Event::CacheResult(LookupResult::new(None, Epoch(1), Epoch(2))),
+        Event::HttpCompleted(rivqen_model::ids::RequestId::new(3)),
         Event::BridgeReady,
         Event::PageRendered,
         Event::NavigationCancelled,

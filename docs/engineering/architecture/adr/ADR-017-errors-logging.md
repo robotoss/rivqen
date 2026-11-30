@@ -27,7 +27,7 @@ Option 1: no ignored error; every error is typed, carries a stable code with a c
 
 - Easier: the adapters map a code to one behavior ([errors](/engineering/core/errors) §2); logs and metrics hold codes, not data.
 - Harder: each new type with data needs a hand-written `Debug` and a marker test; a source chain can still hold data, so a log sink must not walk `Error::source` (WP-08).
-- Follow-up: the structured log sink and the URL form in logs (WP-08, DL-152 S-4); `RivqenError` is large, so the context moves into a box before WP-08 (S2 §5).
+- Follow-up: the structured log sink and the URL form in logs (DL-152 S-4), and the box for the context of `RivqenError` (it is large). WP-08 did not do them; they moved to WP-09 with the platform log callback of the FFI (DL-239).
 
 ## Verification
 
@@ -35,7 +35,7 @@ Option 1: no ignored error; every error is typed, carries a stable code with a c
 
 | Check | Evidence |
 |---|---|
-| Catalog in code | `rivqen-model::error`: `ErrorCode` (19 codes with `as_str`, `category`, `fallback`), `Category`, `FallbackHint`, trait `HasErrorCode`; every error type of `rivqen-proto` and `rivqen-core` implements it |
+| Catalog in code | `rivqen-model::error`: `ErrorCode` (19 codes at WP-05, 20 since `STORAGE_UNAVAILABLE` of WP-07 S1, H-148; with `as_str`, `category`, `fallback`), `Category`, `FallbackHint`, trait `HasErrorCode`; every error type of `rivqen-proto` and `rivqen-core` implements it |
 | Context without data | `RivqenError` with a safe `Context` (operation name, no value); `Engine::new` gives `CONFIG_INVALID` and names the limit, never the value (DL-155, H-141) |
 | Panic paths forbidden | Workspace lints deny `unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`, `indexing_slicing`, `arithmetic_side_effects`, `let_underscore_must_use`, `print_stdout`, `print_stderr`; `unused_must_use` is an error |
 | Redaction | Hand-written `Debug` for `FieldLine`, `Nonce`, `PatchOp`, digests and identifiers (8-character prefix), JSON values and events, `ResponseHead` errors; marker scan tests plant secrets and check that no `Debug` or `Display` shows them (`model_debug.rs`, `core_types.rs` and the text tests of `rivqen-proto`) |

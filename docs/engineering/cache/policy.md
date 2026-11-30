@@ -78,7 +78,38 @@ The core applies these rules in order. The first rule that matches decides.
 
 The manifest policy of an RQP page ([manifest and patch §1.4](/engineering/protocol/manifest-patch#_1-4-policy)) never allows what these rules or the app policy deny (H-61). `ttl_seconds` only shortens the freshness lifetime of rule 4. `offline: true` has an effect only inside rule 6 (`stale-if-error`). `"mode": "public"` selects the `public` partition only under the conditions of [cache identity](/engineering/cache/identity) rule 3, also for the result of a delta on a `public` entry (H-65), and only when the app turned the `public` partition on (H-81; off by default). A result that comes through a redirect never goes to `public` (H-67). A `304` (rule 8) does not change the partition of an entry, and a `304` that does not meet the conditions of `public` (RQP-25) does not update the stored freshness of a `public` entry (DL-040).
 
-<Badge type="info" text="DESIGN" /> **Rule 1 and an RQP delta ([DL-199](/engineering/plan/decision-log)).** A delta D always has `Cache-Control: no-store` (RQP-01). That directive applies to D as a message: the client never stores D and never uses it again. The patched snapshot is stored ([negotiation §6.3](/engineering/protocol/negotiation#_6-3-response-handling), item 2.6). Its store decision uses the request directives of this request, the response directives and the `Vary` that are stored with the base snapshot S, and the credentials and `Set-Cookie` of the delta exchange (a credentialed delta is stored only when the app allows authenticated caching); the partition follows RQP-25. The freshness and the offline policy of a patched snapshot are an open question ([Q-26](/engineering/plan/open-questions)).
+<Badge type="info" text="DESIGN" /> **Rule 1 and an RQP delta ([DL-199](/engineering/plan/decision-log)).** A delta D always has `Cache-Control: no-store` (RQP-01). That directive applies to D as a message: the client never stores D and never uses it again. The patched snapshot is stored ([negotiation §6.3](/engineering/protocol/negotiation#_6-3-response-handling), item 2.6). Its store decision uses the request directives of this request, the response directives and the `Vary` that are stored with the base snapshot S, and the credentials and `Set-Cookie` of the delta exchange (a credentialed delta is stored only when the app allows authenticated caching); the partition follows RQP-25. Freshness of a patched snapshot (human decision H-157, [WP-08 S1](/engineering/plan/sprints/WP-08-S1); Q-26 closed): the patched snapshot keeps the response directives of S, and the time of the delta is its response time, as for a `304` (RFC 9111 §4.3.4). The code is below (WP-08 S3).
+
+<Badge type="tip" text="FACT" /> **The policy of an RQP snapshot (WP-08 S3 T-02, T-04).** `rivqen_session::rqp::record::commit` writes the policy of the entry from its `Freshness`:
+
+| Member of `EntryPolicy` | Full document (`Freshness::Response`) | Patched snapshot (`Freshness::Patched`, H-157, DL-231 (d)) |
+|---|---|---|
+| `cache_control`, `expires` | `from_response_fields` of the response fields | Kept: the stored values of the base entry S |
+| `date`, `age` | `from_response_fields` of the response fields | `from_response_fields` of the delta response fields |
+| `request_time`, `response_time` | The times of the full document | The times of the delta |
+| `ttl_seconds`, `offline` | The manifest members of the snapshot; an absent member has its default of [manifest and patch §1.4](/engineering/protocol/manifest-patch#_1-4-policy): `ttl_seconds` 0, `offline` false | The same rule (the delta does not change the manifest members) |
+
+The store time and the last use of the entry are the response time of the row above.
+
+Reasons:
+
+- The delta D has `no-store` (RQP-01), and that directive applies to D as a message (DL-199). So the directives and `Expires` come from S.
+- H-157 says "as a `304` does". RFC 9111 §4.3.4 updates the stored header fields of a revalidated response with the fields of the `304`, so `Date` and `Age` come from D (the reading of the architect, DL-231 (d); listed in the merge request for the human). The age of the patched snapshot counts from the delta (`rqp_record_freshness_patched_age_counts_from_the_delta`). Two `Date` lines that differ give no `Date`, as for every response.
+- An `Expires` of S is an absolute time, so it does not move: with the later `Date` of D the lifetime is shorter, and the patched snapshot is stale at the `Expires` of S (`rqp_record_freshness_patched_expires_of_s_does_not_move`).
+- `ttl_seconds` and `offline` come from the snapshot values (`Validators::rqp`), not from the policy of S: the page revision binds them (the policy line, manifest and patch §1.3).
+
+The patched snapshot P is fresher than S at the same absolute time: the delta confirms the page, as a `304` does. Two properties bound it:
+
+| Property | Condition | Result |
+|---|---|---|
+| `rqp_record_freshness_prop_patched_is_no_fresher_than_s_at_the_same_age` | The clocks agree: the `Date` of S and of D each lies between the request time and the response time of its exchange, no `Age`, D sent after S arrived | The lifetime of P is at most the lifetime of S. At `x` seconds after the request of D, P is never fresher than S was at `x` seconds after the request of S (both ages are `x`) |
+| `rqp_record_freshness_prop_patched_is_never_fresh_after_the_expires_of_s` | No `max-age`; any `Date` and `Age` of D | P is never fresh at or after the `Expires` of S, and never fresh when S has no `Expires` |
+
+<Badge type="tip" text="FACT" /> **The store decision of a patched snapshot (DL-199, DL-231 (b)).** `rivqen_session::rqp::navigation::decide` gives it in `Decision::stored`. The response directives are the `Cache-Control` stored with S (`StoredRqp::stored_cache_control`, which `record::stored_snapshot` reads from the stored policy); the `Cache-Control` and the `Vary` of D are not inputs. The request has no directive of its own today (DL-231 (h)); WP-08 S4 did not add one. The `Vary` entries of the record: [cache identity §1](/engineering/cache/identity#one-entry-per-url-h-160).
+
+<Badge type="tip" text="FACT" /> **The fail-closed commit of an RQP snapshot (DL-233).** `commit` and `remove` give `Option<CacheTransaction>`: `None` when the target is neither the request partition nor `public` (L-2). `commit` gives the removal of the entry of the key in place of the replace when `host` is not the host of U (L-3), when `Freshness::Response` comes with a patched snapshot or `Freshness::Patched` with a full document (`NewSnapshot::from_delta`, L-5), when the base S of a patched snapshot is not the RQP entry of the key of U in the target partition or in `public` (L-5), or when the `Vary` of D is `*` or names a field, other than the RQP names, that S has no entry for (L-1). Tests: `rqp_record_commit_gives_no_transaction_for_another_scoped_target`, `rqp_record_commit_removes_when_host_is_not_the_host_of_u`, `rqp_record_commit_host_of_u_without_scheme_and_port`, `rqp_record_commit_removes_when_the_kind_or_the_base_differs`, `rqp_record_vary_delta_vary_needs_an_entry_of_s`.
+
+Tests: `crates/rivqen-session/tests/rqp_record_commit.rs` (`rqp_record_commit_policy_*`, `rqp_record_freshness_*`).
 
 <Badge type="info" text="DESIGN" /> **Arithmetic of rules 4 to 6 ([DL-182](/engineering/plan/decision-log), [DL-198](/engineering/plan/decision-log)).** Where RFC 9111 and RFC 5861 leave a choice, the cache takes the result that asks the server:
 
@@ -105,12 +136,25 @@ The manifest policy of an RQP page ([manifest and patch §1.4](/engineering/prot
 | `serve_on_failure` | Rule 6 and §3 rule 2 |
 | `store_decision` | Rule 1 for a full document, in this order: `no-store` (request or response), `Vary: *`, credentials without consent (R-CACHE-03): `authenticated_cache`, and for an RQP response also `valid_private` or `public` (H-150, DL-207, DL-213); legacy mode needs `authenticated_cache` only (CL-25), a status other than `200`. `private` and `no-cache` store |
 | `legacy::legacy_cache_outcome` | Rule 7 (feature `legacy`), see below |
+| `from_response_fields` | The freshness inputs of a stored response (WP-08 S3 T-02), see below |
+
+<Badge type="tip" text="FACT" /> `from_response_fields(fields, request_time, response_time)` gives the `EntryPolicy` of a response with the parsers of §1.1: `Cache-Control` and `Age` of every line. For `Expires` and `Date` with several lines, every line of the name must give the same valid date (DL-228 item 8). Else `Expires` is not valid (already expired, RFC 9111 §5.3) and there is no `Date` (RFC 9111 §4.2.1). The times are the inputs. It sets no manifest member: `ttl_seconds` is `None` and `offline` is `false`. The legacy record (`rivqen_session::legacy::record::commit`) and the RQP record use it, so the two protocols have one rule. Tests: `crates/rivqen-cache/tests/policy_response.rs` (`policy_response_*`, with two property tests).
 
 <Badge type="tip" text="FACT" /> A `5xx`, `408` or `429` gives the skip reason `TransientStatus`: the entry of the key stays (legacy client CL-18 item 1). Another status gives `Status`: the entry is removed.
 
 <Badge type="tip" text="FACT" /> `legacy_cache_outcome` takes the `cache-offline` value and the result of `store_decision`. Order: `TransientStatus` keeps the entry; `Status` removes it (CL-44, CL-18 item 2); `http` removes the entry and disables the key for `unavailable_time_ms` (CL-19), also with `no-store`, `Vary: *` or credentials; another skip removes the entry (CL-15, CL-39); `true` and `store` commit (CL-25, CL-30); `false`, another value or no field removes the entry (CL-14, CL-15).
 
 <Badge type="tip" text="FACT" /> **Tests.** `crates/rivqen-cache/tests/policy_matrix.rs` runs every row of the policy matrix `fixtures/cache/policy/` (`lookup.json`, `failure.json`, `store.json`, `legacy.json`; the legacy rows only with the feature `legacy`). It builds the inputs with the parsers of §1.1. `policy_freshness.rs` and `policy_store.rs` check each boundary on both sides. `policy_prop.rs` checks that `no-store` never stores, that the use of an entry only gets stricter as time passes, that a larger `ttl_seconds` never gives a stricter result, and that no input panics.
+
+<Badge type="tip" text="FACT" /> **Types of these functions** (`crates/rivqen-cache/src/`).
+
+| Name in the code | Kind | What it does |
+|---|---|---|
+| `header::CacheControl` | Struct | The directives that the cache uses, as flags and numbers: `no_store`, `no_cache`, `private`, `valid_private` (H-150, DL-207), `public`, `must_revalidate`, `max_age`, `stale_while_revalidate`, `stale_if_error` and `invalid_freshness` (the stale reading of RFC 9111 §4.2.1). `parse_cache_control` gives it |
+| `policy::StoreInput` | Struct | The inputs of `store_decision`: `status`, `request` and `response` (`&CacheControl`), `vary`, `credentials`, `set_cookie`, `authenticated_cache` and `protocol` |
+| `policy::StoreDecision` | Enum | `Store`, or `Skip(SkipReason)`. An entry of the key is removed after a `Skip`, except for `SkipReason::TransientStatus` |
+| `header::CacheOffline` (feature `legacy`) | Enum | The value of `cache-offline`: `True`, `False` (also an absent field or any other value, CL-15, D-30), `Store`, `Http`. `parse_cache_offline` gives it |
+| `policy::legacy::LegacyCacheOutcome` (feature `legacy`) | Struct | The result of `legacy_cache_outcome`: `commit` (bool), `remove_entry` (bool), `disable_key_ms` (`Option<u64>`) |
 
 ## 3. Sensitive content
 
@@ -139,6 +183,18 @@ The manifest policy of an RQP page ([manifest and patch §1.4](/engineering/prot
 1. Identical requests in the same partition share one network request.
 2. Revalidation of one key runs once at a time.
 3. Prefetch never runs on metered networks when data saver is on.
+
+<Badge type="tip" text="FACT" /> Rule 1 is `rivqen_cache::inflight::InFlight` (`crates/rivqen-cache/src/inflight.rs`). The table keeps the requests in flight by request partition and key.
+
+| Name in the code | What it does |
+|---|---|
+| `InFlight::join(partition, key, request)` | Adds a request. Gives `Join::Leader` when no request of that partition and key is in flight (this request goes to the network). Gives `Join::Follower(leader)` otherwise (wait for the result of the leader) |
+| `InFlight::finish(partition, key)` | The leader ended. Removes the key and gives its followers in the order of their joins |
+| `InFlight::cancel_partition(partition)` | Removes every key of a request partition (R-CACHE-04) and gives all its requests, the leader of each key first. The caller cancels them |
+
+## 6. Quota and eviction
+
+<Badge type="tip" text="FACT" /> The trigger "Quota exceeded" of section 4 uses `rivqen_cache::quota::plan_eviction`. Its input is a list of `quota::EntryUsage`: `partition`, `key`, `size_bytes` and `last_used_at` of each stored entry. The order of eviction is in [Storage and memory](/engineering/cache/storage#_4-memory-management). Source: `crates/rivqen-cache/src/quota.rs`.
 
 ## Related
 

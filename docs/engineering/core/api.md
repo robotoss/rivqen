@@ -55,6 +55,64 @@ Each call returns a list of [actions](/engineering/core/data-model#_5-events-and
 
 <Badge type="tip" text="FACT" /> The legacy engine has no stop of one session. For `Event::PartitionChanged` of a legacy handle, the facade gives the session its destroy, which runs the same close as the stop of CL-06 (the result codes, the null answers of the waiting intercepts, the end of the open streams), with the normal load of FSM-06. The engine then frees the key at once, so the handle goes (tests `core_session_partition_event_*`).
 
+### 1.1 Configuration and open request
+
+<Badge type="tip" text="FACT" /> Source: `crates/rivqen-core/src/config.rs` and `session.rs`. The structs are `#[non_exhaustive]`: build them with `Default` or `new` and set the public fields. Rows marked "legacy" exist only with the feature `legacy` ([Cargo features](/engineering/core/index#cargo-features)).
+
+`rivqen_core::config::EngineConfig`:
+
+| Field or function | Type | What it does |
+|---|---|---|
+| `limits` | `ResourceLimits` | The [resource limits](/engineering/core/resource-limits#_1-1-safe-ranges). `Engine::new` checks them |
+| `protocols` | `ProtocolConfig` | The protocol settings of the app (next table) |
+| `EngineConfig::new(limits)` | function | A configuration with these limits and `ProtocolConfig::default()` |
+| `EngineConfig::check()` | function | The limit check of `Engine::new`: ranges in the order of `Limit::ALL`, then the pairs of `Limit::NOT_ABOVE`. The first failure wins |
+
+`rivqen_core::session::ProtocolConfig` (`Default`: every list empty, every flag off, `build` is `None`):
+
+| Field | Type | Meaning |
+|---|---|---|
+| `rqp_allowlist` | `Vec<String>` | Serialized origins that use RQP. Empty: no RQP |
+| `build` | `Option<Build>` | `Build::Release` or `Build::Debug` (H-49). `None` is a release build |
+| `allow_http` | `bool` | Debug builds only: RQP fields also go to `http` origins (H-49) |
+| `public_enabled` | `bool` | The `public` partition setting (H-81) |
+| `public_origins` | `Vec<String>` | Origins that the app declares public (H-61) |
+| `authenticated_cache` | `bool` | The app allows authenticated caching (H-150) |
+| `legacy_origins` (legacy) | `Vec<String>` | Serialized origins in legacy mode. Empty: no legacy engine. An origin in both lists is RQP |
+| `legacy` (legacy) | `LegacyOptions` | The settings of the legacy session (next table) |
+
+`rivqen_core::session::LegacyOptions` (legacy; `Default` gives the values below):
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `presentation` | `Presentation` | `Quick` | `Quick` or `Standard` ([session state machine](/engineering/core/session-fsm#_5-the-legacy-session-wp-08-s2-s4)) |
+| `accept_diff` | `bool` | `true` | The request sends `accept-diff: true` |
+| `unavailable_time_ms` | `u64` | 21 600 000 (6 h) | The `http` period of CL-19, in milliseconds |
+| `support_local_server` | `bool` | `false` | The CL-37 switch. No rule reads it (DL-235 (b)) |
+
+`rivqen_core::session::OpenRequest`. Build it with `OpenRequest::new(url, partition, vary_key)`; set the other fields after that:
+
+| Field | Type | Default of `new` | Meaning |
+|---|---|---|---|
+| `url` | `String` | argument | The URL of the navigation as the web view gives it |
+| `partition` | `PartitionId` | argument | The partition of the account |
+| `anonymous` | `bool` | `false` | The account is anonymous (legacy CL-05) |
+| `network_valid` | `bool` | `true` | The platform reports a network (legacy CL-10) |
+| `platform_fields` | `Vec<FieldLine>` | empty | Request fields that the platform adds (the `Vary` values, H-160) |
+| `vary_key` | `Secret<[u8; 32]>` | argument | The key of the `Vary` digests (key port of the adapter, H-147) |
+| `nonce` | `Option<[u8; 16]>` | `None` | A nonce from the CSPRNG for the first network attempt (DL-063). `None` when the CSPRNG failed |
+
+Small types:
+
+| Type | Fields and accessors | Meaning |
+|---|---|---|
+| `session::SessionHandle` | `id() -> u64`, `generation() -> u32` | The opaque handle of one session. Only the engine makes it. `Copy`, `Ord`, `Hash` |
+| `session::Now` (from `rivqen-session`) | `mono: Instant`, `wall: UnixTime` | The monotonic time in milliseconds and the wall time in seconds since the Unix epoch |
+| `session::Build` (from `rivqen-session`) | `Release`, `Debug` | The kind of build |
+| `session::Presentation` (legacy) | `Quick`, `Standard` | How the legacy session gives the document to the web view |
+
+The causes of `CONFIG_INVALID` and the operation name `CONFIG_OP` (`engine_new`) are in [errors §5](/engineering/core/errors#_5-core-configuration-errors).
+
 ## 2. The event loop contract
 
 The diagram shows the loop between an adapter and the core.

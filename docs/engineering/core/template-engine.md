@@ -199,6 +199,25 @@ The template of a split is never longer than the input, so `split_v1` has no out
 
 <Badge type="info" text="DESIGN" /> Two copies of the markup analysis exist until the candidate retires. A change of the markup rules changes both copies. The fixture test and `diff.mjs` find a drift of either copy (WP-06 S1, risk R-2).
 
+### 6.3 Public names of the RQP module
+
+<Badge type="tip" text="FACT" /> Source: `crates/rivqen-template/src/rqp/` and `limits.rs`.
+
+| Name in the code | Kind | What it is |
+|---|---|---|
+| `rqp::MarkupCode` | enum, `#[non_exhaustive]` | The code of a `MarkupError`. `as_str()` gives the wire name, shown in the table below. It is not an `ErrorCode`: only `Limit` has a catalog code (`RQP_MARKUP_LIMIT`, [errors](/engineering/core/errors)). The caller maps the other codes to `MANIFEST_INVALID` (full document) or `PATCH_CONTENT_REJECTED` (after a patch) |
+| `rqp::patch::RenderRqpError` | enum, `#[non_exhaustive]` | Why `render_rqp` gives no document. `TooLarge` is `PATCH_TOO_LARGE`; `BadReplacement` (no such block, blocks not in increasing order, a range outside the original) is `PATCH_INVALID`. `reason()` gives a static text |
+| `rqp::scan::Tag::name_span()`, `Attribute::name_span()` | method | The byte span of the raw name |
+| `rqp::scan::Attribute::value_span()` | method | The byte span of the raw value; `None` when the attribute has no value |
+| `rqp::scan::Tag::self_closing()` | method | True when the tag ends with `/>` |
+| `rqp::scan::Tag::in_foreign_region()` | method | True when the tag is in an `svg` or `math` region (M-05 item 4). The region root itself is in HTML context |
+| `rqp::locate::ManifestLocation::manifest_text(full)` | method | The manifest text M inside `full`; `None` when `full` is not the document of this location ([section 7](#_7-full-document)) |
+| `limits::MANIFEST_START_TAG_BYTES` | constant | 48: the length of `<script type="application/rivqen-manifest+json">` (manifest and patch §1.7) |
+| `limits::MANIFEST_END_TAG_BYTES` | constant | 9: the length of `</script>` |
+| `rqp::json::MAX_DEPTH`, `rqp::json::is_json_text(bytes)` | constant, function | Not public: the module `json` is private (`mod json;` in `rqp/mod.rs`). They give the JSON text check of M-25: one JSON text of RFC 8259 §2 with at most 64 open arrays and objects. The check runs inside `split_rqp`; no caller reads these two names |
+
+`MarkupCode` wire names (`as_str()`): `Encoding` is `RQP_MARKUP_ENCODING`, `Limit` is `RQP_MARKUP_LIMIT`, `InvalidId` is `RQP_MARKUP_INVALID_ID`, `ForbiddenElement` is `RQP_MARKUP_FORBIDDEN_ELEMENT`, `Duplicate` is `RQP_MARKUP_DUPLICATE`, `Nested` is `RQP_MARKUP_NESTED`, `Structure` is `RQP_MARKUP_STRUCTURE`, `BadJson` is `RQP_MARKUP_BAD_JSON`, `Reserved` is `RQP_MARKUP_RESERVED`.
+
 ## 7. Full document
 
 <Badge type="tip" text="FACT" /> The client checks of a full RQP document F are in the modules `rivqen_template::rqp::locate` and `rivqen_template::rqp::full` (WP-06 S2 T-01, H-142). They are new code from [manifest and patch](/engineering/protocol/manifest-patch) §1.7 and §1.8 (DL-173). Every error has the code `MANIFEST_INVALID`.

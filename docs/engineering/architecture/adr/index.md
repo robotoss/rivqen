@@ -70,6 +70,7 @@ An **ADR** records one important decision: the context, the options, the decisio
 | [ADR-016](#adr-016) | Native protocol first; legacy mode end of life | WP-00 | Roadmap, packaging | **Accepted direction:** RQP default in 1.0; legacy as optional modules, deprecated 1.0, removed 1.5 |
 | [ADR-017](#adr-017) | Error handling and logging | WP-05 | All code | No ignored errors; typed error chains; redacted structured logs |
 | [ADR-018](#adr-018) | Streamed delivery against the RQP checks | WP-09 (Q-B) | RQP streaming (WP-09 S2) | **Proposed:** stream only legacy; the RQP full document stays buffered until a measurement shows a gain |
+| [ADR-019](#adr-019) | The ABI of `rivqen-ffi` | WP-09 (Q-A) | FFI (WP-09 S2) | **Proposed:** a UniFFI mapping layer and one engine object; the T-06 byte channel as the ABI of ADR-009; the C ABI write on both platforms; the store in the library with a key port callback |
 
 ## ADR-001: Rust core boundaries {#adr-001}
 
@@ -181,3 +182,6 @@ An **ADR** records one important decision: the context, the options, the decisio
 
 **Status: Proposed — the human decides in WP-09** (Q-B of [WP-09 S1](/engineering/plan/sprints/WP-09-S1)). File: [ADR-018](/engineering/architecture/adr/ADR-018-streamed-delivery). The record lists, for each response class, which bytes the web view gets before the checks of the session end, and what a wrong document can do. Recommendation of the draft: option (a), stream only legacy; the RQP full document F stays buffered. A security review of the draft comes before the decision.
 
+## ADR-019: The ABI of rivqen-ffi {#adr-019}
+
+**Status: Proposed — the human decides in WP-09** (Q-A of [WP-09 S1](/engineering/plan/sprints/WP-09-S1)). File: [ADR-019](/engineering/architecture/adr/ADR-019-ffi-abi). The record gives the facts, the options and a recommendation for eight decision points of the FFI ABI, and proposes the decision of ADR-009.

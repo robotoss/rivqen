@@ -96,7 +96,8 @@ const engineeringSidebar: DefaultTheme.SidebarItem[] = [
       { text: 'ADR-011 Cache encryption', link: '/engineering/architecture/adr/ADR-011-cache-encryption' },
       { text: 'ADR-014 Android HTTP stack', link: '/engineering/architecture/adr/ADR-014-android-http-stack' },
       { text: 'ADR-017 Errors and logging', link: '/engineering/architecture/adr/ADR-017-errors-logging' },
-      { text: 'ADR-018 Streamed delivery', link: '/engineering/architecture/adr/ADR-018-streamed-delivery' }
+      { text: 'ADR-018 Streamed delivery', link: '/engineering/architecture/adr/ADR-018-streamed-delivery' },
+      { text: 'ADR-019 FFI ABI', link: '/engineering/architecture/adr/ADR-019-ffi-abi' }
     ]
   },
   {

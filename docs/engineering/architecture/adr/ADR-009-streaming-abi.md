@@ -111,6 +111,8 @@ Cost of the recommendation: the core keeps a bounded buffer for unread bytes; th
 
 Not decided. **Decided in WP-09** (H-127), after [ADR-002](/engineering/architecture/adr/ADR-002-ffi-technology). With ADR-002 option 1 (UniFFI only), this ADR changes to option 4.
 
+<Badge type="info" text="DESIGN" /> [ADR-019](/engineering/architecture/adr/ADR-019-ffi-abi) proposes the decision (Q-A of WP-09): option 1, with `PENDING` (2) as the "no bytes yet" code, `FAILED` (−2) with the catalog number in the out value, no sequence number in the ABI, and `rq_stream_write` on both platforms.
+
 ## Consequences
 
 <Badge type="info" text="DESIGN" />

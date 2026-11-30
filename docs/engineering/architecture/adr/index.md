@@ -69,6 +69,7 @@ An **ADR** records one important decision: the context, the options, the decisio
 | [ADR-015](#adr-015) | Minimum platform versions | WP-21 | Support matrix | See support matrix |
 | [ADR-016](#adr-016) | Native protocol first; legacy mode end of life | WP-00 | Roadmap, packaging | **Accepted direction:** RQP default in 1.0; legacy as optional modules, deprecated 1.0, removed 1.5 |
 | [ADR-017](#adr-017) | Error handling and logging | WP-05 | All code | No ignored errors; typed error chains; redacted structured logs |
+| [ADR-018](#adr-018) | Streamed delivery against the RQP checks | WP-09 (Q-B) | RQP streaming (WP-09 S2) | **Proposed:** stream only legacy; the RQP full document stays buffered until a measurement shows a gain |
 
 ## ADR-001: Rust core boundaries {#adr-001}
 
@@ -175,3 +176,8 @@ An **ADR** records one important decision: the context, the options, the decisio
 - **Decision direction:** no error is ignored; every error is typed, carries context and a stable code, and is propagated to a place that decides; logs are structured and redacted; release builds never crash on recoverable errors and never log secrets or page content.
 - **Details:** [Error handling and logging](/engineering/architecture/errors-logging).
 - **File:** [ADR-017](/engineering/architecture/adr/ADR-017-errors-logging) with the WP-05 evidence (**Accepted**, human, 2026-11-11, H-140).
+
+## ADR-018: Streamed delivery against the RQP checks {#adr-018}
+
+**Status: Proposed — the human decides in WP-09** (Q-B of [WP-09 S1](/engineering/plan/sprints/WP-09-S1)). File: [ADR-018](/engineering/architecture/adr/ADR-018-streamed-delivery). The record lists, for each response class, which bytes the web view gets before the checks of the session end, and what a wrong document can do. Recommendation of the draft: option (a), stream only legacy; the RQP full document F stays buffered. A security review of the draft comes before the decision.
+

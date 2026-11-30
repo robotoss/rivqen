@@ -148,6 +148,78 @@ Copied bytes per document: 3 MiB (`uniffi-kotlin`: 1 MiB Rust, 2 MiB glue), 4 Mi
 
 <Badge type="warning" text="RESEARCH" /> Open: device numbers in WP-09 (H-129); a run on a 16 KB page image (the libraries are aligned, but the API 37 image used here has 4 KB pages). `run.sh` has an opt-in path for one supplementary run on the human's 16 KB emulator (`android-<sdk>-16k.json`, not the main result); it is not run yet. Whether a later UniFFI release writes `Vec<u8>` in one copy: not checked (NOT FOUND for 0.32.2).
 
+## 7. The handle table
+
+<Badge type="tip" text="FACT" /> `crates/rivqen-ffi/src/handle.rs` (WP-09 S1, T-02). The table maps opaque 64-bit handles to values (FFI-01, FFI-02). It is safe Rust: a handle is a key of the table, never a pointer (DL-242). The first version was the registry of the WP-04 benchmark (`tools/platform-spikes/ffi-bench/src/registry.rs`, DL-245). The new table differs in four points: the handle is a `u64` on every target, a slot retires at the end of its generation (L-2), the table is generic and has no global instance (one table per engine, ADR-002), and the memory never grows above the capacity.
+
+<Badge type="info" text="DESIGN" /> The table has no lock. The owner of the table (the registry of the byte channel and the engine object of S2) serializes the calls (DL-243).
+
+### 7.1 Handle layout
+
+<Badge type="tip" text="FACT" /> The layout is the same on every target:
+
+| Bits | Field |
+|---|---|
+| 0 to 23 | Slot index + 1. The value 0 is never given |
+| 24 to 62 | Generation of the slot (39 bits) |
+| 63 | Always 0 |
+
+- The raw value 0 is never a valid handle.
+- A handle is below 2<sup>63</sup>: it is a non-negative Java `long`.
+- A new slot starts at generation 0. The first handle of a new table is 1.
+
+### 7.2 Rules
+
+<Badge type="tip" text="FACT" /> Each rule has its tests in `crates/rivqen-ffi/tests/ffi_handle_unit.rs`, `tests/ffi_handle_prop.rs` and the unit tests of `src/handle.rs`.
+
+| Rule | Tests |
+|---|---|
+| The raw value 0 is never given and is never valid | `ffi_handle_zero_is_invalid`, `ffi_handle_layout` |
+| `get`, `get_mut` and `remove` give `None` for a removed handle, an older or newer generation, and a value that the table did not give. A failed call changes nothing | `ffi_handle_stale_*`, `ffi_handle_forged_*` |
+| `remove` gives the value once | `ffi_handle_double_remove` |
+| A removed slot is used again with the next generation. The first removed slot is used first | `ffi_handle_reuse_new_generation`, `ffi_handle_full_capacity` |
+| A remove at generation 2<sup>39</sup> − 1 retires the slot. A retired slot is never used again: no generation wraps (L-2) | `ffi_handle_generation_never_wraps` (unit test in `src/handle.rs`) |
+| `insert` gives `None` when `capacity` values are live, when every slot that is not live is retired, or when the memory for a new slot cannot be reserved. The refused value is dropped and the table does not change | `ffi_handle_full_*`, `ffi_handle_drop_of_a_refused_value` |
+| A capacity above 2<sup>24</sup> − 1 becomes 2<sup>24</sup> − 1 | `ffi_handle_full_capacity_limit` |
+| `new` reserves no memory. The slot list grows in steps (4, then double) and never above the capacity. `remove` reserves no memory | `ffi_handle_memory_never_above_capacity`, `ffi_handle_growth_steps` (unit tests) |
+| `Debug` writes the raw handle in hexadecimal, and the counts of the table. It never writes a value | `ffi_handle_debug_exact_text`, `ffi_handle_debug_exact_text_retired` |
+| The answers equal a `HashMap` model; no handle is given twice | `ffi_handle_prop_model` |
+| No call panics on any raw value | `ffi_handle_prop_no_panic_any_raw` |
+| The internal invariants hold after every call (free queue, counts, memory) | `ffi_handle_prop_invariants` (unit test) |
+
+<Badge type="info" text="DESIGN" /> Two tables give the same handle values: a handle of one engine can name a value in the table of another engine. This is not a memory error. The S2 binding keeps the engine and its handles in one object (open question of T-02 for the ABI record, Q-A).
+
+### 7.3 Public items
+
+<Badge type="tip" text="FACT" /> Module `rivqen_ffi::handle`:
+
+| Item | What it does |
+|---|---|
+| `Handle` | An opaque 64-bit handle (`Copy`, `Eq`, `Hash`, `Ord`). `Debug` writes `Handle(0x…)` with 16 hexadecimal digits |
+| `Handle::from_raw(u64)` | The handle of a raw value from a foreign caller. Any value is allowed |
+| `Handle::raw()` | The raw value that crosses the boundary |
+| `HandleTable<T>` | The bounded table. `Debug` writes `capacity`, `len`, `slots`, `free` and `retired`, never a value |
+| `HandleTable::new(capacity)` | An empty table for at most `capacity` live values |
+| `HandleTable::capacity()` | The capacity after the limit `MAX_CAPACITY` |
+| `HandleTable::insert(value)` | Stores the value and gives its new handle, or `None` (rules above) |
+| `HandleTable::get(handle)`, `get_mut(handle)` | The value of a live handle, or `None` |
+| `HandleTable::remove(handle)` | The value, once |
+| `HandleTable::len()`, `is_empty()` | The number of live values |
+| `MAX_CAPACITY` | 16 777 215 (2<sup>24</sup> − 1): the largest capacity |
+| `GENERATION_MAX` | 2<sup>39</sup> − 1: the last generation of a slot |
+
+<Badge type="info" text="DESIGN" /> The architect froze the signatures of `new`, `insert`, `get`, `get_mut`, `remove`, `len`, `is_empty`, `from_raw` and `raw` in the [sprint record](/engineering/plan/sprints/WP-09-S1) §2. `capacity`, `MAX_CAPACITY` and `GENERATION_MAX` are additions of T-02.
+
+### 7.4 How to check the table
+
+Run these commands from the repository root:
+
+1. Run the tests: `RUST_TEST_THREADS=4 cargo test -p rivqen-ffi`.
+2. Run the tests under Miri: `MIRIFLAGS=-Zmiri-strict-provenance cargo +nightly-2026-11-01 miri test -p rivqen-ffi`.
+3. Run the check of DL-242: `sh tools/rust-core/check-unsafe.sh`.
+
+<Badge type="tip" text="FACT" /> Under Miri, each property test runs 4 cases (256 on the host).
+
 ## Related
 
 - [Streaming](/engineering/core/streaming)

@@ -354,7 +354,7 @@ Run these commands from the repository root:
 4. Check that the header compiles: `cc -fsyntax-only -Wall -Wextra -Wpedantic -std=c11 -x c crates/rivqen-ffi/include/rivqen_stream.h`.
 5. Fuzz the channel: `cd fuzz && cargo fuzz run ffi_byte_channel -- -max_total_time=60`.
 
-<Badge type="info" text="DESIGN" /> The fuzz target `fuzz/fuzz_targets/ffi_byte_channel.rs` runs steps of write, read, fail, finish, close, available, a forged handle and a new stream against a model of the stream. Step 5 works after the target is in `fuzz/Cargo.toml`.
+<Badge type="info" text="DESIGN" /> The fuzz target `fuzz/fuzz_targets/ffi_byte_channel.rs` runs steps of write, read, fail, finish, close, available, a forged handle and a new stream against a model of the stream. A forged handle is a random 64-bit value, a handle that the target closed before (also after a new stream took its slot, so with a stale generation), or the live handle with one slot bit or one generation bit flipped. Every such call must give `CLOSED` and change no live stream. Step 5 works after the target is in `fuzz/Cargo.toml`.
 
 ## Related
 

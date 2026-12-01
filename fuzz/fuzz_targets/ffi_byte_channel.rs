@@ -22,9 +22,18 @@
 //! | 2 | code (modulo 20) | `StreamRegistry::fail` |
 //! | 3 | — | `StreamRegistry::finish` |
 //! | 4 | — | `rq_stream_close` |
-//! | 5 | raw handle (u64) | every export with a forged handle |
+//! | 5 | raw value (u64; see below) | every export with a forged handle |
 //! | 6 | — | `rq_stream_available` |
 //! | 7 | prefix (u8), chunk (u8) | close the stream, open a new one |
+//!
+//! Step 5 turns the raw value into a forged handle. Bits 56 and 57 of the
+//! value choose the kind: 0, the raw value itself; 1, a handle that the
+//! target closed before (the list index is bits 0 to 31; after a new stream
+//! took the slot, it is a stale generation); 2, the live handle with one
+//! slot bit (0 to 23) flipped; 3, the live handle with one bit of the
+//! generation or the top bit (24 to 63) flipped. The bit index is bits 32 to
+//! 39 of the value, modulo the field. Without a live stream, kinds 2 and 3
+//! flip a bit of the last closed handle.
 //!
 //! The document byte at position `i` is `(i * 31 + 7) mod 251`, so the
 //! target checks the order of the bytes without a copy of the document.
@@ -39,7 +48,8 @@
 //!   byte, then for ever; a `fail` after `END` has no effect (DL-249).
 //! - A capacity or a length of 0 and a null pointer give
 //!   `INVALID_ARGUMENT`, never `PENDING` (DL-249).
-//! - A closed or forged handle gives `CLOSED` from every export (FFI-02).
+//! - A closed or forged handle gives `CLOSED` from every export (FFI-02) and
+//!   changes no live stream (the live count and `copied_bytes` stay).
 //! - The registry never breaks (no caught panic), and `copied_bytes`
 //!   counts each byte once per direction.
 #![no_main]
@@ -100,6 +110,36 @@ impl Input<'_> {
 fn doc_byte(position: u64) -> u8 {
     // The value is below 251, so the cast keeps it.
     (position.wrapping_mul(31).wrapping_add(7) % 251) as u8
+}
+
+/// The most closed handles that the target keeps.
+const MAX_CLOSED: usize = 64;
+
+/// A forged handle of the kind that bits 56 and 57 of `raw` choose.
+fn forge(raw: u64, m: &Model, closed: &[Handle]) -> u64 {
+    let pick = |list: &[Handle]| {
+        let index = usize::try_from(raw & 0xffff_ffff).unwrap_or(0) % list.len().max(1);
+        list.get(index).copied()
+    };
+    match (raw >> 56) & 3 {
+        1 => pick(closed).map_or(raw, Handle::raw),
+        kind => {
+            let base = if m.closed {
+                closed.last().copied().unwrap_or(m.handle)
+            } else {
+                m.handle
+            }
+            .raw();
+            let pos = (raw >> 32) & 0xff;
+            if kind == 2 {
+                base ^ (1 << (pos % 24))
+            } else if kind == 3 {
+                base ^ (1 << (24 + pos % 40))
+            } else {
+                raw
+            }
+        }
+    }
 }
 
 /// What the target knows of the current stream.
@@ -272,6 +312,8 @@ fn step_forged(registry: &StreamRegistry, m: &Model, raw: u64) {
     if raw == m.handle.raw() && !m.closed {
         return;
     }
+    let live_before = registry.live_streams();
+    let copied_before = (!m.closed).then(|| registry.copied_bytes(m.handle));
     let mut buf = [0u8; 4];
     let mut n = usize::MAX;
     // SAFETY: the registry is live; `buf` is a live local of 4 bytes; `n` is
@@ -294,6 +336,26 @@ fn step_forged(registry: &StreamRegistry, m: &Model, raw: u64) {
     assert_eq!(available(registry, raw), (CLOSED, 0), "forged available");
     assert_eq!(close(registry, raw), CLOSED, "forged close");
     assert_eq!(buf, [0; 4]);
+    assert_eq!(
+        registry.live_streams(),
+        live_before,
+        "forged call kept streams"
+    );
+    if !m.closed {
+        assert_eq!(
+            Some(registry.copied_bytes(m.handle)),
+            copied_before,
+            "forged call kept the live stream"
+        );
+    }
+}
+
+/// Keeps a handle that the target closed.
+fn remember(closed: &mut Vec<Handle>, handle: Handle) {
+    if closed.len() == MAX_CLOSED {
+        closed.remove(0);
+    }
+    closed.push(handle);
 }
 
 fn run(data: &[u8]) {
@@ -302,7 +364,8 @@ fn run(data: &[u8]) {
     let prefix = usize::from(input.u16() & 0x0fff);
     let chunk = usize::from(input.byte());
     let mut m = Model::open(&registry, prefix, chunk);
-    // The bytes that streams closed before copied (once in, once out).
+    // The handles that the target closed.
+    let mut closed: Vec<Handle> = Vec::new();
     let mut steps = 0;
     while !input.is_empty() && steps < MAX_STEPS {
         steps += 1;
@@ -345,11 +408,15 @@ fn run(data: &[u8]) {
             4 => {
                 let want = if m.closed { CLOSED } else { OK };
                 assert_eq!(close(&registry, m.handle.raw()), want, "close");
+                if !m.closed {
+                    remember(&mut closed, m.handle);
+                }
                 m.closed = true;
             }
             5 => {
                 let raw = input.u64();
-                step_forged(&registry, &m, raw);
+                let forged = forge(raw, &m, &closed);
+                step_forged(&registry, &m, forged);
             }
             6 => {
                 let want = m.ended().unwrap_or((OK, m.pending().min(m.chunk)));
@@ -362,6 +429,7 @@ fn run(data: &[u8]) {
                         assert_eq!(copied, m.written + m.read, "one copy per direction");
                     }
                     assert_eq!(close(&registry, m.handle.raw()), OK);
+                    remember(&mut closed, m.handle);
                 }
                 let old = m.handle.raw();
                 let prefix = usize::from(input.byte()) * 16;

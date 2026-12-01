@@ -450,6 +450,39 @@ fn rqp_record_refresh_updates_the_page_fields_by_name() {
 }
 
 #[test]
+fn rqp_record_refresh_removes_when_a_line_is_not_valid() {
+    // DL-257: an invalid line of the `304` or a damaged stored line of S
+    // gives no page fields: the record removes S (fail closed).
+    let bad_lines = [
+        line("Content-Security-Policy", "default-src 'self'\u{7f}"),
+        line("X-Note", "a\rb"),
+        line("X Bad", "1"),
+    ];
+    for bad in bad_lines {
+        // In the `304`.
+        let base = base(&[line("Content-Security-Policy", "default-src 'self'")]);
+        let fields = [line("Referrer-Policy", "no-referrer"), bad.clone()];
+        let freshness = Freshness::NotModified {
+            base: &base,
+            fields: &fields,
+            request_time: NOW,
+            response_time: NOW,
+        };
+        assert_eq!(record::entry_fields(freshness), None, "{bad:?}");
+        let txn = refresh(&basis(), &snapshot(), &base, &fields);
+        assert!(is_removal(txn.as_ref(), &basis()), "{txn:?}");
+        // In the stored lines of S.
+        let mut damaged = base.clone();
+        damaged.body.fields.push(bad);
+        let txn = refresh(&basis(), &snapshot(), &damaged, &[]);
+        assert!(is_removal(txn.as_ref(), &basis()), "{txn:?}");
+        // The same S as stored: a replace.
+        let (_, body) = replaced(refresh(&basis(), &snapshot(), &base, &[]));
+        assert_eq!(body.fields, base.body.fields);
+    }
+}
+
+#[test]
 fn rqp_record_refresh_removes_when_the_merged_fields_are_over_the_head_gate() {
     // 4 stored lines of 60 000 bytes pass the 256 KiB gate; a `304` that
     // adds a fifth name of 30 000 bytes does not: the record cannot keep

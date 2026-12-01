@@ -209,11 +209,14 @@ fn refresh(
 /// [`record::entry_fields`] of the freshness inputs that the write of the
 /// decision uses, so the web view gets the fields that the entry stores,
 /// also when the decision writes nothing. F: the page fields of its
-/// response; P: the page fields of S; S after a `304`: the stored page
-/// fields of S updated by name with the fields of the `304`. `None` when the
-/// outcome shows nothing, when S is missing (not reached: a patched
-/// snapshot and a `304` need S), or when the fields are over the head gate:
-/// the engine then gives `LoadUrl` (fail closed).
+/// response; P: the stored page fields of S updated by name with the fields
+/// of the delta (DL-256); S after a `304`: the stored page fields of S
+/// updated by name with the fields of the `304`. `None` when the outcome
+/// shows nothing, when S is missing (not reached: a patched snapshot and a
+/// `304` need S), when a response or stored line is not a valid field line
+/// (DL-257), or when the fields are over the head gate: the engine then
+/// gives `LoadUrl` (fail closed), and a write of the same inputs gives the
+/// removal of the entry.
 pub(super) fn shown_fields(
     opening: &Opening,
     response: &Response<'_>,

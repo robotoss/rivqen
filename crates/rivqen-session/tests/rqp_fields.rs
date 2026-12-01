@@ -165,6 +165,33 @@ fn rqp_fields_connection_never_refuses_a_protected_field() {
     );
 }
 
+/// DL-258: the security fields that the protected list got after the
+/// security review of the S1 close.
+const DL_258_FIELDS: [&str; 7] = [
+    "feature-policy",
+    "origin-agent-cluster",
+    "document-policy",
+    "document-isolation-policy",
+    "integrity-policy",
+    "x-xss-protection",
+    "reporting-endpoints",
+];
+
+#[test]
+fn rqp_fields_connection_never_refuses_the_dl_258_fields() {
+    for name in DL_258_FIELDS {
+        assert!(PROTECTED_FIELDS.contains(&name), "{name}");
+        for spelled in spellings(name) {
+            let fields = [
+                line("Connection", &format!("x-hop, {spelled}")),
+                line(&spelled, "v"),
+                line("x-hop", "1"),
+            ];
+            assert_eq!(pairs(&page_fields(&fields)), [(name, "v")], "{spelled}");
+        }
+    }
+}
+
 #[test]
 fn rqp_fields_sonic_etag_key_is_not_a_pointer() {
     // CL-21 drops the field that `sonic-etag-key` names; RQP drops the line
@@ -328,7 +355,8 @@ fn value() -> impl Strategy<Value = String> {
     prop_oneof![
         3 => "[a-z0-9 ,'=-]{0,12}",
         1 => "[a-z\r\n\t\u{7f}]{0,4}",
-        1 => (prop::sample::select(vec!["x-a", "x-b", "content-security-policy", "etag"]),
+        1 => (prop::sample::select(
+                  vec!["x-a", "x-b", "content-security-policy", "etag", "reporting-endpoints"]),
               prop::sample::select(vec!["x-b", "link", "x-a"]))
             .prop_map(|(a, b)| format!("{a}, {b}")),
     ]
@@ -394,23 +422,32 @@ proptest! {
     }
 }
 
-/// The same answers as the legacy filter of CL-21, without `Content-Type`
-/// and the `sonic-etag-key` pointer (module documentation of
-/// `rqp::fields`): the two lists cannot drift apart while both exist.
+/// The same answers as the legacy filter of CL-21, without `Content-Type`,
+/// the `sonic-etag-key` pointer and the protected names of DL-258 (module
+/// documentation of `rqp::fields`): the two lists cannot drift apart while
+/// both exist, other than by the names of DL-258.
 #[cfg(feature = "legacy")]
 mod legacy_equivalence {
     use proptest::prelude::*;
     use rivqen_model::http::FieldLine;
     use rivqen_session::rqp::fields as rqp;
 
-    use super::field_lines;
+    use super::{DL_258_FIELDS, field_lines};
 
     #[test]
     fn rqp_fields_lists_are_the_lists_of_cl_21() {
         use rivqen_proto_legacy::fields as legacy;
         assert_eq!(rqp::CL21_FIELDS, legacy::NOT_PAGE_FIELDS);
-        assert_eq!(rqp::PROTECTED_FIELDS, legacy::PROTECTED_FIELDS);
+        // The legacy list, then the names of DL-258 (RQP only).
+        let (cl21, dl258) = rqp::PROTECTED_FIELDS.split_at(legacy::PROTECTED_FIELDS.len());
+        assert_eq!(cl21, legacy::PROTECTED_FIELDS);
+        assert_eq!(dl258, DL_258_FIELDS);
         assert_eq!(rqp::PROTECTED_FIELD_PREFIX, legacy::PROTECTED_FIELD_PREFIX);
+    }
+
+    /// A name of DL-258 (protected in RQP only), ASCII case-insensitive.
+    fn is_dl_258(name: &str) -> bool {
+        DL_258_FIELDS.iter().any(|n| name.eq_ignore_ascii_case(n))
     }
 
     fn without_content_type(fields: Vec<FieldLine>) -> Vec<FieldLine> {
@@ -428,7 +465,7 @@ mod legacy_equivalence {
             use rivqen_proto_legacy::fields as legacy;
             let fields: Vec<FieldLine> = fields
                 .into_iter()
-                .filter(|l| !l.is("sonic-etag-key"))
+                .filter(|l| !l.is("sonic-etag-key") && !is_dl_258(&l.name))
                 .collect();
             prop_assert_eq!(
                 rqp::page_fields(&fields),

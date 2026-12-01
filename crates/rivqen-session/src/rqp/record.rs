@@ -46,12 +46,21 @@
 //!
 //! - [`Freshness::Response`] (F): [`fields::page_fields`] of the response
 //!   fields (the filter of legacy CL-21 without `Content-Type`).
-//! - [`Freshness::Patched`] (P): the page fields of the base entry S. The
-//!   delta response is about the delta (RQP-01), not about the page.
+//! - [`Freshness::Patched`] (P, DL-256): [`fields::merge_page_fields`] of
+//!   the stored page fields of S and the fields of the delta response, as
+//!   for a `304`: a newer CSP (or a rotated nonce) of the delta reaches the
+//!   patched page (INV-03, ADR-003 rule 3).
 //! - [`Freshness::NotModified`] (S after a `304`):
 //!   [`fields::merge_page_fields`] of the stored page fields of S and the
 //!   fields of the `304`: each name of the `304` replaces the stored lines
 //!   of that name (RFC 9111 section 4.3.4, as legacy CL-17).
+//!
+//! DL-257: when one line of the response fields or of the stored fields of
+//! S is not a valid field line ([`fields::is_valid_field_line`]: a name
+//! that is not a token, a control byte in a value), there are no page
+//! fields ([`entry_fields`] gives `None`): the engine gives `LoadUrl` and
+//! [`commit`] gives the removal. A dropped line could be a security field,
+//! so a page shown without it would be weaker than a normal load.
 //!
 //! A stored `Content-Security-Policy` with a nonce goes again with every
 //! later show of the entry, as in an HTTP cache: the nonce of a stored page
@@ -111,9 +120,11 @@
 //!   in the target partition (a `304` never moves S), not under the key of
 //!   the basis, another host, a precondition other than the version of S,
 //!   or a page or snapshot values other than the ones of the snapshot;
-//! - the page fields ([`entry_fields`]) are over the head gate
+//! - there are no page fields ([`entry_fields`]): a line of the response
+//!   fields or of the stored fields of S is not a valid field line
+//!   (DL-257), or the page fields are over the head gate
 //!   ([`fields::within_head_limits`]: 64 KiB for one line, 256 KiB for all
-//!   lines; only the merge of a `304` can pass it);
+//!   lines; only a merge, of a delta or of a `304`, can pass it);
 //! - the full document has `Vary: *`;
 //! - for [`Freshness::Patched`] and [`Freshness::NotModified`], the `Vary`
 //!   of the delta or of the `304` is `*` or names a field, other than the
@@ -127,8 +138,8 @@
 //! the caller (`split_rqp`: linear, bounded by `max_document_bytes`), one
 //! digest for each stored `Vary` entry (linear in the request fields, after
 //! one sort of them) and copies the page once. A commit copies the page and
-//! the snapshot values once, filters the page fields once (`O(n log n)` in
-//! the lines; at most 256 KiB are stored) and parses U once (at most 8 192
+//! the snapshot values once, checks each field line once (DL-257, linear),
+//! filters the page fields once (`O(n log n)` in the lines; at most 256 KiB are stored) and parses U once (at most 8 192
 //! bytes, `rivqen_url::MAX_URL_BYTES`).
 //!
 //! `Debug` of the types of this module writes no URL, field value, digest
@@ -268,12 +279,13 @@ pub enum Freshness<'a> {
     },
     /// A patched snapshot (H-157, DL-231 (d)): the response directives and
     /// `Expires` of the base snapshot S, the `Date` and `Age` of the delta
-    /// response, and the times of the delta.
+    /// response, and the times of the delta. The page fields of S updated
+    /// by name with the delta (DL-256).
     Patched {
         /// The stored entry of S.
         base: &'a StoredEntry,
-        /// The response field lines of the delta (only `Date` and `Age`
-        /// are read).
+        /// The response field lines of the delta (the policy reads only
+        /// `Date` and `Age`; the page fields read all of them, DL-256).
         fields: &'a [FieldLine],
         /// When the delta request was sent.
         request_time: UnixTime,
@@ -383,19 +395,34 @@ pub fn commit(
 }
 
 /// The page fields of a write with `freshness` (module documentation, "The
-/// page fields"; H-169), or `None` when they are over the head gate
-/// ([`fields::within_head_limits`]). The engine gives the web view the same
-/// fields with the shown document, also when the decision writes nothing.
+/// page fields"; H-169, DL-256), or `None` when the response fields or the
+/// stored fields of S have a line that is not a valid field line
+/// ([`fields::is_valid_field_line`], DL-257) or when the page fields are
+/// over the head gate ([`fields::within_head_limits`]). The engine gives
+/// the web view the same fields with the shown document, also when the
+/// decision writes nothing; `None` gives `LoadUrl`.
 #[must_use]
 pub fn entry_fields(freshness: Freshness<'_>) -> Option<Vec<FieldLine>> {
-    let page = match freshness {
-        Freshness::Response { fields, .. } => fields::page_fields(fields),
-        Freshness::Patched { base, .. } => fields::page_fields(&base.body.fields),
-        Freshness::NotModified { base, fields, .. } => {
-            fields::merge_page_fields(&base.body.fields, fields)
+    // F has no stored lines: the merge with none is `page_fields` of F.
+    let (stored, response): (&[FieldLine], &[FieldLine]) = match freshness {
+        Freshness::Response { fields, .. } => (&[], fields),
+        Freshness::Patched { base, fields, .. } | Freshness::NotModified { base, fields, .. } => {
+            (&base.body.fields, fields)
         }
     };
+    // DL-257: one invalid line refuses the whole set; dropping it could
+    // drop a security field (a page with no CSP).
+    if !all_valid(stored) || !all_valid(response) {
+        return None;
+    }
+    let page = fields::merge_page_fields(stored, response);
     fields::within_head_limits(&page).then_some(page)
+}
+
+/// DL-257: true when every line of `lines` is a valid field line
+/// ([`fields::is_valid_field_line`]).
+fn all_valid(lines: &[FieldLine]) -> bool {
+    lines.iter().all(fields::is_valid_field_line)
 }
 
 /// The transaction that removes the entry of `basis`, or `None` when the

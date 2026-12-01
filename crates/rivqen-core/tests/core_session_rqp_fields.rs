@@ -6,6 +6,8 @@
 //! (the filter of CL-21 without `Content-Type`), the store keeps them, and
 //! a later `304` gives S with the stored fields updated by name. A stored
 //! CSP repeats its nonce when the `304` has no CSP, as an HTTP cache does.
+//! A `304` with a line that is not a valid field line gives no document and
+//! removes S (DL-257).
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -68,7 +70,7 @@ fn store() -> FakeStore {
 /// One navigation to the URL of `inputs` with the entry of `store` at the
 /// lookup and the response `status`, `fields`, `body`. Every write goes to
 /// `store`. The documents and the outcomes of the navigation, and the page
-/// fields of the entry in `store` after it.
+/// fields of the entry in `store` after it (`None`: no entry).
 fn navigate(
     engine: &mut Engine,
     store: &mut FakeStore,
@@ -77,7 +79,7 @@ fn navigate(
     status: u16,
     fields: Vec<FieldLine>,
     body: &[u8],
-) -> (Vec<Document>, Vec<Outcome>, Vec<FieldLine>) {
+) -> (Vec<Document>, Vec<Outcome>, Option<Vec<FieldLine>>) {
     let mut open = OpenRequest::new(inputs.url.clone(), PARTITION, Secret::new([1; 32]));
     open.nonce = Some(inputs.nonce.0);
     let (handle, actions) = engine.open(now(mono), open);
@@ -123,9 +125,7 @@ fn navigate(
     let stored = store
         .read(key.partition, &key.key, UnixTime(WALL))
         .unwrap()
-        .expect("an entry")
-        .body
-        .fields;
+        .map(|entry| entry.body.fields);
     (documents, outcomes, stored)
 }
 
@@ -177,7 +177,7 @@ fn first_visit(
         navigate(engine, store, inputs, 0, 200, fields, &inputs.body);
     assert_eq!(outcomes, [Outcome::FirstLoad]);
     let [document] = <[Document; 1]>::try_from(documents).unwrap();
-    (document, stored)
+    (document, stored.expect("an entry"))
 }
 
 #[test]
@@ -236,7 +236,7 @@ fn core_session_rqp_document_fields_304_updates_the_stored_fields_by_name() {
     want.push(line("content-security-policy", NEW_CSP));
     want.sort_by(|a, b| a.name.cmp(&b.name));
     assert_eq!(pairs(&document.fields), pairs(&want));
-    assert_eq!(stored, document.fields, "the refresh stores them");
+    assert_eq!(stored, Some(document.fields), "the refresh stores them");
 }
 
 #[test]
@@ -262,4 +262,24 @@ fn core_session_rqp_document_fields_304_repeats_the_stored_csp_nonce() {
             .fields
             .contains(&line("content-security-policy", FIRST_CSP))
     );
+}
+
+#[test]
+fn core_session_rqp_document_fields_304_with_an_invalid_line_loads_normally_and_removes_s() {
+    // DL-257: S without the line could be a page without its CSP; the web
+    // view loads the URL itself, and the write removes S.
+    let inputs = client_inputs(client_fixture(STORED).unwrap()).unwrap();
+    let mut engine = engine(&inputs);
+    let mut store = store();
+    first_visit(&mut engine, &mut store, &inputs);
+    let tag = stored_tag(&mut store, &inputs);
+    let fields = vec![
+        line("ETag", &tag),
+        line("Content-Security-Policy", "script-src 'self'\u{1}"),
+    ];
+    let (documents, outcomes, stored) =
+        navigate(&mut engine, &mut store, &inputs, 100, 304, fields, b"");
+    assert_eq!(outcomes, [Outcome::CacheHitNotModified]);
+    assert!(documents.is_empty(), "{documents:?}");
+    assert_eq!(stored, None, "S is removed");
 }

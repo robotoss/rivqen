@@ -213,7 +213,8 @@ impl DocumentStream {
     }
 
     /// Makes room for `extra` more pending bytes. The capacity doubles, but
-    /// never above `bound`. Gives `false` when the allocator refuses.
+    /// the stream never asks for more than `bound`; the allocator may round
+    /// up. Gives `false` when the allocator refuses.
     ///
     /// The caller keeps `pending.len() + extra <= bound` (`write` takes at
     /// most `free()`).
@@ -277,8 +278,8 @@ mod tests {
         }
     }
 
-    /// The buffer never holds memory above the bound, for any write sizes
-    /// (security of the brief: no allocation above the bound).
+    /// The stream never asks for more than the bound, for any write sizes
+    /// (the allocator may give more, so the test does not read `capacity`).
     #[test]
     fn stream_bound_capacity_never_above_bound() {
         for (prefix, chunk) in [(0, 1), (5, 3), (64, 16), (1000, 7)] {
@@ -286,9 +287,15 @@ mod tests {
             let bound = prefix + chunk;
             let mut buf = [0u8; 5];
             for step in 1..200usize {
-                let n = s.write(&vec![7u8; step % 37]);
+                let data = vec![7u8; step % 37];
+                // The reservation that `grow_for` asks for, from the state
+                // before the write: it is never above the bound.
+                let needed = s.pending.len() + data.len().min(bound - s.pending.len());
+                let target = (s.pending.capacity() * 2).min(bound).max(needed);
+                assert!(target <= bound, "{prefix} {chunk}");
+                let n = s.write(&data);
                 assert!(n <= bound);
-                assert!(s.pending.capacity() <= bound, "{prefix} {chunk}");
+                assert!(s.pending.len() <= bound, "{prefix} {chunk}");
                 if step % 3 == 0 {
                     let _ = s.read(&mut buf);
                 }

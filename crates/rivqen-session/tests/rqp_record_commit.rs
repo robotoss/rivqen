@@ -330,6 +330,101 @@ fn rqp_record_commit_entry_fields_are_the_stored_page_fields() {
 }
 
 #[test]
+fn rqp_record_commit_patched_fields_are_the_fields_of_s_updated_by_the_delta() {
+    // DL-256: as a `304`, each name of the delta replaces the stored lines
+    // of that name; `entry_fields` gives the stored lines (I1).
+    let mut base = base_entry(base_policy());
+    base.body.fields = vec![
+        line("content-security-policy", "default-src 'self'"),
+        line("referrer-policy", "no-referrer"),
+    ];
+    let delta = [
+        line("Content-Type", "application/vnd.rivqen.delta+json"),
+        line("Content-Security-Policy", "default-src 'none'"),
+    ];
+    let freshness = patched(&base, &delta, NOW, NOW.plus(1));
+    let txn = commit(
+        &basis(Expect::Version(base.version)),
+        &from_delta(snapshot()),
+        HOST,
+        freshness,
+    );
+    let (_, body) = replaced(txn);
+    let want = vec![
+        line("content-security-policy", "default-src 'none'"),
+        line("referrer-policy", "no-referrer"),
+    ];
+    assert_eq!(body.fields, want);
+    assert_eq!(record::entry_fields(freshness), Some(want));
+    // A delta without the name keeps the line of S.
+    let keep = [line("Content-Type", "application/vnd.rivqen.delta+json")];
+    assert_eq!(
+        record::entry_fields(patched(&base, &keep, NOW, NOW.plus(1))),
+        Some(base.body.fields.clone())
+    );
+}
+
+/// DL-257: lines that are not valid field lines: a protected field with a
+/// control byte, another field with a line break, a name that is not a
+/// token.
+fn invalid_lines() -> [FieldLine; 3] {
+    [
+        line("Content-Security-Policy", "default-src 'self'\u{0}"),
+        line("X-Note", "a\nb"),
+        line("X:Bad", "1"),
+    ]
+}
+
+#[test]
+fn rqp_record_commit_removes_when_a_response_line_is_not_valid() {
+    // DL-257: no page fields, so the record removes the entry in place of
+    // a write of a page with a dropped line (F and P).
+    let mine = basis(Expect::Version(EntryVersion(11)));
+    let removal = TxnOp::Remove {
+        partition: mine.target,
+        key: mine.key,
+    };
+    let mut base = base_entry(base_policy());
+    base.body.fields = vec![line("content-security-policy", "default-src 'self'")];
+    for bad in invalid_lines() {
+        let fields = [line("Referrer-Policy", "no-referrer"), bad];
+        let full = response(&fields);
+        assert_eq!(record::entry_fields(full), None, "{fields:?}");
+        assert_eq!(commit(&mine, &snapshot(), HOST, full).op, removal);
+        let delta = patched(&base, &fields, NOW, NOW.plus(1));
+        assert_eq!(record::entry_fields(delta), None, "{fields:?}");
+        assert_eq!(
+            commit(&mine, &from_delta(snapshot()), HOST, delta).op,
+            removal
+        );
+    }
+    // The same fields without the bad line: a replace.
+    let fields = [line("Referrer-Policy", "no-referrer")];
+    assert!(record::entry_fields(response(&fields)).is_some());
+    assert!(record::entry_fields(patched(&base, &fields, NOW, NOW)).is_some());
+}
+
+#[test]
+fn rqp_record_commit_removes_when_a_stored_line_of_s_is_not_valid() {
+    // DL-257: a damaged record of S gives P no page fields.
+    let mine = basis(Expect::Version(EntryVersion(11)));
+    for bad in invalid_lines() {
+        let mut base = base_entry(base_policy());
+        base.body.fields = vec![line("content-security-policy", "default-src 'self'"), bad];
+        let delta = patched(&base, &[], NOW, NOW.plus(1));
+        assert_eq!(record::entry_fields(delta), None);
+        let txn = commit(&mine, &from_delta(snapshot()), HOST, delta);
+        assert_eq!(
+            txn.op,
+            TxnOp::Remove {
+                partition: mine.target,
+                key: mine.key,
+            }
+        );
+    }
+}
+
+#[test]
 fn rqp_record_commit_policy_reads_the_response_fields() {
     let fields = [
         line("Cache-Control", "private, max-age=60"),
@@ -764,8 +859,9 @@ fn rqp_record_freshness_test_dates_parse_back() {
 #[test]
 fn rqp_record_freshness_patched_keeps_the_directives_and_expires_of_s() {
     let mut base = base_entry(base_policy());
-    // H-169: P takes the page fields of S (filtered again: a stored line
-    // that never goes to the web view is dropped), not of the delta.
+    // DL-256: P takes the page fields of S (filtered again: a stored line
+    // that never goes to the web view is dropped) updated by name with the
+    // page fields of the delta.
     base.body.fields = vec![
         line("content-security-policy", "default-src 'self'"),
         line("set-cookie", "old=1"),
@@ -798,7 +894,11 @@ fn rqp_record_freshness_patched_keeps_the_directives_and_expires_of_s() {
     let (meta, body) = replaced(txn);
     assert_eq!(
         body.fields,
-        [line("content-security-policy", "default-src 'self'")]
+        [
+            line("age", "2"),
+            line("content-security-policy", "default-src 'self'"),
+            line("date", &delta_date),
+        ]
     );
     let p = meta.policy;
     let s = base_policy();

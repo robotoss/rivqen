@@ -323,9 +323,12 @@ pub enum RqpEffect {
         document: Vec<u8>,
         /// The page fields of the document (`rqp::fields`: the filter of
         /// legacy CL-21 without `Content-Type`, names in lower case, in a
-        /// stable order by name): of the response of F, of S for P, of S
-        /// updated by name with the `304` for S. The cache entry of the
-        /// decision stores the same lines (`record::entry_fields`).
+        /// stable order by name): of the response of F, of S updated by
+        /// name with the delta for P (DL-256), of S updated by name with
+        /// the `304` for S. The cache entry of the decision stores the same
+        /// lines (`record::entry_fields`). A response or stored line that
+        /// is not a valid field line gives `LoadUrl` in place of `Show`
+        /// (DL-257).
         fields: Vec<FieldLine>,
     },
     /// The web view loads the URL of the session itself (a normal load,

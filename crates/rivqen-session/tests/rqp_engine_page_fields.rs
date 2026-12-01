@@ -3,9 +3,10 @@
 
 //! The page fields of a shown or stored RQP document (WP-09 S1, H-169)
 //! through the public API of `rqp::engine`: F gives and stores the filtered
-//! fields of its response, P the fields of S, S after a `304` its stored
-//! fields updated by name; the merge over the head gate loads normally and
-//! removes S (fail closed). Inputs come from the RQP client fixtures.
+//! fields of its response, P (DL-256) and S after a `304` the stored fields
+//! of S updated by name; the merge over the head gate and a line that is
+//! not a valid field line (DL-257) load normally and remove S (fail
+//! closed). Inputs come from the RQP client fixtures.
 
 #![allow(
     clippy::unwrap_used,
@@ -133,19 +134,52 @@ fn rqp_engine_page_fields_full_document_without_a_write_still_has_its_fields() {
 }
 
 #[test]
-fn rqp_engine_page_fields_patched_document_takes_the_fields_of_s() {
+fn rqp_engine_page_fields_patched_document_takes_the_new_csp_of_the_delta() {
+    // DL-256: P takes the fields of S updated by name with the delta, as a
+    // `304` does; the web view gets the lines that the entry stores (I1).
     let s = scoped(DELTA);
-    let stored = entry_of(&s, &[line("Content-Security-Policy", "default-src 'self'")]);
-    assert_eq!(names(&stored.body.fields), ["content-security-policy"]);
+    let stored = entry_of(
+        &s,
+        &[
+            line("Content-Security-Policy", "default-src 'self'"),
+            line("Referrer-Policy", "no-referrer"),
+        ],
+    );
     let (mut engine, id, _) = sent(config(), Some(nonce_of(DELTA)), lookup(Some(stored), None));
     let mut delta = fields(DELTA);
-    delta.push(line("Content-Security-Policy", "default-src *"));
+    delta.push(line("Content-Security-Policy", "default-src 'none'"));
     delta.push(line("X-Delta-Only", "1"));
     let effects = respond(&mut engine, id, 1, 0, 200, &delta, &body(DELTA));
     assert_eq!(results(&effects), [(RqpOutcome::Patched, None)]);
-    let want = vec![line("content-security-policy", "default-src 'self'")];
-    assert_eq!(shown_fields(&effects), want, "the fields of S");
-    assert_eq!(stored_fields(&effects), want);
+    let shown = shown_fields(&effects);
+    let of = |name: &str| -> Vec<&str> {
+        shown
+            .iter()
+            .filter(|l| l.name == name)
+            .map(|l| l.value.as_str())
+            .collect()
+    };
+    assert_eq!(of("content-security-policy"), ["default-src 'none'"]);
+    assert_eq!(of("referrer-policy"), ["no-referrer"], "kept from S");
+    assert_eq!(of("x-delta-only"), ["1"]);
+    assert!(!shown.iter().any(|l| l.is("content-type")), "H-66");
+    assert_eq!(stored_fields(&effects), shown, "the entry stores them");
+}
+
+#[test]
+fn rqp_engine_page_fields_patched_document_without_a_csp_keeps_the_csp_of_s() {
+    let s = scoped(DELTA);
+    let stored = entry_of(&s, &[line("Content-Security-Policy", NONCE_CSP)]);
+    let (mut engine, id, _) = sent(config(), Some(nonce_of(DELTA)), lookup(Some(stored), None));
+    let effects = respond(&mut engine, id, 1, 0, 200, &fields(DELTA), &body(DELTA));
+    assert_eq!(results(&effects), [(RqpOutcome::Patched, None)]);
+    let shown = shown_fields(&effects);
+    let csp: Vec<&FieldLine> = shown
+        .iter()
+        .filter(|l| l.is("content-security-policy"))
+        .collect();
+    assert_eq!(csp, [&line("content-security-policy", NONCE_CSP)]);
+    assert_eq!(stored_fields(&effects), shown, "the entry stores them");
 }
 
 #[test]
@@ -273,6 +307,110 @@ fn rqp_engine_page_fields_304_that_replaces_a_name_stays_under_the_gate() {
     let shown = shown_fields(&effects);
     assert_eq!(names(&shown), ["x-a", "x-b", "x-c", "x-d"]);
     assert_eq!(shown[0].value, "short");
+}
+
+/// DL-257: lines that are not valid field lines: a protected field with a
+/// control byte, another field with a line break, a name that is not a
+/// token.
+fn invalid_lines() -> [FieldLine; 3] {
+    [
+        line("Content-Security-Policy", "default-src 'self'\u{1}"),
+        line("X-Note", "a\r\nb"),
+        line("X Bad", "1"),
+    ]
+}
+
+/// No `Show`, a normal load, the result `outcome` with no code, and one
+/// write: the removal of the entry that the lookup saw (`expect`).
+fn assert_loads_normally_and_removes(effects: &[RqpEffect], outcome: RqpOutcome, expect: Expect) {
+    assert!(
+        !effects.iter().any(|e| matches!(e, RqpEffect::Show { .. })),
+        "{effects:?}"
+    );
+    assert!(effects.contains(&RqpEffect::LoadUrl), "{effects:?}");
+    assert_eq!(results(effects), [(outcome, None)]);
+    let [txn] = writes(effects)[..] else {
+        panic!("{effects:?}");
+    };
+    assert!(matches!(txn.op, TxnOp::Remove { .. }), "{:?}", txn.op);
+    assert_eq!(txn.pre.entry, expect);
+}
+
+#[test]
+fn rqp_engine_page_fields_invalid_line_of_f_loads_normally() {
+    // DL-257: dropping the line could drop the CSP; a normal load keeps the
+    // policy of the server. The lookup saw no entry: the write is the
+    // removal under `Absent` (it changes nothing).
+    for bad in invalid_lines() {
+        let (mut engine, id, _) = sent(config(), Some(nonce()), lookup(None, None));
+        let mut head = fields(STORED);
+        head.push(line("Referrer-Policy", "no-referrer"));
+        head.push(bad);
+        let effects = respond(&mut engine, id, 1, 0, 200, &head, &body(STORED));
+        assert_loads_normally_and_removes(&effects, RqpOutcome::Stored, Expect::Absent);
+    }
+}
+
+#[test]
+fn rqp_engine_page_fields_invalid_line_of_the_delta_loads_normally_and_removes_s() {
+    for bad in invalid_lines() {
+        let s = scoped(DELTA);
+        let stored = entry_of(&s, &[line("Content-Security-Policy", "default-src 'self'")]);
+        let (mut engine, id, _) = sent(config(), Some(nonce_of(DELTA)), lookup(Some(stored), None));
+        let mut delta = fields(DELTA);
+        delta.push(bad);
+        let effects = respond(&mut engine, id, 1, 0, 200, &delta, &body(DELTA));
+        assert_loads_normally_and_removes(&effects, RqpOutcome::Patched, Expect::Version(VERSION));
+    }
+}
+
+#[test]
+fn rqp_engine_page_fields_invalid_line_of_a_304_loads_normally_and_removes_s() {
+    for bad in invalid_lines() {
+        let s = scoped(NOT_MODIFIED);
+        let stored = entry_of(
+            &s,
+            &[
+                line("cache-control", "max-age=60"),
+                line("Content-Security-Policy", NONCE_CSP),
+            ],
+        );
+        let (mut engine, id, _) = sent(config(), Some(nonce()), lookup(Some(stored), None));
+        let mut head = confirm(NOT_MODIFIED);
+        head.push(bad);
+        let effects = respond(&mut engine, id, 1, 0, 304, &head, b"");
+        assert_loads_normally_and_removes(
+            &effects,
+            RqpOutcome::NotModified,
+            Expect::Version(VERSION),
+        );
+    }
+}
+
+#[test]
+fn rqp_engine_page_fields_damaged_stored_line_loads_normally_and_removes_s() {
+    // A damaged record: S has a stored line that a commit never writes. P
+    // and S after a `304` would show the page without it.
+    for bad in invalid_lines() {
+        // P.
+        let s = scoped(DELTA);
+        let mut stored = entry_of(&s, &[line("Content-Security-Policy", "default-src 'self'")]);
+        stored.body.fields.push(bad.clone());
+        let (mut engine, id, _) = sent(config(), Some(nonce_of(DELTA)), lookup(Some(stored), None));
+        let effects = respond(&mut engine, id, 1, 0, 200, &fields(DELTA), &body(DELTA));
+        assert_loads_normally_and_removes(&effects, RqpOutcome::Patched, Expect::Version(VERSION));
+        // S after a `304`.
+        let s = scoped(NOT_MODIFIED);
+        let mut stored = entry_of(&s, &[line("cache-control", "max-age=60")]);
+        stored.body.fields.push(bad);
+        let (mut engine, id, _) = sent(config(), Some(nonce()), lookup(Some(stored), None));
+        let effects = respond(&mut engine, id, 1, 0, 304, &confirm(NOT_MODIFIED), b"");
+        assert_loads_normally_and_removes(
+            &effects,
+            RqpOutcome::NotModified,
+            Expect::Version(VERSION),
+        );
+    }
 }
 
 #[test]

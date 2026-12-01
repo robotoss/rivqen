@@ -29,19 +29,22 @@
 //!   goes with it;
 //! - a line that is not a valid field line ([`is_valid_field_line`], DL-226
 //!   (b)): its name is not an RFC 9110 token, or its value has a control
-//!   byte other than HTAB.
+//!   byte other than HTAB. (The record does not show or store a field set
+//!   that has such a line at all, DL-257: `record::entry_fields`.)
 //!
-//! The difference to the legacy filter: CL-21 drops the field that
+//! The differences to the legacy filter: CL-21 drops the field that
 //! `sonic-etag-key` names (the legacy etag field). RQP does not read that
-//! line as a pointer: it drops the `sonic-etag-key` line and `ETag`.
+//! line as a pointer: it drops the `sonic-etag-key` line and `ETag`. And
+//! [`PROTECTED_FIELDS`] has seven names more than the legacy list (DL-258),
+//! so a `Connection` token that names one of them does not drop it here.
 //!
 //! Names and `Connection` tokens compare ASCII case-insensitively. The kept
 //! lines have their names in ASCII lowercase and are in a stable order by
 //! name: the lines of one name keep their response order. Values are not
 //! changed.
 //!
-//! [`merge_page_fields`] is the field update of a `304` (as legacy CL-17,
-//! RFC 9111 section 4.3.4): each name of the page fields of the `304`
+//! [`merge_page_fields`] is the field update of a `304` and of a delta
+//! (DL-256) (as legacy CL-17, RFC 9111 section 4.3.4): each name of the page fields of the `304`
 //! replaces all stored lines of that name; the other stored lines stay. The
 //! stored lines pass [`page_fields`] again (a stored record can be old or
 //! damaged).
@@ -101,11 +104,11 @@ pub const CL21_FIELDS: [&str; 24] = [
 /// the etag field (`etag`) and `content-type` (H-66). Lower case.
 pub const RQP_ONLY_FIELDS: [&str; 2] = ["etag", CONTENT_TYPE];
 
-/// The protected fields of DL-226 (a), lower case: the security fields of a
-/// page. A `Connection` line never takes them out of the page fields. Every
-/// name that starts with [`PROTECTED_FIELD_PREFIX`] is protected too;
-/// [`is_protected_field`] tests both.
-pub const PROTECTED_FIELDS: [&str; 7] = [
+/// The protected fields of DL-226 (a) and DL-258, lower case: the security
+/// fields of a page. A `Connection` line never takes them out of the page
+/// fields. Every name that starts with [`PROTECTED_FIELD_PREFIX`] is
+/// protected too; [`is_protected_field`] tests both.
+pub const PROTECTED_FIELDS: [&str; 14] = [
     "content-security-policy",
     "content-security-policy-report-only",
     "x-frame-options",
@@ -113,6 +116,14 @@ pub const PROTECTED_FIELDS: [&str; 7] = [
     "permissions-policy",
     "referrer-policy",
     "strict-transport-security",
+    // DL-258.
+    "feature-policy",
+    "origin-agent-cluster",
+    "document-policy",
+    "document-isolation-policy",
+    "integrity-policy",
+    "x-xss-protection",
+    "reporting-endpoints",
 ];
 
 /// Every field name that starts with this text (ASCII case-insensitive) is
@@ -212,9 +223,9 @@ pub fn page_fields(fields: &[FieldLine]) -> Vec<FieldLine> {
 }
 
 /// H-169 (as legacy CL-17; RFC 9111 section 4.3.4): the page fields of a
-/// stored entry after a `304` with the field lines `response`. The page
-/// fields of the `304` ([`page_fields`]) replace every stored line of their
-/// names; the other stored lines stay after [`page_fields`]. Names in ASCII
+/// stored entry after a `304` or a delta (DL-256) with the field lines
+/// `response`. The page fields of the response ([`page_fields`]) replace
+/// every stored line of their names; the other stored lines stay after [`page_fields`]. Names in ASCII
 /// lowercase, stable order by name.
 #[must_use]
 pub fn merge_page_fields(stored: &[FieldLine], response: &[FieldLine]) -> Vec<FieldLine> {
@@ -244,7 +255,8 @@ pub fn head_limits() -> (usize, usize) {
 
 /// True when `fields` passes the head gate ([`head_limits`]). The page
 /// fields of F always pass it (they are a part of a head that passed it);
-/// the merge of a `304` can be larger than each of its inputs.
+/// the merge of a `304` or of a delta (DL-256) can be larger than each of
+/// its inputs.
 #[must_use]
 pub fn within_head_limits(fields: &[FieldLine]) -> bool {
     let (max_line, max_total) = head_limits();

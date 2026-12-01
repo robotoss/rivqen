@@ -1,6 +1,6 @@
 # ADR-018: Streamed delivery against the RQP checks
 
-- Status: **Proposed — the human decides in WP-09 (Q-B)**
+- Status: **Accepted** (human, 2026-12-01, H-170)
 - Date: 2026-11-30
 - Owner: WP-09 (S1 writes the draft; S2 builds the decision)
 - Reviewers: security reviewer (before the human), architecture lead, Android SDK owner (WP-10), iOS SDK owner (WP-11)
@@ -258,7 +258,7 @@ Cost of the recommendation: no progressive RQP page in WP-09. A later move to (b
 
 ## Decision
 
-Not decided. The security review of this draft is done (2026-11-30). The human decides Q-B in WP-09.
+<Badge type="info" text="DESIGN" /> **Accepted (H-170, human, 2026-12-01): option (a).** Only legacy streams the intercept answer before the end of its checks (CL-20). The RQP full document F stays buffered until `decide` ends, until a measurement shows a gain in the first paint. The byte channel can carry a streamed F later without an ABI change. The security review of the draft (2026-11-30) agreed. Options (b) to (d) stay recorded with their rules for a later decision.
 
 ## Consequences
 

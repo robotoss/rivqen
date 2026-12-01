@@ -1,6 +1,6 @@
 # ADR-019: The ABI of rivqen-ffi
 
-- Status: **Proposed — the human decides in WP-09 (Q-A)**
+- Status: **Accepted** (human, 2026-12-01, H-171, H-172, H-173)
 - Date: 2026-11-30
 - Owner: WP-09 (S1 writes the draft; S2 builds the decision)
 - Reviewers: architecture lead, security reviewer, Android SDK owner (WP-10), iOS SDK owner (WP-11)
@@ -333,7 +333,11 @@ The cause (`Error::source`) never crosses (ADR-017). `RivqenError` boxes its con
 
 ## Decision
 
-Not decided. The human decides Q-A in WP-09, together with ADR-009.
+<Badge type="info" text="DESIGN" /> **Accepted (2026-12-01, the human), with the recommended option of every point:**
+
+- **H-171**, points 1 to 6 as one package: own closed UniFFI records and one engine object with a `Mutex`; `Now` as a record; the session handle as a record `{ id, generation }` and the stream handle as `u64`; the T-06 byte channel as the ABI of ADR-009 (with ADR-009 Accepted); the C ABI write on both platforms; a caught panic closes the engine with `INTERNAL_ERROR`, no panic hook; the log queue `take_log` with no callback and the origin only in log records.
+- **H-172**, point 7: `rivqen-store` is in the FFI library in WP-09, behind its own store object and lock; the key port `KeyProvider` is a callback interface of the platform, the one exception to FFI-06, and it calls no Rivqen function.
+- **H-173**, point 8: `reload`, the grouped `on_memory_pressure` that fails the buffering sessions, and the ABI version check of FFI-08 in S2; the bridge patch (Q-C) moves to WP-12, and the FFI map fails closed on `ApplyDataPatch`.
 
 ## Consequences
 

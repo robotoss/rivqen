@@ -1,6 +1,6 @@
 # ADR-009: Streaming ABI and buffer ownership
 
-- Status: **Proposed — decided in WP-09** (H-127)
+- Status: **Accepted** (human, 2026-12-01, H-171, with [ADR-019](/engineering/architecture/adr/ADR-019-ffi-abi))
 - Date: 2026-11-08
 - Owner: WP-09; WP-04 adds the data
 - Reviewers: architecture lead, security reviewer, Android SDK owner (WP-10), iOS SDK owner (WP-11)
@@ -109,7 +109,7 @@ Cost of the recommendation: the core keeps a bounded buffer for unread bytes; th
 
 ## Decision
 
-Not decided. **Decided in WP-09** (H-127), after [ADR-002](/engineering/architecture/adr/ADR-002-ffi-technology). With ADR-002 option 1 (UniFFI only), this ADR changes to option 4.
+<Badge type="info" text="DESIGN" /> **Accepted (H-171, human, 2026-12-01): option 1, pull into a buffer of the caller.** The "no bytes yet" code is `PENDING` (2). A failure is `FAILED` (−2) with the catalog number (1 to 20, the order of `ErrorCode::ALL`) in the out value, never `END`. The ABI has no sequence number: one reader per stream, bytes in the order of the calls. The write call is `rq_stream_write` on Android and iOS. The exports, the status values and the pointer contracts are in [FFI boundary](/engineering/core/ffi) §8 and `crates/rivqen-ffi/include/rivqen_stream.h`. Only legacy streams before the end of its checks; the RQP full document stays buffered ([ADR-018](/engineering/architecture/adr/ADR-018-streamed-delivery), H-170).
 
 <Badge type="info" text="DESIGN" /> [ADR-019](/engineering/architecture/adr/ADR-019-ffi-abi) proposes the decision (Q-A of WP-09): option 1, with `PENDING` (2) as the "no bytes yet" code, `FAILED` (−2) with the catalog number in the out value, no sequence number in the ABI, and `rq_stream_write` on both platforms.
 

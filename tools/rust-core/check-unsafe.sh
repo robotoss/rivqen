@@ -43,6 +43,28 @@ if [ -d "$ffi" ]; then
     echo "$found" | sed 's/^/  /' >&2
     status=1
   fi
+  # DL-259: exactly one allow, on `pub mod abi;` in lib.rs; no other unsafe in
+  # lib.rs; no #[path], no include!, no build.rs (each could move unsafe code
+  # past the word check above).
+  allows=$(grep -rn 'allow(unsafe_code)' "$ffi/src" | grep -v '^[^:]*:[0-9]*: *//' | wc -l | tr -d ' ')
+  if [ "$allows" != 1 ] || ! awk '/allow\(unsafe_code\)/{getline n; if (n ~ /^pub mod abi;$/) ok=1} END{exit !ok}' "$ffi/src/lib.rs"; then
+    echo "check-unsafe: rivqen-ffi: allow(unsafe_code) must appear once, on pub mod abi; in src/lib.rs" >&2
+    status=1
+  fi
+  if found=$(grep -nw 'unsafe' "$ffi/src/lib.rs" | grep -v -e '^[0-9]*: *//' -e 'allow(unsafe_code)' -e 'deny(unsafe_code)'); then
+    echo "check-unsafe: rivqen-ffi: unsafe code in src/lib.rs:" >&2
+    echo "$found" | sed 's/^/  /' >&2
+    status=1
+  fi
+  if found=$(grep -rnE '#\[path|include!' "$ffi/src"); then
+    echo "check-unsafe: rivqen-ffi: #[path] or include! in src/:" >&2
+    echo "$found" | sed 's/^/  /' >&2
+    status=1
+  fi
+  if [ -e "$ffi/build.rs" ]; then
+    echo "check-unsafe: rivqen-ffi: a build.rs is not allowed" >&2
+    status=1
+  fi
 fi
 if [ "$count" -eq 0 ]; then
   echo "check-unsafe: no crates found under crates/" >&2

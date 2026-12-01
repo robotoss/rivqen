@@ -423,31 +423,23 @@ proptest! {
 }
 
 /// The same answers as the legacy filter of CL-21, without `Content-Type`,
-/// the `sonic-etag-key` pointer and the protected names of DL-258 (module
-/// documentation of `rqp::fields`): the two lists cannot drift apart while
-/// both exist, other than by the names of DL-258.
+/// and the `sonic-etag-key` pointer (module documentation of `rqp::fields`):
+/// the two lists cannot drift apart while both exist (DL-258, DL-260).
 #[cfg(feature = "legacy")]
 mod legacy_equivalence {
     use proptest::prelude::*;
     use rivqen_model::http::FieldLine;
     use rivqen_session::rqp::fields as rqp;
 
-    use super::{DL_258_FIELDS, field_lines};
+    use super::field_lines;
 
     #[test]
     fn rqp_fields_lists_are_the_lists_of_cl_21() {
         use rivqen_proto_legacy::fields as legacy;
         assert_eq!(rqp::CL21_FIELDS, legacy::NOT_PAGE_FIELDS);
-        // The legacy list, then the names of DL-258 (RQP only).
-        let (cl21, dl258) = rqp::PROTECTED_FIELDS.split_at(legacy::PROTECTED_FIELDS.len());
-        assert_eq!(cl21, legacy::PROTECTED_FIELDS);
-        assert_eq!(dl258, DL_258_FIELDS);
+        // DL-258 applies to both lists (DL-260).
+        assert_eq!(rqp::PROTECTED_FIELDS, legacy::PROTECTED_FIELDS);
         assert_eq!(rqp::PROTECTED_FIELD_PREFIX, legacy::PROTECTED_FIELD_PREFIX);
-    }
-
-    /// A name of DL-258 (protected in RQP only), ASCII case-insensitive.
-    fn is_dl_258(name: &str) -> bool {
-        DL_258_FIELDS.iter().any(|n| name.eq_ignore_ascii_case(n))
     }
 
     fn without_content_type(fields: Vec<FieldLine>) -> Vec<FieldLine> {
@@ -465,7 +457,7 @@ mod legacy_equivalence {
             use rivqen_proto_legacy::fields as legacy;
             let fields: Vec<FieldLine> = fields
                 .into_iter()
-                .filter(|l| !l.is("sonic-etag-key") && !is_dl_258(&l.name))
+                .filter(|l| !l.is("sonic-etag-key"))
                 .collect();
             prop_assert_eq!(
                 rqp::page_fields(&fields),

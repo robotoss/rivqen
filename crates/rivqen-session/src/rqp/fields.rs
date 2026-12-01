@@ -34,9 +34,8 @@
 //!
 //! The differences to the legacy filter: CL-21 drops the field that
 //! `sonic-etag-key` names (the legacy etag field). RQP does not read that
-//! line as a pointer: it drops the `sonic-etag-key` line and `ETag`. And
-//! [`PROTECTED_FIELDS`] has seven names more than the legacy list (DL-258),
-//! so a `Connection` token that names one of them does not drop it here.
+//! line as a pointer: it drops the `sonic-etag-key` line and `ETag`. The
+//! protected names are the same in both filters (DL-258, DL-260).
 //!
 //! Names and `Connection` tokens compare ASCII case-insensitively. The kept
 //! lines have their names in ASCII lowercase and are in a stable order by

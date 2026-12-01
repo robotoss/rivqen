@@ -93,12 +93,12 @@ pub const NOT_PAGE_FIELDS: [&str; 24] = [
     "authentication-info",
 ];
 
-/// The protected fields of DL-226 (a), lower case: the security fields of a
-/// page. One response field line (`sonic-etag-key` or a `Connection` token)
+/// The protected fields of DL-226 (a) and DL-258 (also for legacy, DL-260),
+/// lower case: the security fields of a page. One response field line (`sonic-etag-key` or a `Connection` token)
 /// must never take them out of the page fields. Every name that starts with
 /// [`PROTECTED_FIELD_PREFIX`] is protected too; [`is_protected_field`] tests
 /// both.
-pub const PROTECTED_FIELDS: [&str; 7] = [
+pub const PROTECTED_FIELDS: [&str; 14] = [
     "content-security-policy",
     "content-security-policy-report-only",
     "x-frame-options",
@@ -106,6 +106,14 @@ pub const PROTECTED_FIELDS: [&str; 7] = [
     "permissions-policy",
     "referrer-policy",
     "strict-transport-security",
+    // DL-258.
+    "feature-policy",
+    "origin-agent-cluster",
+    "document-policy",
+    "document-isolation-policy",
+    "integrity-policy",
+    "x-xss-protection",
+    "reporting-endpoints",
 ];
 
 /// Every field name that starts with this text (ASCII case-insensitive) is

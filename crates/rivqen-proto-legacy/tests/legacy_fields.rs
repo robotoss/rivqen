@@ -68,7 +68,7 @@ fn legacy_page_fields_list_is_the_list_of_cl_21() {
 }
 
 #[test]
-fn legacy_protected_fields_are_the_list_of_dl_226() {
+fn legacy_protected_fields_are_the_list_of_dl_226_and_dl_258() {
     let mut names = PROTECTED_FIELDS.to_vec();
     names.sort_unstable();
     assert_eq!(
@@ -76,11 +76,18 @@ fn legacy_protected_fields_are_the_list_of_dl_226() {
         [
             "content-security-policy",
             "content-security-policy-report-only",
+            "document-isolation-policy",
+            "document-policy",
+            "feature-policy",
+            "integrity-policy",
+            "origin-agent-cluster",
             "permissions-policy",
             "referrer-policy",
+            "reporting-endpoints",
             "strict-transport-security",
             "x-content-type-options",
             "x-frame-options",
+            "x-xss-protection",
         ]
     );
     assert_eq!(PROTECTED_FIELD_PREFIX, "cross-origin-");

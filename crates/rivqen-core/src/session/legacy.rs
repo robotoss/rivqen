@@ -40,6 +40,7 @@ pub(super) fn inputs(event: Event, slot: &Slot) -> Vec<Input> {
             partition_epoch: result.request_epoch,
             site_epoch: result.site_epoch,
         }))],
+        Event::CacheFailed => vec![Input::LookupFailed],
         Event::HttpResponseHead(meta) => slot
             .exchange(meta.request)
             .map(|exchange| Input::ResponseHead {

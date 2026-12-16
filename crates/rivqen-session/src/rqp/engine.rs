@@ -48,6 +48,11 @@
 //! # Effects of a session (session FSM section 6)
 //!
 //! - The open: `Lookup` and `ScheduleTimer` of the lookup deadline.
+//! - A failed lookup (`LookupFailed`, H-179, DL-266) while the session
+//!   waits for it: `Send` of the request as a miss (no S, no delta offer)
+//!   and `ScheduleTimer`. From then on the session gives no `Cache` effect,
+//!   and a later lookup answer gives no effect. In the network state a
+//!   failed lookup gives no effect.
 //! - The lookup answer: `Send` of the request (also for a fresh S,
 //!   DL-234 (b)) and `ScheduleTimer` of its head deadline.
 //! - The first head of the current exchange: `ScheduleTimer` of its total
@@ -233,6 +238,10 @@ impl fmt::Debug for RqpResponseHead {
 pub enum RqpInput {
     /// The answer to [`RqpEffect::Lookup`].
     Lookup(Box<RqpLookup>),
+    /// The read of [`RqpEffect::Lookup`] failed (H-179): the storage gave
+    /// an error, not an answer. A session that waits for its lookup sends
+    /// its request at once as a miss and writes nothing (DL-266).
+    LookupFailed,
     /// The status and the field lines of a response.
     ResponseHead(Box<RqpResponseHead>),
     /// Body bytes of a response, in order.
@@ -264,6 +273,7 @@ impl fmt::Debug for RqpInput {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Lookup(lookup) => f.debug_tuple("Lookup").field(lookup).finish(),
+            Self::LookupFailed => f.write_str("LookupFailed"),
             Self::ResponseHead(head) => f.debug_tuple("ResponseHead").field(head).finish(),
             Self::BodyChunk { exchange, bytes } => f
                 .debug_struct("BodyChunk")

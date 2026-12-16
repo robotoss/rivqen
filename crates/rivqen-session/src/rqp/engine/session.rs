@@ -118,6 +118,15 @@ enum State {
     },
 }
 
+/// The cache write of a session (H-179).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Write {
+    /// The session writes its decisions.
+    On,
+    /// A cache read failed: the session writes nothing until it ends.
+    Off,
+}
+
 /// One RQP session.
 pub(super) struct Session {
     /// The URL of the navigation.
@@ -139,6 +148,10 @@ pub(super) struct Session {
     shown: bool,
     /// A `Result` effect was given.
     result_given: bool,
+    /// `Off` after a failed opening read (H-179, DL-266): the session
+    /// writes nothing, and a later lookup answer gives no effect.
+    /// [`Session::handle`] cuts every `Cache` effect.
+    write: Write,
     /// What the opening lookup gave (DL-238 CR-3): a `Stored` result
     /// replaces a usable S.
     opening_s: OpeningS,
@@ -212,6 +225,7 @@ impl Session {
             sends: 0,
             shown: false,
             result_given: false,
+            write: Write::On,
             opening_s: OpeningS::NotUsable,
         };
         (session, RqpEffect::ScheduleTimer(deadline))
@@ -233,7 +247,28 @@ impl Session {
     }
 
     /// One input (module documentation).
+    ///
+    /// The one point of the write switch (H-179): after a failed opening
+    /// read, every `Cache` effect of this input is cut.
     pub(super) fn handle(
+        &mut self,
+        config: &RqpEngineConfig,
+        now: Now,
+        input: RqpInput,
+        out: &mut Vec<RqpEffect>,
+    ) -> Fate {
+        let start = out.len();
+        let fate = self.route(config, now, input, out);
+        if self.write == Write::Off {
+            let mut tail = out.split_off(start);
+            tail.retain(|effect| !matches!(effect, RqpEffect::Cache(_)));
+            out.append(&mut tail);
+        }
+        fate
+    }
+
+    /// The input to its step (see [`Self::handle`]).
+    fn route(
         &mut self,
         config: &RqpEngineConfig,
         now: Now,
@@ -242,6 +277,7 @@ impl Session {
     ) -> Fate {
         match input {
             RqpInput::Lookup(lookup) => self.on_lookup(config, now, &lookup, out),
+            RqpInput::LookupFailed => self.on_lookup_failed(config, now, out),
             RqpInput::ResponseHead(head) => self.on_head(config, now, head, out),
             RqpInput::BodyChunk { exchange, bytes } => self.on_chunk(config, exchange, &bytes, out),
             RqpInput::BodyEnd { exchange } => self.on_end(config, now, exchange, out),
@@ -276,6 +312,11 @@ impl Session {
         out: &mut Vec<RqpEffect>,
     ) -> Fate {
         if let State::Network { opening, .. } = &self.state {
+            if self.write == Write::Off {
+                // DL-266: after a failed opening read the opening has no
+                // epochs to compare, and the session does not write.
+                return Fate::Stays;
+            }
             let same = opening.request_epoch == lookup.request_epoch
                 && opening.site_epoch == lookup.site_epoch
                 && (!self.public_asked || opening.public_epoch == lookup.public_epoch);
@@ -296,6 +337,41 @@ impl Session {
             &self.url,
             self.partition,
             opening.snapshot.as_ref().map(|(s, _)| s),
+            self.nonce,
+            false,
+        );
+        self.send(config, now, Box::new(opening), plan, out)
+    }
+
+    /// The failed opening read (H-179, DL-266): the request goes at once as
+    /// a miss (no S, so no validators and no delta offer), and the session
+    /// writes nothing. The opening has no epochs (they are never read: no
+    /// write and no later lookup check). Out of the lookup wait it changes
+    /// nothing.
+    fn on_lookup_failed(
+        &mut self,
+        config: &RqpEngineConfig,
+        now: Now,
+        out: &mut Vec<RqpEffect>,
+    ) -> Fate {
+        if !matches!(self.state, State::Lookup { .. }) {
+            return Fate::Stays;
+        }
+        self.write = Write::Off;
+        self.opening_s = OpeningS::NotUsable;
+        let opening = Opening {
+            request_epoch: Epoch(0),
+            public_epoch: Epoch(0),
+            site_epoch: Epoch(0),
+            request_version: None,
+            public_version: None,
+            snapshot: None,
+        };
+        let plan = plan_request(
+            &config.navigation,
+            &self.url,
+            self.partition,
+            None,
             self.nonce,
             false,
         );

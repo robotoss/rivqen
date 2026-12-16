@@ -218,6 +218,9 @@ pub(crate) struct Session {
     // --- generation (CL-35) ---
     pub(super) generation: u64,
     pub(super) refreshed: bool,
+    /// A cache read failed (H-179, DL-267): the session writes nothing
+    /// until it ends. [`Session::handle`] cuts every `Cache` effect.
+    write_off: bool,
     pub(super) kind: Option<Kind>,
 
     // --- web view (CL-20) ---
@@ -328,6 +331,7 @@ impl Session {
             awaited_heads: VecDeque::new(),
             generation: 0,
             refreshed: false,
+            write_off: false,
             kind: None,
             bound: false,
             ready: false,
@@ -409,10 +413,31 @@ impl Session {
     }
 
     /// One input. The engine never calls it for a stopped session.
+    ///
+    /// The one point of the write switch (H-179): when a cache read of the
+    /// session failed, every `Cache` effect of this input is cut.
     pub(crate) fn handle(&mut self, env: &Env<'_>, input: Input, out: &mut Vec<Effect>) -> Fate {
+        let start = out.len();
+        let fate = self.route(env, input, out);
+        if self.write_off {
+            let mut tail = out.split_off(start);
+            tail.retain(|effect| !matches!(effect, Effect::Cache(_)));
+            out.append(&mut tail);
+        }
+        fate
+    }
+
+    /// The input to its step (see [`Self::handle`]).
+    fn route(&mut self, env: &Env<'_>, input: Input, out: &mut Vec<Effect>) -> Fate {
         match input {
             Input::Lookup(result) => {
                 let fate = self.on_lookup(env, *result, out);
+                if fate != Fate::Stays {
+                    return fate;
+                }
+            }
+            Input::LookupFailed => {
+                let fate = self.on_lookup_failed(env, out);
                 if fate != Fate::Stays {
                     return fate;
                 }
@@ -537,10 +562,7 @@ impl Session {
         };
         if opening {
             if result.disabled {
-                // CL-08: the session does not open; nothing else.
-                self.stopped = true;
-                out.push(Effect::Closed);
-                return Fate::Gone;
+                return self.not_opened(out); // CL-08
             }
             self.partition_epoch = result.partition_epoch;
             self.site_epoch = result.site_epoch;
@@ -550,15 +572,52 @@ impl Session {
             self.close(out);
             return Fate::Stopped;
         }
+        self.after_lookup(env, result.entry, out);
+        Fate::Stays
+    }
+
+    /// The failed read of the lookup (H-179, DL-267). At the opening the
+    /// session does not open, as for a disabled key (CL-08). At a refresh
+    /// (CL-35) it is a miss: the generation goes on with no entry, the
+    /// epochs of the opening stay, and the session writes nothing until it
+    /// ends. Out of the lookup step it changes nothing.
+    fn on_lookup_failed(&mut self, env: &Env<'_>, out: &mut Vec<Effect>) -> Fate {
+        let Step::Lookup { opening } = self.step else {
+            return Fate::Stays;
+        };
+        if opening {
+            return self.not_opened(out);
+        }
+        self.write_off = true;
+        self.after_lookup(env, None, out);
+        Fate::Stays
+    }
+
+    /// The step after the lookup of a generation with the entry `entry`:
+    /// the cookie read (CL-11 item 1), or without a network the cached page
+    /// or a normal load (CL-10).
+    fn after_lookup(&mut self, env: &Env<'_>, entry: Option<StoredEntry>, out: &mut Vec<Effect>) {
         if self.network_valid {
             self.step = Step::Cookie {
-                stored: result.entry.map(Box::new),
+                stored: entry.map(Box::new),
             };
             out.push(Effect::ReadCookie);
         } else {
-            self.without_network(env, result.entry.as_ref(), out);
+            self.without_network(env, entry.as_ref(), out);
         }
-        Fate::Stays
+    }
+
+    /// The session does not open (CL-08 a disabled key, DL-267 a failed
+    /// opening read): each waiting intercept gets `AnswerNull` in arrival
+    /// order (DL-268), then `Closed`. No result, no write; the key is free
+    /// at once.
+    fn not_opened(&mut self, out: &mut Vec<Effect>) -> Fate {
+        for intercept in core::mem::take(&mut self.waiting) {
+            out.push(Effect::AnswerNull(intercept));
+        }
+        self.stopped = true;
+        out.push(Effect::Closed);
+        Fate::Gone
     }
 
     /// CL-10: no request and no cookie call; the cached page or a normal

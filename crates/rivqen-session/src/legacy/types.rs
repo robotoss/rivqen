@@ -160,6 +160,11 @@ impl fmt::Debug for LookupResult {
 pub enum Input {
     /// The answer to [`Effect::Lookup`].
     Lookup(Box<LookupResult>),
+    /// The read of [`Effect::Lookup`] failed (H-179, DL-267): the storage
+    /// gave an error, not an answer. At the opening the session does not
+    /// open, as for a disabled key (CL-08); at a refresh (CL-35) it works
+    /// as a miss, and the session writes nothing until it ends.
+    LookupFailed,
     /// The answer to [`Effect::ReadCookie`]: the cookie of the session URL
     /// (`None` or empty: no `cookie` field, CL-11).
     Cookie(Option<String>),
@@ -221,6 +226,7 @@ impl fmt::Debug for Input {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Lookup(result) => f.debug_tuple("Lookup").field(result).finish(),
+            Self::LookupFailed => f.write_str("LookupFailed"),
             Self::Cookie(cookie) => f
                 .debug_tuple("Cookie")
                 .field(&cookie.as_ref().map(String::len))

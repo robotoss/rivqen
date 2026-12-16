@@ -61,7 +61,6 @@ fn core_session_config_rqp_engine_gets_the_settings_and_the_limits() {
         rqp.navigation.limits.template().max_document_bytes(),
         2 * 1024 * 1024
     );
-    assert_eq!(rqp.max_document_bytes, 2 * 1024 * 1024);
     assert_eq!(rqp.max_sessions, 3);
     assert_eq!(rqp.deadlines, Deadlines::from_limits(&limits));
     assert_eq!(
@@ -549,4 +548,125 @@ fn core_session_debug_open_request_has_exact_text_without_url_or_nonce() {
         "OpenRequest { url_len: 0, partition: PartitionId(03030303), anonymous: false, \
          network_valid: true, platform_fields: 0, nonce: false, .. }"
     );
+}
+
+// --- reload (FSM-01, H-177) and the request map ------------------------------
+
+#[test]
+fn core_reload_last_generation_fails_closed() {
+    // FSM-01: no generation is given twice; at the last one the session
+    // ends as a defect ends it, and the same handle comes back.
+    let mut engine = rqp_engine();
+    let url = "https://shop.example.com/catalog";
+    let (handle, _) = engine.open(now(), open_request(url));
+    engine
+        .sessions
+        .slots
+        .get_mut(&handle.id())
+        .unwrap()
+        .generation = u32::MAX;
+    let last = SessionHandle::new(handle.id(), u32::MAX);
+    let (back, actions) = engine.reload(now(), last, Some([1; 16]), true);
+    assert_eq!(back, last);
+    let [
+        Action::LoadNormally(load),
+        Action::Result(_),
+        Action::SessionClosed,
+    ] = actions.as_slice()
+    else {
+        panic!("{actions:?}");
+    };
+    assert_eq!(load.url, url);
+    assert_eq!(engine.sessions.len(), 0, "the slot goes");
+    assert!(!engine.rqp.is_buffering(SessionId(0)));
+    assert_eq!(engine.reload(now(), last, None, true), (last, Vec::new()));
+}
+
+#[test]
+fn core_reload_rqp_slot_without_its_session_fails_closed() {
+    // The invariant "an open RQP slot names an open RQP session" broken:
+    // a normal load and the close, no new session.
+    let (mut engine, handle) = engine_with_slot();
+    let (back, actions) = engine.reload(now(), handle, None, true);
+    assert_eq!(back, handle);
+    assert_eq!(
+        actions,
+        vec![
+            Action::LoadNormally(LoadUrl {
+                url: "https://shop.example.com/".to_owned()
+            }),
+            Action::SessionClosed
+        ]
+    );
+    assert_eq!(engine.sessions.len(), 0);
+}
+
+#[cfg(feature = "legacy")]
+#[test]
+fn core_reload_legacy_last_generation_frees_the_key() {
+    let mut engine = mixed_engine(MAX_HANDLES);
+    let url = "https://legacy.example.com/a";
+    let (handle, _) = engine.open(now(), open_request(url));
+    engine
+        .sessions
+        .slots
+        .get_mut(&handle.id())
+        .unwrap()
+        .generation = u32::MAX;
+    let last = SessionHandle::new(handle.id(), u32::MAX);
+    let (back, actions) = engine.reload(now(), last, None, true);
+    assert_eq!(back, last);
+    let [
+        Action::LoadNormally(_),
+        Action::Result(_),
+        Action::SessionClosed,
+    ] = actions.as_slice()
+    else {
+        panic!("{actions:?}");
+    };
+    assert_eq!(engine.sessions.len(), 0, "the slot goes");
+    // The destroy freed the key (CL-07): the same key opens again.
+    let (_, actions) = engine.open(now(), open_request(url));
+    assert!(
+        matches!(actions.as_slice(), [Action::CacheLookup(_)]),
+        "{actions:?}"
+    );
+}
+
+#[cfg(feature = "legacy")]
+#[test]
+fn core_reload_legacy_full_request_map_drops_its_oldest_entry() {
+    // A legacy session sends one request per generation (CL-35): a full
+    // map makes room for the new request instead of failing the session.
+    let mut slot = Slot::new(Kind::Legacy(SessionId(1)), String::new());
+    for n in 0..MAX_REQUESTS_PER_SESSION as u64 {
+        slot.requests.push((RequestId::new(100 + n), ExchangeId(n)));
+    }
+    let mut ids = RequestIds::new();
+    let mut out = Out::new(&mut slot, &mut ids, false);
+    let id = out.request(ExchangeId(50));
+    assert_eq!(id, Some(RequestId::FIRST));
+    assert_eq!(slot.requests.len(), MAX_REQUESTS_PER_SESSION);
+    assert_eq!(
+        slot.requests.first(),
+        Some(&(RequestId::new(101), ExchangeId(1)))
+    );
+    assert_eq!(
+        slot.requests.last(),
+        Some(&(RequestId::FIRST, ExchangeId(50)))
+    );
+    assert_eq!(slot.exchange(RequestId::new(100)), None, "the oldest went");
+}
+
+#[test]
+fn core_reload_rqp_full_request_map_takes_no_id() {
+    let mut slot = Slot::new(Kind::Rqp(SessionId(1)), String::new());
+    for n in 0..MAX_REQUESTS_PER_SESSION as u64 {
+        slot.requests.push((RequestId::new(100 + n), ExchangeId(n)));
+    }
+    let mut ids = RequestIds::new();
+    let mut out = Out::new(&mut slot, &mut ids, false);
+    assert_eq!(out.request(ExchangeId(50)), None);
+    assert_eq!(ids.next, Some(RequestId::FIRST), "no id was taken");
+    assert_eq!(slot.requests.len(), MAX_REQUESTS_PER_SESSION);
 }

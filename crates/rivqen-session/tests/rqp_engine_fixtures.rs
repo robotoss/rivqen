@@ -84,9 +84,6 @@ const M1_LOAD_URL: [&str; 6] = [
     "FX-RQ-C25-FINAL-HOST-CASE",
 ];
 const PUBLIC_ORIGIN: &str = "https://shop.example.com";
-/// The buffer limit of the run: larger than every fixture body, so that the
-/// checks of `decide` (the template and patch limits) decide.
-const MAX_DOCUMENT: usize = 64 << 20;
 
 fn request_partition() -> PartitionId {
     PartitionId::from_bytes([7; 32])
@@ -122,7 +119,6 @@ fn config_of(inputs: &ClientInputs) -> RqpEngineConfig {
             authenticated_cache: false,
             limits: PatchLimits::new(MAX_PATCH_BYTES, TemplateLimits::default()),
         },
-        max_document_bytes: MAX_DOCUMENT,
         max_sessions: 1,
         deadlines: Deadlines {
             head_ms: 1_000,

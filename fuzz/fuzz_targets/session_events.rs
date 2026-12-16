@@ -37,11 +37,12 @@
 //! | 7 | handle, request, kind | `HttpFailed` |
 //! | 8 | handle, seconds | `Tick` after the time moves |
 //! | 9 | handle, which | a web view event or `Intercept` |
-//! | 10, 15 | handle, how | `cancel`, `NavigationCancelled`, `PartitionChanged` |
+//! | 10 | handle, how | `cancel`, `NavigationCancelled`, `PartitionChanged` |
 //! | 11 | other partition bit | `on_partition_changed` |
-//! | 12 | — | `on_memory_pressure` |
+//! | 12 | — | `on_memory_pressure` (`Moderate`, then `Critical`) |
 //! | 13 | status (u16), field count, fields, body (u16 length) | a raw response for later steps |
 //! | 14 | flags (legacy, other partition, nonce, cancel at the end), response, pieces, ready | a whole navigation |
+//! | 15 | handle, flags (nonce, no network) | `reload` (FSM-01, H-177) |
 //!
 //! The responses: the RQP full document of `page-a`, the delta to
 //! `page-b`, a `304` with the etag of `page-a`, a `public` document, a
@@ -70,6 +71,15 @@
 //!   gives no error. A partition change gives first the one revoke of the
 //!   partition under the handle id 0 (a maintenance write), then only
 //!   sessions of that partition, in handle order, each closed.
+//! - `reload` keeps the id and gives a later generation, never an old one;
+//!   a closed handle gives itself back with no action, and so does the
+//!   handle before a reload (its events and `cancel` give no action). An
+//!   RQP reload is a new navigation (two requests and one page again); a
+//!   legacy reload allows one more request.
+//! - `on_memory_pressure`: `Moderate` gives no group; `Critical` gives one
+//!   group per stopped session, in handle order, each of an open session
+//!   that it closes, each with a result that names
+//!   `MEMORY_BUDGET_EXCEEDED`, and no cache write.
 //! - No `Debug` text of an action holds the host or the path.
 //! - After the steps, a drain answers the lookups and cookie reads, gives
 //!   a `Tick` after every deadline and `WebViewReady`: then every RQP
@@ -92,6 +102,7 @@ use rivqen_core::event::{
     ResponseMeta, Snapshot,
 };
 use rivqen_core::session::{Now, OpenRequest, Presentation, SessionHandle};
+use rivqen_model::error::ErrorCode;
 use rivqen_model::http::FieldLine;
 use rivqen_model::ids::{PartitionId, RequestId};
 use rivqen_model::safe::Secret;
@@ -281,6 +292,8 @@ struct Track {
     lookups: VecDeque<LookupSpec>,
     cookie: bool,
     opening: Option<Epoch>,
+    /// The reloads of a legacy session (one request each).
+    reloads: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -338,7 +351,10 @@ fn check(track: &mut Track, actions: &[Action], cause: Cause) {
                         assert_eq!(spec.fallback, track.sends.len() == 2);
                     }
                     Proto::Legacy => {
-                        assert!(track.sends.len() <= 1, "a second legacy request");
+                        assert!(
+                            track.sends.len() <= 1 + track.reloads,
+                            "a second legacy request in a generation"
+                        );
                         assert!(!spec.fallback);
                     }
                     Proto::None => panic!("a request with no session"),
@@ -462,6 +478,7 @@ impl Run {
             lookups: VecDeque::new(),
             cookie: false,
             opening: None,
+            reloads: 0,
         });
         if proto == Proto::None {
             assert!(
@@ -613,6 +630,77 @@ impl Run {
         }
     }
 
+    fn reload(&mut self, index: usize, nonce: bool, network: bool) {
+        let old = self.tracks[index].handle;
+        let nonce = nonce.then(|| fixtures().nonce);
+        let (handle, actions) = self.engine.reload(self.now(), old, nonce, network);
+        if self.tracks[index].closed {
+            assert_eq!(handle, old, "a closed handle gives itself back");
+            assert!(actions.is_empty(), "a closed handle: no action");
+            return;
+        }
+        assert_eq!(handle.id(), old.id(), "reload keeps the id");
+        assert!(
+            handle.generation() > old.generation(),
+            "reload never gives back an old generation"
+        );
+        let track = &mut self.tracks[index];
+        track.handle = handle;
+        match track.proto {
+            Proto::Rqp => {
+                track.sends.clear();
+                track.lookups.clear();
+                track.delivered = false;
+                track.opening = None;
+            }
+            Proto::Legacy => track.reloads += 1,
+            Proto::None => panic!("an open track has a protocol"),
+        }
+        self.record(index, &actions, Cause::Other);
+        let now = self.now();
+        assert!(
+            self.engine
+                .handle(now, old, Event::Tick(Instant(u64::MAX)))
+                .is_empty()
+        );
+        assert_eq!(self.engine.reload(now, old, None, true), (old, Vec::new()));
+        assert!(self.engine.cancel(now, old).is_empty());
+    }
+
+    fn pressure(&mut self) {
+        let moderate = self
+            .engine
+            .on_memory_pressure(self.now(), PressureLevel::Moderate);
+        assert!(moderate.is_empty(), "Moderate stops nothing");
+        let groups = self
+            .engine
+            .on_memory_pressure(self.now(), PressureLevel::Critical);
+        let mut previous = 0;
+        for (handle, actions) in groups {
+            assert!(handle.id() > previous, "groups in handle order");
+            previous = handle.id();
+            let index = self
+                .tracks
+                .iter()
+                .position(|t| t.handle == handle)
+                .expect("a known handle");
+            assert!(!self.tracks[index].closed, "a group of a closed session");
+            assert!(
+                !actions.iter().any(|a| matches!(a, Action::CommitCache(_))),
+                "a write at memory pressure"
+            );
+            assert!(
+                actions.iter().any(|a| matches!(
+                    a,
+                    Action::Result(r) if r.error == Some(ErrorCode::MemoryBudgetExceeded)
+                )),
+                "the result names MEMORY_BUDGET_EXCEEDED"
+            );
+            self.record(index, &actions, Cause::Other);
+            assert!(self.tracks[index].closed, "the session stops");
+        }
+    }
+
     fn step(&mut self, input: &mut Reader<'_>) {
         self.mono = self.mono.saturating_add(1);
         let code = input.byte() % 16;
@@ -632,11 +720,7 @@ impl Run {
                 let other = input.byte() & 1 != 0;
                 self.partition_changed(if other { Q } else { P });
             }
-            12 => {
-                for level in [PressureLevel::Moderate, PressureLevel::Critical] {
-                    assert!(self.engine.on_memory_pressure(self.now(), level).is_empty());
-                }
-            }
+            12 => self.pressure(),
             13 => {
                 let status = input.u16();
                 let count = usize::from(input.byte()) % (MAX_FIELDS + 1);
@@ -757,6 +841,10 @@ impl Run {
                             _ => Event::Intercept(InterceptId(u64::from(which))),
                         };
                         self.event(index, event);
+                    }
+                    15 => {
+                        let flags = input.byte();
+                        self.reload(index, flags & 1 != 0, flags & 2 == 0);
                     }
                     _ => match input.byte() % 3 {
                         0 => self.cancel(index),

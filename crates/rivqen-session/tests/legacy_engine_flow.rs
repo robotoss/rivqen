@@ -2430,3 +2430,57 @@ fn legacy_engine_debug_texts_of_a_session_and_a_held_key_are_exact() {
     );
     assert!(!text.contains("shop.example"), "{text}");
 }
+
+// --- reload and memory pressure (CL-35, H-177, DL-238 L-3) ---
+
+#[test]
+fn legacy_engine_reload_is_buffering_while_a_document_body_is_open() {
+    let mut run = Run::new(Presentation::Quick);
+    let (id, exchange, _) = run.start(None);
+    assert!(!run.engine.is_buffering(id), "no head yet");
+    let text = page();
+    run.head(id, exchange, legacy_head(&text));
+    assert!(run.engine.is_buffering(id), "a first load buffers its body");
+    run.chunk(id, exchange, &text.as_bytes()[..10]);
+    assert!(run.engine.is_buffering(id), "the body is still open");
+    run.step(id, Input::BodyEnd { exchange });
+    assert!(!run.engine.is_buffering(id), "the body ended");
+}
+
+#[test]
+fn legacy_engine_reload_refresh_buffers_the_body_of_the_new_generation() {
+    // The reload of the facade is the refresh of CL-35: the new generation
+    // sends its own request, and its body is buffered again.
+    let mut run = Run::new(Presentation::Quick);
+    let (id, exchange, _) = run.start(None);
+    let text = page();
+    run.respond(id, exchange, 200, legacy_head(&text), text.as_bytes());
+    assert!(!run.engine.is_buffering(id));
+    let next = run.refresh(id);
+    assert_ne!(next, exchange);
+    assert!(
+        !run.engine.is_buffering(id),
+        "no head of the new request yet"
+    );
+    run.head(id, next, legacy_head(&text));
+    assert!(run.engine.is_buffering(id));
+}
+
+#[test]
+fn legacy_engine_reload_stopped_or_unknown_session_is_not_buffering() {
+    let mut run = Run::new(Presentation::Quick);
+    let (id, exchange, _) = run.start(None);
+    run.head(id, exchange, legacy_head(&page()));
+    assert!(run.engine.is_buffering(id));
+    let now = run.now();
+    let effects = run.engine.stop(now, id);
+    assert_eq!(effects.last(), Some(&Effect::Closed));
+    assert!(
+        !run.engine.is_buffering(id),
+        "a stopped session holds no body"
+    );
+    assert!(
+        !run.engine.is_buffering(SessionId(99)),
+        "an unknown session"
+    );
+}

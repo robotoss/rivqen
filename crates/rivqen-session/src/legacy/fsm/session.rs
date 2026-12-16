@@ -382,6 +382,14 @@ impl Session {
         id
     }
 
+    /// An exchange keeps a body in memory that did not end yet
+    /// (`LegacyEngine::is_buffering`).
+    pub(crate) fn buffers(&self) -> bool {
+        self.exchanges
+            .iter()
+            .any(|exchange| exchange.is_buffered() && !exchange.has_ended())
+    }
+
     /// The exchange `id`, if the session keeps it.
     pub(super) fn exchange(&self, id: ExchangeId) -> Option<&Exchange> {
         self.exchanges.iter().find(|exchange| exchange.id == id)

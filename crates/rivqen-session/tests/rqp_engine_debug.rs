@@ -34,7 +34,7 @@ use rqp_navigation_support::{P, URL, config, fields, nonce, public_config, snaps
 /// The text of an engine with one session and the default configuration.
 const ENGINE: &str = "RqpEngine { config: RqpEngineConfig { navigation: RqpConfig { allowlist: 1, \
     build: Release, allow_http: false, public_enabled: false, public_origins: 0, \
-    authenticated_cache: false, .. }, max_document_bytes: 1048576, max_sessions: 4, \
+    authenticated_cache: false, .. }, max_sessions: 4, \
     deadlines: Deadlines { head_ms: 1000, total_ms: 5000, progress_ms: 5000 } }, next_id: 1, \
     sessions: {SessionId(0): Session { state: \"STATE\", sends: SENDS, shown: false, \
     result_given: false, .. }} }";

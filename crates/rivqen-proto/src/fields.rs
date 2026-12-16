@@ -33,6 +33,7 @@
 //! No function logs, and no error or `Debug` output holds a byte of a field
 //! value. Every read is linear in the field values (DL-063).
 
+pub mod page;
 mod request;
 mod response;
 

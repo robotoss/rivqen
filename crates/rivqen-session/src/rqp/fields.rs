@@ -63,162 +63,17 @@ use rivqen_model::http::FieldLine;
 use rivqen_model::limits::Limit;
 use rivqen_proto::fields::ResponseHead;
 
-/// Field name `connection`, lower case.
-const CONNECTION: &str = "connection";
-
-/// Field name `content-type`, lower case.
-const CONTENT_TYPE: &str = "content-type";
-
-/// The names of CL-21 that never go to the web view or the cache, in the
-/// order and the spelling of the legacy list (lower case). The legacy etag
-/// field is `etag` here (module documentation).
-pub const CL21_FIELDS: [&str; 24] = [
-    "set-cookie",
-    "set-cookie2",
-    CONNECTION,
-    "keep-alive",
-    "proxy-connection",
-    "te",
-    "trailer",
-    "transfer-encoding",
-    "upgrade",
-    "cache-control",
-    "expires",
-    "content-encoding",
-    "content-length",
-    "sonic-etag-key",
-    "template-tag",
-    "template-change",
-    "cache-offline",
-    "vary",
-    "cdn-cache-control",
-    "surrogate-control",
-    "clear-site-data",
-    "refresh",
-    "www-authenticate",
-    "authentication-info",
-];
-
-/// The names that never go with an RQP document besides [`CL21_FIELDS`]:
-/// the etag field (`etag`) and `content-type` (H-66). Lower case.
-pub const RQP_ONLY_FIELDS: [&str; 2] = ["etag", CONTENT_TYPE];
-
-/// The protected fields of DL-226 (a) and DL-258, lower case: the security
-/// fields of a page. A `Connection` line never takes them out of the page
-/// fields. Every name that starts with [`PROTECTED_FIELD_PREFIX`] is
-/// protected too; [`is_protected_field`] tests both.
-pub const PROTECTED_FIELDS: [&str; 14] = [
-    "content-security-policy",
-    "content-security-policy-report-only",
-    "x-frame-options",
-    "x-content-type-options",
-    "permissions-policy",
-    "referrer-policy",
-    "strict-transport-security",
-    // DL-258.
-    "feature-policy",
-    "origin-agent-cluster",
-    "document-policy",
-    "document-isolation-policy",
-    "integrity-policy",
-    "x-xss-protection",
-    "reporting-endpoints",
-];
-
-/// Every field name that starts with this text (ASCII case-insensitive) is
-/// a protected field (DL-226 (a)), for example `Cross-Origin-Opener-Policy`.
-/// Lower case.
-pub const PROTECTED_FIELD_PREFIX: &str = "cross-origin-";
-
-/// DL-226 (a): true when `name` is a protected field: a name of
-/// [`PROTECTED_FIELDS`] or a name that starts with
-/// [`PROTECTED_FIELD_PREFIX`], ASCII case-insensitive. The name is compared
-/// as given (not trimmed).
-#[must_use]
-pub fn is_protected_field(name: &str) -> bool {
-    let prefix = PROTECTED_FIELD_PREFIX.as_bytes();
-    PROTECTED_FIELDS
-        .iter()
-        .any(|protected| name.eq_ignore_ascii_case(protected))
-        || name
-            .as_bytes()
-            .get(..prefix.len())
-            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
-}
-
-/// RFC 9110 section 5.6.2 `tchar`.
-const fn is_tchar(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric()
-        || matches!(
-            byte,
-            b'!' | b'#'
-                | b'$'
-                | b'%'
-                | b'&'
-                | b'\''
-                | b'*'
-                | b'+'
-                | b'-'
-                | b'.'
-                | b'^'
-                | b'_'
-                | b'`'
-                | b'|'
-                | b'~'
-        )
-}
-
-/// A control byte that no field value may hold (DL-226 (b)): `0x00` to
-/// `0x08`, `0x0A` to `0x1F`, `0x7F`. HTAB (`0x09`) is allowed.
-const fn is_forbidden_value_byte(byte: u8) -> bool {
-    (byte < 0x20 && byte != b'\t') || byte == 0x7f
-}
-
-/// DL-226 (b): true when the name is an RFC 9110 token (`1*tchar`) and the
-/// value has no control byte other than HTAB (SP and the bytes from `0x80`
-/// are allowed).
-#[must_use]
-pub fn is_valid_field_line(line: &FieldLine) -> bool {
-    !line.name.is_empty()
-        && line.name.bytes().all(is_tchar)
-        && !line.value.bytes().any(is_forbidden_value_byte)
-}
-
-/// True for a lower-case name that never goes with an RQP document.
-fn is_fixed_drop(name: &str) -> bool {
-    CL21_FIELDS.contains(&name) || RQP_ONLY_FIELDS.contains(&name)
-}
-
-/// The lower-case names that the `Connection` lines of `fields` list,
-/// without the protected fields. (`Content-Type` is a fixed drop, so the
-/// legacy exception for it has no effect here.)
-fn connection_drops(fields: &[FieldLine]) -> BTreeSet<String> {
-    fields
-        .iter()
-        .filter(|line| line.is(CONNECTION))
-        .flat_map(|line| line.value.split(','))
-        .map(|token| token.trim_matches([' ', '\t']))
-        .filter(|token| !token.is_empty() && !is_protected_field(token))
-        .map(str::to_ascii_lowercase)
-        .collect()
-}
+pub use page::{
+    CL21_FIELDS, PROTECTED_FIELD_PREFIX, PROTECTED_FIELDS, RQP_ONLY_FIELDS, is_protected_field,
+    is_valid_field_line,
+};
+use rivqen_proto::fields::page;
 
 /// H-169: the page fields of an RQP response or of a stored entry (module
 /// rules). Names in ASCII lowercase, stable order by name.
 #[must_use]
 pub fn page_fields(fields: &[FieldLine]) -> Vec<FieldLine> {
-    let drop = connection_drops(fields);
-    let mut out: Vec<FieldLine> = fields
-        .iter()
-        .filter(|line| is_valid_field_line(line))
-        .filter_map(|line| {
-            let name = line.name.to_ascii_lowercase();
-            (!is_fixed_drop(&name) && !drop.contains(&name))
-                .then(|| FieldLine::new(name, line.value.clone()))
-        })
-        .collect();
-    out.sort_by(|a, b| a.name.cmp(&b.name));
-    out
+    page::page_fields(fields, None)
 }
 
 /// H-169 (as legacy CL-17; RFC 9111 section 4.3.4): the page fields of a

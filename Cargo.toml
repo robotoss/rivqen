@@ -14,6 +14,8 @@ exclude = [
     "tools/platform-spikes/ffi-bench",
     # The UniFFI 0.32.2 probe of WP-09 S2 (T-01).
     "tools/ffi-probe",
+    # The binding generator of the FFI library (WP-09 S2 T-08, DL-247).
+    "tools/ffi-bindgen",
     # cargo-fuzz targets: nightly, own workspace (DL-148).
     "fuzz",
 ]

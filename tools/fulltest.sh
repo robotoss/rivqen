@@ -6,8 +6,9 @@
 # CI (.github/workflows/checks.yml) runs the same groups.
 #
 # Usage: sh tools/fulltest.sh [group ...]
-#   Groups: node python core rust java php diff lab docs miri. No group: all groups
-#   except miri (WP-09, H-166: run it on the development host at a sprint close).
+#   Groups: node python core rust java php diff lab docs miri ffi-host. No group: all
+#   groups except miri (WP-09, H-166: run it on the development host at a sprint close)
+#   and ffi-host (WP-09 S2 T-08, H-182: the host toolchains are not in CI).
 #
 # Requirements per group (install the dependencies first, see each package README):
 #   node    Node.js 22 or later; `npm ci --ignore-scripts` in tools/rqp-protocol,
@@ -26,6 +27,9 @@
 #   docs    `npm ci` in the repository root
 #   miri    the toolchain nightly-2026-11-01 with the components miri and rust-src (the
 #           pin of fuzz/, DL-242); runs the tests of rivqen-ffi under Miri
+#   ffi-host Linux or macOS with JDK 21, kotlinc 2.4 and Swift 6; JNA 5.19.1 (JNA_JAR, or
+#           the download of tools/ffi-host/run.sh); KOTLIN_STDLIB for a compiler without
+#           a bundled runtime (tools/ffi-host/README.md)
 #
 # Exit code: 0 when every step passes, 1 otherwise. The log of a failed step is printed.
 
@@ -157,6 +161,12 @@ group_miri() {
   step miri-ffi-legacy 'MIRIFLAGS=-Zmiri-strict-provenance cargo +nightly-2026-11-01 miri test -p rivqen-ffi --features legacy --lib -q'
 }
 
+group_ffi_host() {
+  # The binding generator and the host lifecycle suites of the FFI library (DL-247, H-181).
+  step ffi-bindgen 'cd tools/ffi-bindgen && cargo fmt --check && cargo clippy --locked --all-targets -q -- -D warnings && cargo test --locked -q && cargo deny --config ../../deny.toml check licenses bans sources'
+  step ffi-host 'sh tools/ffi-host/run.sh'
+}
+
 group_docs() {
   step docs 'npm run docs:build'
 }
@@ -165,6 +175,7 @@ group_docs() {
 for g in "$@"; do
   case $g in
     node | python | core | rust | java | php | diff | lab | docs | miri) "group_$g" ;;
+    ffi-host) group_ffi_host ;;
     *)
       echo "fulltest: unknown group '$g'" >&2
       exit 2

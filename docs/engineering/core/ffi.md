@@ -481,6 +481,21 @@ swiftc -swift-version 6 -typecheck -import-objc-header crates/rivqen-ffi/include
 2. Run the lifecycle suite without a store under Miri: `MIRIFLAGS=-Zmiri-strict-provenance cargo +nightly-2026-11-01 miri test -p rivqen-ffi --test ffi_lifecycle_rqp`.
 3. Run the unsafe check: `sh tools/rust-core/check-unsafe.sh`.
 
+### 10.6 The bindings and the host suites
+
+<Badge type="tip" text="FACT" /> `tools/ffi-bindgen` (own workspace) builds `librivqen_ffi` as a `cdylib` for the host (`cargo rustc --crate-type cdylib`, no change of the crate manifest) and writes the Kotlin and Swift bindings with `uniffi_bindgen` 0.32.2 in library mode. The bindings are build output (DL-247, H-178). `tools/ffi-host` has the lifecycle suites in Kotlin (host JVM, JNA 5.19.1) and Swift (Swift 6 for Linux). They have the cases of the Rust layer (§10.5), the H-181 marker scan, and the byte channel through `dev.rivqen.NativeStream` and `RivqenStream.swift` (§8.4). Measured on 2026-12-16 on Linux aarch64: 58 cases pass on the `default` (`jni`) and `legacy` (`legacy,jni`) builds.
+
+<Badge type="tip" text="FACT" /> The redacted text forms hold no marker: Kotlin `toString`, templates and collections; Swift `description`, `debugDescription`, `String(reflecting:)` and interpolation. Swift `dump()` and `Mirror` show the stored fields: the SDK never dumps an FFI value (H-181).
+
+<Badge type="info" text="DESIGN" /> No host input makes the engine panic, and the library has no test hook (DL-272). The host suites match `FfiEngineError` exhaustively, so a renamed or removed variant breaks their build. The Rust layer covers the panic.
+
+<Badge type="warning" text="RESEARCH" /> Apple Foundation text forms, the `NSError` bridge of the errors, the XCFramework link and the key port thread on iOS move to S3 (H-182, DL-261).
+
+Run these commands from the repository root:
+
+1. Set `KOTLIN_STDLIB` when `kotlinc` is not the standard distribution.
+2. Run `sh tools/fulltest.sh ffi-host`.
+
 ## Related
 
 - [Streaming](/engineering/core/streaming)

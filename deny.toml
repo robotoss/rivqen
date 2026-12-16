@@ -8,7 +8,11 @@ all-features = true
 
 [advisories]
 # Every RustSec advisory, also unmaintained and unsound notices, fails the check.
-ignore = []
+ignore = [
+    # basic-toml is reached only through the UniFFI binding generator, which is
+    # not linked into a product library (H-164).
+    { id = "RUSTSEC-2026-0374", reason = "UniFFI binding generator only (H-164)" },
+]
 
 [licenses]
 allow = [
@@ -29,6 +33,13 @@ unused-allowed-license = "allow"
 # MPL-2.0 only for the uniffi crates (dependencies section 2, rule 5).
 exceptions = [
     { allow = ["MPL-2.0"], crate = "uniffi" },
+    { allow = ["MPL-2.0"], crate = "uniffi_core" },
+    { allow = ["MPL-2.0"], crate = "uniffi_macros" },
+    { allow = ["MPL-2.0"], crate = "uniffi_internal_macros" },
+    { allow = ["MPL-2.0"], crate = "uniffi_meta" },
+    { allow = ["MPL-2.0"], crate = "uniffi_pipeline" },
+    { allow = ["MPL-2.0"], crate = "uniffi_bindgen" },
+    { allow = ["MPL-2.0"], crate = "uniffi_udl" },
 ]
 
 [licenses.private]

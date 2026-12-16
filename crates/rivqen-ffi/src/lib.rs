@@ -12,12 +12,18 @@
 //!   `# Safety` section with its pointer contract;
 //! - no export lets a panic cross the boundary (FFI-05, DL-244).
 //!
-//! S1 has the handle table ([`handle`], lane T-02) and the byte channel
-//! (`abi`, lane T-06). The control plane comes with S2 after the ABI record
-//! (Q-A of the kickoff).
+//! S1 has the handle table ([`handle`]) and the byte channel (`abi`). S2
+//! adds the control plane `control::FfiEngine` and the store object
+//! `store::FfiStore` with the key port of the platform (ADR-019, H-172,
+//! H-180). Both cross the boundary through `UniFFI` 0.32.2 (H-164); document
+//! bytes never do (ADR-002).
 
 #![deny(unsafe_code)]
 
 #[allow(unsafe_code)]
 pub mod abi;
+pub mod control;
 pub mod handle;
+pub mod store;
+
+uniffi::setup_scaffolding!();

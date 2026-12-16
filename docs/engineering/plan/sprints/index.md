@@ -34,6 +34,7 @@ Each sprint has one record. The record is the shared memory of the work: the pla
 | [WP-08-S3](/engineering/plan/sprints/WP-08-S3) | WP-08 | The RQP navigation (request and response decision), the cache record of an RQP snapshot, the 153 RQP client fixtures | Closed (2026-11-29) |
 | [WP-08-S4](/engineering/plan/sprints/WP-08-S4) | WP-08 | The event loop of the RQP session, the deadlines, the facade of `rivqen-core` (H-161, H-162), the FSM property tests, the 1 h fuzz runs, the acceptance of WP-08 | Closed (2026-11-30) |
 | [WP-09-S1](/engineering/plan/sprints/WP-09-S1) | WP-09 | Foundations of streaming and the FFI: `rivqen-stream`, the handle table and the C ABI byte channel of `rivqen-ffi` under Miri, the facade inputs of WP-08, the records for the ABI and for streaming against the RQP checks | Closed (2026-12-01) |
+| [WP-09-S2](/engineering/plan/sprints/WP-09-S2) | WP-09 | The control plane `FfiEngine`, the store object `FfiStore` with the key port, `reload` and `CacheFailed` in the core, one page field filter, the byte channel with `read_uninit` and the input drain, the host lifecycle suites (restart after the loss of the disk) | Planned |
 
 ## How to add a record
 

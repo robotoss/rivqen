@@ -12,6 +12,8 @@ exclude = [
     "tools/rqp-markup/rust",
     "tools/rqp-markup/corpus/rule-probe",
     "tools/platform-spikes/ffi-bench",
+    # The UniFFI 0.32.2 probe of WP-09 S2 (T-01).
+    "tools/ffi-probe",
     # cargo-fuzz targets: nightly, own workspace (DL-148).
     "fuzz",
 ]
@@ -44,6 +46,10 @@ hmac = { version = "=0.13.0", default-features = false }
 # IDNA back end without Unicode data: a host that is not ASCII is rejected.
 url = { version = "=2.5.9", default-features = false, features = ["std"] }
 idna_adapter = "=1.0.0"
+# The FFI layer `rivqen-ffi` only (H-164, WP-09 S2): the control plane
+# through UniFFI and the JNI functions of the byte channel.
+uniffi = { version = "=0.32.2", default-features = false }
+jni = { version = "=0.22.4", default-features = false }
 # Workspace crates.
 rivqen-cache = { path = "crates/rivqen-cache", default-features = false }
 rivqen-core = { path = "crates/rivqen-core" }

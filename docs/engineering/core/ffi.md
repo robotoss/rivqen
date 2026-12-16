@@ -14,14 +14,16 @@ The FFI boundary connects the Rust core to Kotlin and Swift. It is the most safe
 | **C ABI + JNI + Swift wrapper** | Hand-written `extern "C"` functions | Full control of memory and copies | More `unsafe`, more glue code, more review |
 | **Hybrid** | UniFFI for the control plane; small C ABI for document bytes | Typed API where it matters, control where copies matter | Two mechanisms to maintain |
 
-Recommendation: start with UniFFI. Add the C ABI byte channel only if the benchmark shows a real cost.
+<Badge type="tip" text="FACT" /> The human chose the **hybrid** (option 3) in [ADR-002](/engineering/architecture/adr/ADR-002-ffi-technology) (H-135, 2026-11-09), after the benchmark of §6. UniFFI carries the control plane. A narrow C ABI byte channel carries the document bytes in both directions (JNI on Android, a C header in Swift). [ADR-019](/engineering/architecture/adr/ADR-019-ffi-abi) gives the ABI of the two parts (H-171 to H-173). The first text of this section ("start with UniFFI; add the C ABI only for a real cost") is older than ADR-002 and is not in force.
+
+<Badge type="tip" text="FACT" /> The UniFFI version is `=0.32.2` with `default-features = false` (H-164, root `Cargo.toml`). Every `uniffi*` crate is MPL-2.0. The generated Kotlin code needs JNA at run time. The license rules for the crates, for JNA and for the generated Kotlin and Swift code (H-178) are in [Third-party dependencies](/legal/third-party) §2 and §4.
 
 ## 2. Ownership rules
 
 | ID | Rule |
 |---|---|
 | `FFI-01` | Every object that crosses the boundary is an **opaque handle** with an explicit `free`/`close`. Kotlin uses `AutoCloseable` + a `Cleaner` as a safety net. Swift uses `deinit`. |
-| `FFI-02` | A handle is valid until `close`. A call on a closed handle returns `Cancelled`. It never crashes. |
+| `FFI-02` | A handle is valid until it is closed: `rq_stream_close` for a stream, `shutdown` for an engine or a store object (H-176). A call on a closed handle gives a defined result: `CLOSED` in the byte channel; an empty action list for a closed session ([core API](/engineering/core/api) §2 rules 4 and 5); the fixed result of ADR-019 §5 for an engine object that is closed. It never crashes. (ADR-019 Q-A/3: no catalog code has the category `Cancelled`.) |
 | `FFI-03` | Byte buffers have one owner. The receiver copies or takes ownership; the sender never reads the buffer after the transfer. |
 | `FFI-04` | Strings cross as UTF-8 with explicit length. No NUL-terminated assumptions. |
 | `FFI-05` | No panic crosses the boundary. Every exported function catches unwinding and returns an error. Release builds still keep this guard. |

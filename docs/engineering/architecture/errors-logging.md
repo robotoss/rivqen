@@ -68,9 +68,15 @@ Exceptions use `#[expect(lint, reason = "…")]` with a written reason. A review
 
 ### 2.3 Panics at the FFI boundary
 
+<Badge type="info" text="DESIGN" /> Rules of [ADR-019](/engineering/architecture/adr/ADR-019-ffi-abi) §5, decided by the human (H-171, 2026-12-01). They replace the first text of this section (a panic location and a panic hook).
+
 1. The release profile keeps `panic = "unwind"` so that the boundary can catch a panic.
-2. Every exported function runs inside `std::panic::catch_unwind`. A caught panic becomes `INTERNAL_ERROR` with the panic location (file and line), never the panic message if it could contain data.
-3. The panic hook records the location and a backtrace in debug builds; in release builds it records only the location and the build id.
+2. Every C and JNI export and every UniFFI method of an engine or a store object runs its body inside `std::panic::catch_unwind` (DL-244). The UniFFI scaffolding also catches a panic and the binding throws an internal error; the guard of the method comes first, so the SDK gets the defined result of rule 4.
+3. A caught panic becomes `INTERNAL_ERROR` with the name of the export or method. It never holds the panic message or the panic location.
+4. A caught panic closes the engine (fail closed). The engine object and its byte channel registry share one broken flag. Every later method gives the same fixed result, and every later byte channel call gives `PANIC`. The SDK loads each open navigation normally and drops the engine object. A panic in a store object closes the store and its token table (WP-09 S2, T-06).
+5. Rivqen installs no panic hook. A hook is global for the process and replaces the hook of the app. A panic location goes only to the log queue (`take_log`), and only if the human allows a hook later (ADR-019 Q-A/7).
+
+<Badge type="tip" text="FACT" /> Built today: `panic = "unwind"` in `[profile.release]` of the root `Cargo.toml`; the four byte channel exports run in `catch_unwind`, set the broken flag of the registry and give `PANIC` (`crates/rivqen-ffi/src/abi/c.rs`, `guard`; [FFI boundary](/engineering/core/ffi) §8). The UniFFI objects and their guards come in WP-09 S2.
 
 ### 2.4 Logging in Rust
 

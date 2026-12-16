@@ -110,6 +110,8 @@ group_core() {
   # workspace run with --features rivqen-testkit/legacy does not turn on
   # rivqen-ffi/legacy.
   step ffi-legacy 'RUST_TEST_THREADS=4 cargo test -p rivqen-ffi --features legacy -q'
+  # The JNI functions of the byte channel (DL-271).
+  step ffi-jni 'cargo clippy -p rivqen-ffi --all-targets --features jni -q -- -D warnings && RUST_TEST_THREADS=4 cargo test -p rivqen-ffi --features jni -q'
   step ffi-no-legacy 'cargo clippy -p rivqen-ffi --all-targets -q -- -D warnings && RUST_TEST_THREADS=4 cargo test -p rivqen-ffi -q'
   # Linear time of the legacy split and rebuild (C-16, DL-077), release build.
   step core-timing 'cargo test -p rivqen-template --release -q --test legacy_timing -- --ignored'

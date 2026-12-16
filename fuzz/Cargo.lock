@@ -444,6 +444,7 @@ dependencies = [
  "rivqen-model",
  "rivqen-store",
  "rivqen-stream",
+ "rivqen-url",
  "uniffi",
  "zeroize",
 ]

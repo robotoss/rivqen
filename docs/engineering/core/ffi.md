@@ -358,6 +358,21 @@ Run these commands from the repository root:
 
 <Badge type="info" text="DESIGN" /> The fuzz target `fuzz/fuzz_targets/ffi_byte_channel.rs` runs steps of write, read, fail, finish, close, available, a forged handle and a new stream against a model of the stream. A forged handle is a random 64-bit value, a handle that the target closed before (also after a new stream took its slot, so with a stale generation), or the live handle with one slot bit or one generation bit flipped. Every such call must give `CLOSED` and change no live stream. Step 5 works after the target is in `fuzz/Cargo.toml`.
 
+## 9. The store
+
+<Badge type="tip" text="FACT" /> `FfiStore` owns the file driver. Use one store per directory. Supply Unix seconds from the host. Run the calls on the I/O thread.
+
+1. Call `open(root, key_provider, now_wall_s)` to run recovery. Use a nonempty path of at most 4096 UTF-8 bytes.
+2. Call `lookup(token, now_wall_s)` once. Send the same token to the engine after a completed read, including a failed read.
+3. Call `commit(token)`. Both `FfiCommitOutcome.Applied` and `Refused` consume the token.
+4. Call `shutdown()` to invalidate all tokens and close the driver.
+
+<Badge type="tip" text="FACT" /> `FfiStoreError.Busy` consumes nothing. Retry after the active call. `Failed` gives the catalog `number`, operation `op` and `token_kept`. Retry a failed revoke or all-site clear with the same token if `token_kept` is true. The driver controls the order of key deletion and metadata changes (ADR-011 §4).
+
+<Badge type="tip" text="FACT" /> Implement `FfiKeyProvider` without calls to Rivqen. For `data_key(name)`, get or create a persistent 32-byte key. Names are `public` and `p-` with 64 lowercase hex digits. For `random(len)`, give exactly the requested number of system random bytes (maximum 256). All-zero keys and all-zero random buffers of at least eight bytes fail. For `delete_key(name)`, confirm absence with true. Return `FfiKeyError.Unavailable` on failure. A JVM `Error` can give false for deletion or cause a Rust decode panic for bytes (T-01 probe). A caught panic gives `INTERNAL_ERROR` and closes both the driver and the table.
+
+<Badge type="tip" text="FACT" /> In Rust, `tokens()` shares a `TokenTable` (64 entries, 32 MiB of variable payload). Use `insert_lookup` and `insert_commit` to allocate increasing ids from 1. Use `take_lookup` once for `LookupOutcome::Ready` or `Failed`. Use `discard` for rollback. The engine and the store each take the table lock last.
+
 ## Related
 
 - [Streaming](/engineering/core/streaming)

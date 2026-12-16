@@ -104,6 +104,8 @@ group_core() {
   # The storage driver without its test API (H-154): the library must build
   # and pass the lints when the feature `test-support` is off.
   step store-no-test-api 'cargo clippy -p rivqen-store --lib -q -- -D warnings && RUSTDOCFLAGS="-D warnings" cargo doc -p rivqen-store --no-deps -q'
+  # H-154. Check normal and build edges for every platform. Propagate cargo errors.
+  step ffi-no-test-api 'tree=$(cargo tree -p rivqen-ffi --all-features -e normal,build,features --target all) && if printf "%s\n" "$tree" | grep -F "rivqen-store feature \"test-support\""; then false; else test "$?" -eq 1; fi'
   # Linear time of the legacy split and rebuild (C-16, DL-077), release build.
   step core-timing 'cargo test -p rivqen-template --release -q --test legacy_timing -- --ignored'
   step core-deny 'cargo deny check'

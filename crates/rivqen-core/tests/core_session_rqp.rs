@@ -855,3 +855,111 @@ fn core_memory_pressure_stops_buffering_rqp_sessions_in_handle_order() {
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0].0, waiting);
 }
+
+// --- a failed cache read (H-179, DL-266) ---
+
+/// The actions of a first visit of `FX-RQ-C24-PUBLIC-NO-CREDENTIALS` whose
+/// lookup gets `CacheFailed`: the actions of the failed read, and the
+/// actions of the end of the body.
+fn first_visit_after_a_failed_read() -> (Vec<Action>, Vec<Action>) {
+    let fixture = client_fixture("FX-RQ-C24-PUBLIC-NO-CREDENTIALS").unwrap();
+    let inputs = client_inputs(fixture).unwrap();
+    let mut config = EngineConfig::default();
+    config.protocols.rqp_allowlist.clone_from(&inputs.allowlist);
+    config.protocols.build = Some(if inputs.debug_build {
+        Build::Debug
+    } else {
+        Build::Release
+    });
+    config.protocols.allow_http = inputs.allow_http;
+    let mut engine = Engine::new(config).unwrap();
+    let mut open = request(&inputs.url);
+    open.nonce = Some(inputs.nonce.0);
+    let (handle, _) = engine.open(now(0), open);
+    let failed = engine.handle(now(1), handle, Event::CacheFailed);
+    let [Action::SendHttpRequest(spec), Action::ScheduleTimer(_)] = failed.as_slice() else {
+        panic!("{failed:?}");
+    };
+    assert_eq!(
+        spec.fields, inputs.request_fields,
+        "a miss of an empty store"
+    );
+    let id = spec.request;
+    // DL-266: a late lookup answer changes nothing.
+    let late = LookupResult::new(
+        None,
+        rivqen_cache::txn::Epoch(9),
+        rivqen_cache::txn::Epoch(9),
+    );
+    assert_eq!(
+        engine.handle(now(1), handle, Event::CacheResult(late)),
+        Vec::new()
+    );
+    let mut head = ResponseMeta::new(
+        id,
+        inputs.status,
+        inputs.response_fields.clone(),
+        inputs.final_url.clone(),
+    );
+    head.redirected = inputs.redirected;
+    head.fields_visible = inputs.fields_visible;
+    head.credentials = match inputs.credentials {
+        Some(true) => Credentials::Present,
+        Some(false) => Credentials::Absent,
+        None => Credentials::Unknown,
+    };
+    engine.handle(now(2), handle, Event::HttpResponseHead(head));
+    let chunk = BodyChunk::new(id, inputs.body.clone());
+    engine.handle(now(3), handle, Event::HttpBodyChunk(chunk));
+    let end = engine.handle(now(4), handle, Event::HttpCompleted(id));
+    (failed, end)
+}
+
+#[test]
+fn core_session_cache_failed_rqp_goes_to_the_network_at_once() {
+    let (failed, _) = first_visit_after_a_failed_read();
+    let [Action::SendHttpRequest(spec), Action::ScheduleTimer(_)] = failed.as_slice() else {
+        panic!("{failed:?}");
+    };
+    assert!(!spec.fallback);
+}
+
+#[test]
+fn core_session_cache_failed_rqp_shows_the_page_and_writes_nothing() {
+    let (_, end) = first_visit_after_a_failed_read();
+    assert!(
+        end.iter().any(|a| matches!(a, Action::LoadDocument(_))),
+        "{end:?}"
+    );
+    assert!(
+        !end.iter().any(|a| matches!(a, Action::CommitCache(_))),
+        "no write: {end:?}"
+    );
+    assert!(
+        end.iter()
+            .any(|a| matches!(a, Action::Result(r) if r.outcome == Outcome::FirstLoad)),
+        "{end:?}"
+    );
+    assert_eq!(end.last(), Some(&Action::SessionClosed));
+}
+
+#[test]
+fn core_session_cache_failed_old_generation_or_closed_handle_gives_no_action() {
+    let mut engine = rqp_engine();
+    let (handle, _) = engine.open(now(0), request(URL));
+    let (next, _) = engine.reload(now(1), handle, None, true);
+    assert_eq!(
+        engine.handle(now(2), handle, Event::CacheFailed),
+        Vec::new()
+    );
+    let actions = engine.handle(now(2), next, Event::CacheFailed);
+    assert!(
+        matches!(actions.first(), Some(Action::SendHttpRequest(_))),
+        "{actions:?}"
+    );
+    engine.cancel(now(3), next);
+    assert_eq!(engine.handle(now(4), next, Event::CacheFailed), Vec::new());
+    // A navigation with no session.
+    let (none, _) = engine.open(now(5), request("https://other.example.com/catalog"));
+    assert_eq!(engine.handle(now(5), none, Event::CacheFailed), Vec::new());
+}

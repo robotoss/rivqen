@@ -260,6 +260,13 @@ pub enum Event {
     WebViewReady,
     /// The storage driver finished a lookup.
     CacheResult(LookupResult),
+    /// The storage driver could not read the lookup (H-179; the read gave
+    /// an error, `LookupOutcome::Failed`). The session does not wait for
+    /// the lookup deadline: RQP sends its request at once as a miss
+    /// (DL-266); a legacy session at its opening does not open, as for a
+    /// disabled key (CL-08), and at a refresh goes on as a miss (DL-267).
+    /// The session writes nothing to the cache until it ends.
+    CacheFailed,
     /// Status and headers arrived.
     HttpResponseHead(ResponseMeta),
     /// A body chunk arrived.
@@ -340,6 +347,7 @@ mod tests {
                 Event::MemoryPressure(PressureLevel::Critical),
                 "MemoryPressure(Critical)",
             ),
+            (Event::CacheFailed, "CacheFailed"),
         ];
         for (event, want) in &events {
             assert_eq!(format!("{event:?}"), *want);

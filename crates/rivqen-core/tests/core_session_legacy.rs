@@ -1154,3 +1154,80 @@ fn core_memory_pressure_legacy_delivered_page_gets_no_second_load() {
         "{actions:?}"
     );
 }
+
+// --- a failed cache read (H-179, DL-267, DL-268) ---
+
+/// The queued lookup answer of `handle` replaced by `CacheFailed`.
+fn fail_the_lookup(adapter: &mut Adapter) -> Vec<Action> {
+    let (handle, event) = adapter.queue.pop_front().unwrap();
+    assert!(matches!(event, Event::CacheResult(_)), "{event:?}");
+    adapter.event(handle, Event::CacheFailed)
+}
+
+#[test]
+fn core_session_cache_failed_legacy_opening_closes_with_a_normal_load() {
+    // DL-267: as a disabled key (CL-08); nothing was delivered, so the
+    // normal load of FSM-06, then the close.
+    let fixture = fixture("FX-LEG-CL-CS03-Q");
+    let mut adapter = Adapter::new(&fixture);
+    let (handle, _) = adapter.open();
+    let actions = fail_the_lookup(&mut adapter);
+    assert_eq!(
+        shape(&actions),
+        [format!("LoadNormally({URL})"), "SessionClosed".to_owned()]
+    );
+    assert_eq!(adapter.event(handle, Event::WebViewReady), Vec::new());
+    // The key is free at once: a new navigation opens.
+    let (_, actions) = adapter.open();
+    assert!(
+        matches!(actions.as_slice(), [Action::CacheLookup(_)]),
+        "{actions:?}"
+    );
+}
+
+#[test]
+fn core_session_cache_failed_legacy_opening_answers_the_waiting_intercept() {
+    // DL-268: the waiting intercept gets `null`; that is the delivery, so
+    // no normal load is added, and `SessionClosed` comes last.
+    let fixture = fixture("FX-LEG-CL-CS01-S");
+    let mut adapter = Adapter::new(&fixture);
+    let (handle, _) = adapter.open();
+    let waiting = adapter.event(handle, Event::Intercept(InterceptId(9)));
+    assert_eq!(without_timers(&waiting), Vec::new());
+    let actions = fail_the_lookup(&mut adapter);
+    assert_eq!(
+        actions,
+        vec![
+            Action::Intercept(InterceptAnswer::Null(InterceptId(9))),
+            Action::SessionClosed
+        ]
+    );
+    adapter.assert_clean_log();
+}
+
+#[test]
+fn core_session_cache_failed_legacy_refresh_goes_on_without_writes() {
+    // DL-267: a failed read at a reload is a miss: the request goes, and
+    // the session writes nothing until it ends.
+    let fixture = fixture("FX-LEG-CL-CS03-Q");
+    let mut adapter = Adapter::new(&fixture);
+    let (handle, _) = adapter.open();
+    adapter.pump();
+    adapter.event(handle, Event::WebViewReady);
+    assert!(!adapter.commits.is_empty(), "the first load writes");
+    let (next, _) = adapter.reload(handle, true);
+    let start = adapter.log.len();
+    let commits = adapter.commits.len();
+    let failed = fail_the_lookup(&mut adapter);
+    assert_eq!(failed, vec![Action::ReadCookie]);
+    adapter.pump();
+    let after: Vec<Action> = adapter.log[start..]
+        .iter()
+        .map(|(_, a)| a.clone())
+        .collect();
+    assert_eq!(sends(&after).len(), 1, "the request of the new generation");
+    assert_eq!(adapter.commits.len(), commits, "no write: {after:?}");
+    assert!(!after.iter().any(|a| matches!(a, Action::CommitCache(_))));
+    let closed = adapter.cancel(next);
+    assert_eq!(closed.last(), Some(&Action::SessionClosed));
+}

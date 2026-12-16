@@ -44,6 +44,7 @@ pub(super) fn input(event: Event, slot: &Slot) -> Option<RqpInput> {
             public_epoch: result.public_epoch,
             site_epoch: result.site_epoch,
         }))),
+        Event::CacheFailed => Some(RqpInput::LookupFailed),
         Event::HttpResponseHead(meta) => Some(RqpInput::ResponseHead(Box::new(RqpResponseHead {
             exchange: slot.exchange(meta.request)?,
             status: meta.status,

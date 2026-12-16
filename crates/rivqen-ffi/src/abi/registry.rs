@@ -84,6 +84,15 @@ impl StreamRegistry {
         }
     }
 
+    /// Transfers a size-checked document without copying its bytes.
+    ///
+    /// # Errors
+    /// As for [`Self::open`].
+    pub fn open_document(&self, bytes: Vec<u8>, chunk: usize) -> Result<Handle, RegistryError> {
+        self.with_table(|table| table.insert(DocumentStream::from_document(bytes, chunk)))?
+            .ok_or(RegistryError::Full)
+    }
+
     /// Makes an open, empty stream with these limits and gives its handle.
     ///
     /// # Errors

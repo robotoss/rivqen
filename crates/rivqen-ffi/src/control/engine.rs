@@ -55,6 +55,31 @@ const NO_SESSION: FfiSession = FfiSession {
 /// session as a defect.
 const MAX_ROUNDS: usize = 4;
 
+fn incomplete_answer(action: &Action) -> bool {
+    #[cfg(feature = "legacy")]
+    {
+        matches!(
+            action,
+            Action::Intercept(InterceptAnswer::End {
+                complete: false,
+                ..
+            })
+        )
+    }
+    #[cfg(not(feature = "legacy"))]
+    {
+        let _ = action;
+        false
+    }
+}
+
+struct Input {
+    handle: Handle,
+    deadline: u64,
+    head_seen: bool,
+    discarding: bool,
+}
+
 /// The FFI state of one session. The core keeps the session; this entry
 /// keeps the current core handle and the streams and tokens of the session.
 struct Entry {
@@ -63,7 +88,9 @@ struct Entry {
     /// the origin of a log record).
     url: String,
     /// The input stream of each request id.
-    inputs: BTreeMap<u64, Handle>,
+    inputs: BTreeMap<u64, Input>,
+    core_timer: Option<u64>,
+    armed: Option<u64>,
     /// The output streams (documents and intercept answers) that the
     /// reader may still read.
     outputs: Vec<Handle>,
@@ -79,6 +106,8 @@ impl Entry {
             handle,
             url,
             inputs: BTreeMap::new(),
+            core_timer: None,
+            armed: None,
             outputs: Vec::new(),
             intercepts: BTreeMap::new(),
             lookups: Vec::new(),
@@ -103,8 +132,8 @@ struct Inner {
     sessions: BTreeMap<u64, Entry>,
     /// The limits of an input stream (`prefixBufferBytes`, `maxChunkBytes`).
     input: StreamLimits,
-    /// The limits of an intercept stream (R-10 interim: `maxDocumentBytes`
-    /// + `maxChunkBytes`, so a legacy body never waits for the reader).
+    progress_ms: u64,
+    /// Size check for a complete legacy answer.
     #[cfg_attr(not(feature = "legacy"), allow(dead_code))]
     intercept: StreamLimits,
 }
@@ -254,9 +283,13 @@ impl Ctx<'_> {
     /// Ends the input streams and the waiting lookups of `entry` (the
     /// session reads no more), and fails its open intercept answers.
     fn release(&self, entry: &mut Entry) {
-        for (_, handle) in std::mem::take(&mut entry.inputs) {
-            self.remove_stream(handle);
+        for (_, input) in std::mem::take(&mut entry.inputs) {
+            self.remove_stream(input.handle);
         }
+        self.release_answers(entry);
+    }
+
+    fn release_answers(&self, entry: &mut Entry) {
         for token in std::mem::take(&mut entry.lookups) {
             self.tokens.discard(token);
         }
@@ -280,7 +313,7 @@ impl Ctx<'_> {
         &self,
         entry: &mut Entry,
         call: &mut Call,
-        stream: StreamLimits,
+        open: impl FnOnce() -> Result<Handle, RegistryError>,
     ) -> Option<Handle> {
         self.prune_outputs(entry);
         if entry.outputs.len() >= limits::OUTPUT_STREAMS {
@@ -290,7 +323,7 @@ impl Ctx<'_> {
             ));
             return None;
         }
-        let Ok(handle) = self.registry.open(stream) else {
+        let Ok(handle) = open() else {
             call.defect = Some((
                 FfiLogKind::StreamRefused,
                 FfiErrorCode::MemoryBudgetExceeded,
@@ -343,7 +376,14 @@ impl Ctx<'_> {
     }
 
     /// Maps one core action of the session of `entry`.
-    fn action(&mut self, inner: &Inner, entry: &mut Entry, call: &mut Call, action: Action) {
+    fn action(
+        &mut self,
+        inner: &Inner,
+        entry: &mut Entry,
+        call: &mut Call,
+        action: Action,
+        now: Now,
+    ) {
         match action {
             Action::SendHttpRequest(spec) => {
                 if entry.inputs.len() >= limits::INPUT_STREAMS {
@@ -361,10 +401,19 @@ impl Ctx<'_> {
                     return;
                 };
                 let request = spec.request.get();
-                if let Some(old) = entry.inputs.insert(request, handle) {
+                if spec.fallback {
+                    self.discard(entry);
+                }
+                let input = Input {
+                    handle,
+                    deadline: now.mono.0.saturating_add(inner.progress_ms),
+                    head_seen: false,
+                    discarding: false,
+                };
+                if let Some(old) = entry.inputs.insert(request, input) {
                     // Invariant: request ids of an engine are never used
                     // again (DL-238 M-2), so no old stream is here.
-                    self.remove_stream(old);
+                    self.remove_stream(old.handle);
                 }
                 call.streams.push(handle);
                 call.actions.push(FfiAction::SendHttpRequest {
@@ -377,35 +426,19 @@ impl Ctx<'_> {
             Action::CacheLookup(spec) => self.put_lookup(entry, call, spec),
             Action::CommitCache(txn) => self.put_commit(entry, call, txn),
             Action::LoadDocument(doc) => {
-                // R-10 interim: one copy of the document into a stream of
-                // its own size.
                 let body = doc.body.into_vec();
-                let stream = StreamLimits {
-                    prefix_buffer_bytes: body.len(),
-                    max_chunk_bytes: inner.input.max_chunk_bytes,
-                };
-                let Some(handle) = self.open_output(entry, call, stream) else {
+                let len = u64::try_from(body.len()).unwrap_or(u64::MAX);
+                let Some(handle) = self.open_output(entry, call, || {
+                    self.registry
+                        .open_document(body, inner.input.max_chunk_bytes)
+                }) else {
                     return;
                 };
-                let written = self.registry.with_stream(handle, |s| {
-                    let n = s.write(&body);
-                    s.finish();
-                    n
-                });
-                // Invariant: the stream holds `body.len()` bytes and is new,
-                // so the write takes every byte; else fail closed.
-                if written != Ok(body.len()) {
-                    call.defect = Some((
-                        FfiLogKind::StreamRefused,
-                        FfiErrorCode::MemoryBudgetExceeded,
-                    ));
-                    return;
-                }
                 call.actions.push(FfiAction::LoadDocument {
                     status: doc.status,
                     fields: map::fields(doc.fields),
                     stream: handle.raw(),
-                    len: u64::try_from(body.len()).unwrap_or(u64::MAX),
+                    len,
                 });
             }
             Action::LoadNormally(load) => {
@@ -419,7 +452,8 @@ impl Ctx<'_> {
                 .push(FfiAction::ScheduleTimer { deadline_ms: at.0 }),
             Action::Result(result) => call.actions.push(map::result(result)),
             Action::SessionClosed => {
-                self.release(entry);
+                self.discard(entry);
+                self.release_answers(entry);
                 call.actions.push(FfiAction::SessionClosed);
             }
             #[cfg(feature = "legacy")]
@@ -461,7 +495,9 @@ impl Ctx<'_> {
                 status,
                 fields,
             } => {
-                let Some(handle) = self.open_output(entry, call, inner.intercept) else {
+                let Some(handle) =
+                    self.open_output(entry, call, || self.registry.open(inner.input))
+                else {
                     return;
                 };
                 if let Some(old) = entry.intercepts.insert(intercept.0, handle) {
@@ -496,9 +532,8 @@ impl Ctx<'_> {
                 match written {
                     // The reader closed and removed the stream.
                     Ok(true) | Err(RegistryError::UnknownHandle) => {}
-                    // Invariant: the stream holds `maxDocumentBytes` +
-                    // `maxChunkBytes` and a legacy body is at most
-                    // `maxDocumentBytes` (R-10); a short write fails it.
+                    // A slow reader or a late intercept can exceed the live
+                    // prefix bound. Fail closed instead of losing a suffix.
                     _ => {
                         settle(self.registry.fail(handle, ErrorCode::DocumentTooLarge));
                         call.defect =
@@ -545,8 +580,48 @@ impl Ctx<'_> {
         }
         let mut rounds: usize = 0;
         loop {
-            for action in batch {
-                self.action(inner, entry, &mut call, action);
+            let mut iter = batch.into_iter();
+            // Legacy consumes a complete answer in one step.
+            #[cfg_attr(not(feature = "legacy"), allow(clippy::while_let_on_iterator))]
+            while let Some(action) = iter.next() {
+                #[cfg(feature = "legacy")]
+                if let Action::Intercept(InterceptAnswer::Head {
+                    intercept,
+                    status,
+                    ref fields,
+                }) = action
+                    && matches!(iter.as_slice(), [Action::Intercept(InterceptAnswer::Chunk {intercept: id,..}),Action::Intercept(InterceptAnswer::End {intercept: end,complete:true}),..] if *id==intercept && *end==intercept)
+                {
+                    // A cached or complete response arrives as one atomic
+                    // head/chunk/end. Move it like a LoadDocument.
+                    // Invariant: the slice above starts with this chunk.
+                    let Some(Action::Intercept(InterceptAnswer::Chunk { bytes, .. })) = iter.next()
+                    else {
+                        call.defect = Some((FfiLogKind::MapDefect, FfiErrorCode::InternalError));
+                        break;
+                    };
+                    let bytes = bytes.into_vec();
+                    if bytes.len() > inner.intercept.prefix_buffer_bytes {
+                        call.defect =
+                            Some((FfiLogKind::StreamRefused, FfiErrorCode::DocumentTooLarge));
+                        break;
+                    }
+                    let Some(handle) = self.open_output(entry, &mut call, || {
+                        self.registry
+                            .open_document(bytes, inner.input.max_chunk_bytes)
+                    }) else {
+                        break;
+                    };
+                    call.actions.push(FfiAction::InterceptHead {
+                        intercept: intercept.0,
+                        status,
+                        fields: map::fields(fields.clone()),
+                        stream: handle.raw(),
+                    });
+                    // The next action emits InterceptEnd.
+                    continue;
+                }
+                self.action(inner, entry, &mut call, action, now);
                 if call.defect.is_some() {
                     break;
                 }
@@ -562,12 +637,15 @@ impl Ctx<'_> {
             batch = inner.core.handle(now, entry.handle, Event::CacheFailed);
         }
         let Some((kind, code)) = call.defect else {
+            Self::schedule(entry, &mut call.actions);
             return call.actions;
         };
         for handle in &call.streams {
             self.remove_stream(*handle);
         }
-        entry.inputs.retain(|_, h| !call.streams.contains(h));
+        entry
+            .inputs
+            .retain(|_, h| !call.streams.contains(&h.handle));
         entry.outputs.retain(|h| !call.streams.contains(h));
         entry.intercepts.retain(|_, h| !call.streams.contains(h));
         for token in &call.tokens {
@@ -582,23 +660,146 @@ impl Ctx<'_> {
         map::fail_closed(entry.url.clone(), code)
     }
 
-    /// Reads every byte that waits in the input stream of `request`
-    /// (R-10 interim: a simple drain under the registry lock). Empty when
-    /// the request has no stream or the stream gives no byte.
-    fn drain(&self, entry: &Entry, request: u64) -> Vec<u8> {
-        let Some(handle) = entry.inputs.get(&request).copied() else {
+    /// Keep a writer moving until completion or the last progress deadline.
+    fn discard(&self, entry: &mut Entry) {
+        for input in entry.inputs.values_mut() {
+            input.discarding = true;
+            settle(
+                self.registry
+                    .with_stream(input.handle, rivqen_stream::DocumentStream::discard_input),
+            );
+        }
+    }
+
+    /// The SDK has one timer. An earlier wakeup can stay armed when
+    /// progress moves the deadline forward. Tick then arms the next one.
+    fn schedule(entry: &mut Entry, actions: &mut Vec<FfiAction>) {
+        for action in actions.iter() {
+            match action {
+                FfiAction::ScheduleTimer { deadline_ms } => {
+                    entry.core_timer = Some(*deadline_ms);
+                    entry.armed = Some(*deadline_ms);
+                }
+                FfiAction::SessionClosed => entry.core_timer = None,
+                _ => {}
+            }
+        }
+        let next = entry
+            .inputs
+            .values()
+            .map(|i| i.deadline)
+            .chain(entry.core_timer)
+            .min();
+        if let Some(at) = next
+            && entry.armed.is_none_or(|old| old > at)
+        {
+            let at_index = actions
+                .iter()
+                .position(|a| matches!(a, FfiAction::SessionClosed))
+                .unwrap_or(actions.len());
+            if let Some(FfiAction::ScheduleTimer { deadline_ms }) = actions.last_mut() {
+                *deadline_ms = at;
+            } else {
+                actions.insert(at_index, FfiAction::ScheduleTimer { deadline_ms: at });
+            }
+            entry.armed = Some(at);
+        }
+    }
+
+    fn expire(&self, inner: &mut Inner, entry: &mut Entry, now: Now) -> Vec<Action> {
+        let mut actions = Vec::new();
+        entry.inputs.retain(|request, input| {
+            if input.deadline > now.mono.0 {
+                return true;
+            }
+            self.remove_stream(input.handle);
+            if !input.discarding {
+                actions.extend(inner.core.handle(
+                    now,
+                    entry.handle,
+                    Event::HttpFailed(map::failure(
+                        *request,
+                        super::types::FfiHttpFailureKind::Read,
+                    )),
+                ));
+            }
+            false
+        });
+        actions
+    }
+
+    /// Take only the bytes pending at entry, even with a concurrent writer.
+    /// Each registry lock covers at most one chunk. Run the core unlocked.
+    fn drain(&self, inner: &mut Inner, entry: &mut Entry, now: Now, request: u64) -> Vec<Action> {
+        let Some(input) = entry.inputs.get_mut(&request) else {
             return Vec::new();
         };
-        self.registry
-            .with_stream(handle, |s| {
-                let mut out = Vec::new();
-                let mut buf = vec![0; s.limits().max_chunk_bytes.max(1)];
-                while let ReadOutcome::Bytes(n) = s.read(&mut buf) {
-                    out.extend_from_slice(buf.get(..n).unwrap_or_default());
-                }
-                out
-            })
-            .unwrap_or_default()
+        if input.discarding {
+            return Vec::new();
+        }
+        let mut actions = Vec::new();
+        let remaining = self.registry.with_stream(input.handle, |s| {
+            inner
+                .input
+                .prefix_buffer_bytes
+                .saturating_add(inner.input.max_chunk_bytes)
+                .saturating_sub(s.free())
+        });
+        let Ok(mut remaining) = remaining else {
+            // The producer closed the stream without a terminal event.
+            return inner.core.handle(
+                now,
+                entry.handle,
+                Event::HttpFailed(map::failure(
+                    request,
+                    super::types::FfiHttpFailureKind::Read,
+                )),
+            );
+        };
+        while remaining > 0 {
+            let mut bytes = vec![0; remaining.min(inner.input.max_chunk_bytes)];
+            let Ok(ReadOutcome::Bytes(n)) = self
+                .registry
+                .with_stream(input.handle, |s| s.read(&mut bytes))
+            else {
+                // A closed or failed stream cannot supply the advertised bytes.
+                self.remove_stream(input.handle);
+                input.discarding = true;
+                actions.extend(inner.core.handle(
+                    now,
+                    entry.handle,
+                    Event::HttpFailed(map::failure(
+                        request,
+                        super::types::FfiHttpFailureKind::Read,
+                    )),
+                ));
+                break;
+            };
+            remaining = remaining.saturating_sub(n);
+            bytes.truncate(n);
+            if input.head_seen {
+                input.deadline = now.mono.0.saturating_add(inner.progress_ms);
+            }
+            let batch = inner.core.handle(
+                now,
+                entry.handle,
+                Event::HttpBodyChunk(BodyChunk::new(RequestId::new(request), bytes)),
+            );
+            let stopped = batch.iter().any(|a| {
+                matches!(a, Action::SessionClosed | Action::SendHttpRequest(_))
+                    || incomplete_answer(a)
+            });
+            actions.extend(batch);
+            if stopped {
+                input.discarding = true;
+                settle(
+                    self.registry
+                        .with_stream(input.handle, rivqen_stream::DocumentStream::discard_input),
+                );
+                break;
+            }
+        }
+        actions
     }
 }
 
@@ -749,6 +950,9 @@ impl FfiEngine {
             };
             entry.handle = handle;
             let actions = ctx.run(inner, now, &mut entry, actions);
+            if actions.contains(&FfiAction::SessionClosed) {
+                ctx.release(&mut entry);
+            }
             out.push(FfiSessionActions {
                 session: entry.session(),
                 actions,
@@ -861,6 +1065,7 @@ impl FfiEngine {
             let sizes = limits::Sizes::of(&config.limits)
                 .ok_or_else(|| config_invalid("a limit does not fit this target".to_owned(), abi_version))?;
             let capacity = limits::registry_capacity(config.limits.max_active_sessions);
+            let progress_ms = config.limits.timeout_first_byte_ms;
             let core = Engine::new(config).map_err(|e| {
                 let detail = ConfigError::of(&e)
                     .map(ToString::to_string)
@@ -875,6 +1080,7 @@ impl FfiEngine {
                     inner: Some(Inner {
                         core,
                         sessions: BTreeMap::new(),
+                        progress_ms,
                         input: sizes.input,
                         intercept: sizes.intercept,
                     }),
@@ -996,8 +1202,22 @@ impl FfiEngine {
             };
             let now = map::now(now);
             let handle = entry.handle;
-            let core = &mut inner.core;
-            let actions = match event {
+            if matches!(event, FfiEvent::Tick { .. }) {
+                entry.armed = None;
+                if entry.core_timer.is_some_and(|at| at <= now.mono.0) {
+                    entry.core_timer = None;
+                }
+            }
+            let mut actions = ctx.expire(inner, &mut entry, now);
+            if let FfiEvent::HttpResponseHead { head } = &event
+                && let Some(input) = entry.inputs.get_mut(&head.request)
+                && !input.head_seen
+                && !input.discarding
+            {
+                input.head_seen = true;
+                input.deadline = now.mono.0.saturating_add(inner.progress_ms);
+            }
+            let next = match event {
                 FfiEvent::CacheLookupDone { token } => {
                     let own = entry.lookups.contains(&token);
                     let event = if own {
@@ -1018,35 +1238,17 @@ impl FfiEngine {
                         // network.
                         Event::CacheFailed
                     };
-                    core.handle(now, handle, event)
+                    inner.core.handle(now, handle, event)
                 }
                 FfiEvent::HttpBodyAvailable { request } => {
-                    let bytes = ctx.drain(&entry, request);
-                    if bytes.is_empty() {
-                        Vec::new()
-                    } else {
-                        core.handle(
-                            now,
-                            handle,
-                            Event::HttpBodyChunk(BodyChunk::new(RequestId::new(request), bytes)),
-                        )
-                    }
+                    ctx.drain(inner, &mut entry, now, request)
                 }
                 FfiEvent::HttpCompleted { request } => {
-                    let bytes = ctx.drain(&entry, request);
-                    let mut actions = if bytes.is_empty() {
-                        Vec::new()
-                    } else {
-                        core.handle(
-                            now,
-                            handle,
-                            Event::HttpBodyChunk(BodyChunk::new(RequestId::new(request), bytes)),
-                        )
-                    };
+                    let mut actions = ctx.drain(inner, &mut entry, now, request);
                     if let Some(stream) = entry.inputs.remove(&request) {
-                        ctx.remove_stream(stream);
+                        ctx.remove_stream(stream.handle);
                     }
-                    actions.extend(core.handle(
+                    actions.extend(inner.core.handle(
                         now,
                         handle,
                         Event::HttpCompleted(RequestId::new(request)),
@@ -1055,13 +1257,16 @@ impl FfiEngine {
                 }
                 FfiEvent::HttpFailed { request, kind } => {
                     if let Some(stream) = entry.inputs.remove(&request) {
-                        ctx.remove_stream(stream);
+                        ctx.remove_stream(stream.handle);
                     }
-                    core.handle(now, handle, Event::HttpFailed(map::failure(request, kind)))
+                    inner
+                        .core
+                        .handle(now, handle, Event::HttpFailed(map::failure(request, kind)))
                 }
                 other => map::simple_event(other)
-                    .map_or_else(Vec::new, |event| core.handle(now, handle, event)),
+                    .map_or_else(Vec::new, |event| inner.core.handle(now, handle, event)),
             };
+            actions.extend(next);
             let actions = ctx.run(inner, now, &mut entry, actions);
             inner.sessions.insert(entry.handle.id(), entry);
             Ok(actions)
@@ -1171,8 +1376,10 @@ impl FfiEngine {
                 // waiting lookups go; open intercept answers end in the
                 // actions of the new generation.
                 for (_, stream) in std::mem::take(&mut entry.inputs) {
-                    ctx.remove_stream(stream);
+                    ctx.remove_stream(stream.handle);
                 }
+                entry.core_timer = None;
+                entry.armed = None;
                 for token in std::mem::take(&mut entry.lookups) {
                     ctx.tokens.discard(token);
                 }

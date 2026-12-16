@@ -11,7 +11,7 @@
 //! in `include/rivqen_stream.h`.
 //!
 //! This module and its children are the only code of the crate with
-//! `unsafe` (DL-242); only the private module `c` has `unsafe` blocks. The
+//! `unsafe` (DL-242); the private C and JNI modules have `unsafe` blocks. The
 //! rules:
 //!
 //! - every export runs in `catch_unwind`; a panic gives
@@ -28,6 +28,8 @@
 //! when a document is complete (DL-249).
 
 mod c;
+#[cfg(feature = "jni")]
+mod jni;
 mod registry;
 pub mod status;
 

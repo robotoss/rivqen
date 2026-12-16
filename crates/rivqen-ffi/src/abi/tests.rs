@@ -297,3 +297,30 @@ fn ffi_stream_panic_guard_payload_drop_panics() {
     assert_eq!(status, PANIC);
     assert!(registry.is_broken());
 }
+
+#[test]
+fn stream_read_uninit_document_counts_only_output() {
+    let registry = StreamRegistry::new(1);
+    let handle = registry.open_document(b"abcde".to_vec(), 3).unwrap();
+    assert_eq!(registry.copied_bytes(handle), Ok(0));
+    assert_eq!(write(&registry, handle, b"x"), (super::status::END, 0));
+    for expected in [b"abc".as_slice(), b"de"] {
+        let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 8];
+        let mut n = 0;
+        // SAFETY: the registry is live and both outputs are disjoint local allocations.
+        let status = unsafe {
+            rq_stream_read(
+                &raw const registry,
+                handle.raw(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &raw mut n,
+            )
+        };
+        assert_eq!((status, n), (OK, expected.len()));
+        // SAFETY: OK guarantees that the first n bytes were written.
+        assert_eq!(unsafe { buf.get(..n).unwrap().assume_init_ref() }, expected);
+    }
+    assert_eq!(read(&registry, handle, &mut [0]), (super::status::END, 0));
+    assert_eq!(registry.copied_bytes(handle), Ok(5));
+}

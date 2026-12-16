@@ -132,7 +132,7 @@ fn state_status(state: StreamState) -> (i32, usize) {
 /// # Safety
 ///
 /// - `registry` is NULL or points to a live registry that Rust code made, for the whole call.
-/// - `buf` is NULL or valid for writes of `cap` bytes, and these bytes are initialized.
+/// - `buf` is NULL or valid for writes of `cap` bytes.
 /// - `buf` does not point into memory that the library owns.
 /// - `out_len` is NULL or valid for one aligned `size_t` write.
 /// - `buf` and `out_len` do not overlap.
@@ -169,13 +169,13 @@ pub unsafe extern "C" fn rq_stream_read(
                 let n = cap.min(stream.available());
                 // SAFETY: `buf` is not null (checked), and the caller
                 // guarantees that it is valid for writes of `cap`
-                // initialized bytes; `n <= cap <= isize::MAX`. No other
+                // bytes; `n <= cap <= isize::MAX`. No other
                 // reference to this memory exists during the call: no other
                 // thread uses it, it is not memory of the library (so not the
                 // buffer of the stream), and it does not overlap `out_len`.
                 // The slice ends with this closure.
-                let dst = unsafe { slice::from_raw_parts_mut(buf, n) };
-                read_status(stream.read(dst))
+                let dst = unsafe { slice::from_raw_parts_mut(buf.cast(), n) };
+                read_status(stream.read_uninit(dst))
             })
             .unwrap_or_else(|error| (registry_status(error), 0));
         // SAFETY: as above for `out_len`; the slice over `buf` has ended.
@@ -203,7 +203,7 @@ pub unsafe extern "C" fn rq_stream_read(
 /// # Safety
 ///
 /// - `registry` is NULL or points to a live registry that Rust code made, for the whole call.
-/// - `buf` is NULL or valid for reads of `len` bytes, and these bytes are initialized.
+/// - `buf` is NULL or valid for reads of `len` bytes that contain input data.
 /// - `buf` does not point into memory that the library owns.
 /// - `out_taken` is NULL or valid for one aligned `size_t` write.
 /// - `buf` and `out_taken` do not overlap.

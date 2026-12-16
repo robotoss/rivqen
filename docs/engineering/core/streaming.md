@@ -49,6 +49,8 @@ flowchart TD
 | Order | <Badge type="tip" text="FACT" /> The bytes come out in the order of the `write` calls. The stream has one reader (item 7). The stream has no sequence number. <Badge type="info" text="DESIGN" /> The ABI record (Q-A of WP-09) decides whether the byte channel has one. |
 | Copies | <Badge type="tip" text="FACT" /> `write` copies each byte once into the stream; `read` copies each byte once out of it. `copied_bytes()` counts both, so one document byte that goes in and out counts 2. <Badge type="info" text="DESIGN" /> The FFI reports this count as the metric `ffi_copy_bytes` (one copy per direction across the boundary, [ADR-002](/engineering/architecture/adr/ADR-002-ffi-technology)). Do not claim "zero copy" without a measurement. |
 
+<Badge type="tip" text="FACT" /> The engine uses the prefix bound for live intercepts and network input. A complete document already has a size limit in the core. The stream takes its allocation with `VecDeque::from` and counts only the bytes read out. A discarded input byte adds no copy. See [FFI boundary §8](/engineering/core/ffi#_8-the-byte-channel).
+
 ## 4. Platform constraints
 
 | Platform | Mechanism | Constraint |
@@ -82,6 +84,8 @@ flowchart TD
 
 <Badge type="tip" text="FACT" /> Through the byte channel of the FFI (WP-09 S1 T-06): the bytes equal for any chunk and capacity (`ffi_stream_prop_bytes_equal`), and no panic on any call order (`ffi_stream_prop_any_call_order_no_panic`), also under Miri ([FFI boundary](/engineering/core/ffi) §8).
 
+<Badge type="tip" text="FACT" /> The stream properties run 512 cases on the host and 4 under Miri. The `stream_read_uninit_*` tests check fresh storage, terminal states, copy counts and discarded input. The FFI test reads a fresh allocation under Miri.
+
 ## 6. The crate `rivqen-stream`
 
 <Badge type="tip" text="FACT" /> The crate is sans-I/O and has `#![forbid(unsafe_code)]`. No call blocks. Sources: `crates/rivqen-stream/src/stream.rs` (the stream), `crates/rivqen-stream/src/types.rs` (the value types). The API is not released.
@@ -92,7 +96,10 @@ flowchart TD
 |---|---|---|
 | `DocumentStream` | struct | One bounded stream of one document, one producer, one reader |
 | `DocumentStream::new(limits)` | function | An open, empty stream. It allocates no buffer before the first `write`. With `max_chunk_bytes == 0` the stream starts in `Failed(ConfigInvalid)` |
-| `DocumentStream::limits()` | accessor | The `StreamLimits` as given to `new` |
+| `DocumentStream::from_document(bytes, max_chunk_bytes)` | function | Transfer a size-checked `Vec<u8>` into a finished stream. The stream reuses the allocation. A zero chunk gives `Failed(ConfigInvalid)` |
+| `DocumentStream::discard_input()` | reader | Drop all pending input and accept further writes without storage while open (DL-262) |
+| `DocumentStream::read_uninit(buf)` | reader | Same outcomes as `read` for a slice of `MaybeUninit<u8>`. Only `Bytes(n)` writes data, in the first `n` bytes (H-174) |
+| `DocumentStream::limits()` | accessor | The limits of `new`. For a complete document the bound covers the original allocation and at least one chunk |
 | `DocumentStream::state()` | accessor | The `StreamState` |
 | `DocumentStream::write(bytes)` | producer | Takes the first bytes that fit, gives the count; 0 when the stream is not open or is full |
 | `DocumentStream::free()` | producer | The bytes that a `write` can take now; 0 when the stream is not open |

@@ -64,7 +64,7 @@ use rivqen_ffi::abi::{
 };
 use rivqen_ffi::handle::Handle;
 use rivqen_model::error::ErrorCode;
-use rivqen_stream::StreamLimits;
+use rivqen_stream::{DocumentStream, ReadOutcome, StreamLimits};
 
 /// The most steps of one input.
 const MAX_STEPS: usize = 4096;
@@ -358,11 +358,143 @@ fn remember(closed: &mut Vec<Handle>, handle: Handle) {
     closed.push(handle);
 }
 
+/// Exercise the complete document handle and an abandoned input with the
+/// same arbitrary bytes. Keep the work per input bounded even at chunk 1.
+fn document_and_drain(data: &[u8], chunk: usize) {
+    let bytes = &data[..data.len().min(MAX_LEN)];
+    let registry = StreamRegistry::new(1);
+    let handle = registry.open_document(bytes.to_vec(), chunk).unwrap();
+    let mut dst = [std::mem::MaybeUninit::<u8>::uninit(); 256];
+    let mut n = 0;
+    // SAFETY: the registry is live and dst and n are disjoint local outputs.
+    let status = unsafe {
+        rq_stream_read(
+            &registry,
+            handle.raw(),
+            dst.as_mut_ptr().cast(),
+            dst.len(),
+            &raw mut n,
+        )
+    };
+    if chunk == 0 {
+        assert_eq!(status, FAILED);
+        return;
+    }
+    assert_eq!(
+        (status, n),
+        (
+            if bytes.is_empty() { END } else { OK },
+            bytes.len().min(chunk)
+        )
+    );
+    // SAFETY: the read above wrote n bytes (zero on END).
+    assert_eq!(unsafe { dst[..n].assume_init_ref() }, &bytes[..n]);
+    assert_eq!(registry.copied_bytes(handle), Ok(n as u64));
+    let mut input = DocumentStream::new(StreamLimits {
+        prefix_buffer_bytes: n,
+        max_chunk_bytes: chunk,
+    });
+    let taken = input.write(bytes);
+    input.discard_input();
+    assert_eq!(input.write(bytes), taken);
+    assert_eq!(input.read_uninit(&mut dst), ReadOutcome::Pending);
+    assert_eq!(input.copied_bytes(), taken as u64);
+}
+
+/// Exercise the engine drain as well as the stream in isolation. Reserve
+/// a selector so the cheap handle model still gets most executions.
+fn request_drain(data: &[u8]) {
+    use rivqen_ffi::control::{
+        FfiAction, FfiCredentials, FfiEngine, FfiEvent, FfiNow, FfiOpenRequest, FfiResponseHead,
+        ffi_abi_version, ffi_default_engine_config,
+    };
+    let mut config = ffi_default_engine_config();
+    config.rqp_allowlist = vec!["https://example.com".into()];
+    let timeout = config.limits.timeout_first_byte_ms;
+    let engine = FfiEngine::new(config, ffi_abi_version(), None).unwrap();
+    let now = FfiNow {
+        mono_ms: 0,
+        wall_s: 1_800_000_000,
+    };
+    let url = String::from("https://example.com/catalog");
+    let opened = engine
+        .open(
+            now,
+            FfiOpenRequest {
+                url: url.clone(),
+                anonymous: false,
+                network_valid: true,
+                platform_fields: vec![],
+            },
+            vec![1; 32],
+            vec![2; 32],
+            None,
+        )
+        .unwrap();
+    let (request, stream) = opened
+        .actions
+        .iter()
+        .find_map(|action| match action {
+            FfiAction::SendHttpRequest {
+                request,
+                body_stream,
+                ..
+            } => Some((*request, *body_stream)),
+            _ => None,
+        })
+        .unwrap();
+    let head = FfiResponseHead {
+        request,
+        status: 200,
+        fields: vec![],
+        final_url: url,
+        redirected: false,
+        fields_visible: true,
+        credentials: FfiCredentials::Absent,
+    };
+    drop(
+        engine
+            .handle(now, opened.session, FfiEvent::HttpResponseHead { head })
+            .unwrap(),
+    );
+    for bytes in data.chunks(MAX_LEN).take(16) {
+        assert_eq!(
+            write(engine.registry(), stream, bytes, false),
+            (OK, bytes.len())
+        );
+        drop(
+            engine
+                .handle(now, opened.session, FfiEvent::HttpBodyAvailable { request })
+                .unwrap(),
+        );
+        assert_eq!(available(engine.registry(), stream), (OK, 0));
+    }
+    drop(
+        engine
+            .handle(
+                FfiNow {
+                    mono_ms: timeout,
+                    ..now
+                },
+                opened.session,
+                FfiEvent::Tick {
+                    deadline_ms: timeout,
+                },
+            )
+            .unwrap(),
+    );
+    assert_eq!(available(engine.registry(), stream), (CLOSED, 0));
+}
+
 fn run(data: &[u8]) {
+    if data.first() == Some(&0xff) {
+        request_drain(data);
+    }
     let mut input = Input { bytes: data };
     let registry = StreamRegistry::new(2);
     let prefix = usize::from(input.u16() & 0x0fff);
     let chunk = usize::from(input.byte());
+    document_and_drain(input.bytes, chunk);
     let mut m = Model::open(&registry, prefix, chunk);
     // The handles that the target closed.
     let mut closed: Vec<Handle> = Vec::new();

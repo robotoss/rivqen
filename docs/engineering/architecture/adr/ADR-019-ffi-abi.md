@@ -177,7 +177,7 @@ flowchart TD
 | Q-A/1: failure code | The catalog number in the out value | Keep; no fifth export, no extra parameter |
 | Q-A/2: numbers | 1 to 20 in the order of `ErrorCode::ALL` | Keep; the same numbers at every boundary |
 | Q-A/3: FFI-02 says `Cancelled` | `CLOSED` | Change the FFI-02 text |
-| Q-A/4: caller memory | Initialized | Keep; a `read_uninit` only with a measurement |
+| Q-A/4: caller memory | Writable for `read` | H-174 permits fresh storage through `read_uninit` |
 | Q-A/5: registry form | A pointer that lives as long as the engine object | Keep; the address crosses as `u64` |
 | Q-A/6: broken registry | Keeps its streams until drop | Keep |
 | Q-A/7: panic location | None until a log sink | Keep; see §5 |
@@ -189,7 +189,7 @@ flowchart TD
 1. **Q-A/1.** The out pointer is already there, and the export always writes it ([FFI boundary](/engineering/core/ffi) §8.3). A fifth export costs a second lock and a second call. An extra parameter changes three signatures.
 2. **Q-A/2.** One numbering for the C channel and the UniFFI error record (§5) gives one code table to keep stable. The numbers live in `rivqen_ffi::abi::status::error_number`. [Errors](/engineering/core/errors) §2 gets a column "FFI number" in S2. A code unknown to the table reads as 18 (`INTERNAL_ERROR`); the test `ffi_stream_error_numbers_cover_the_catalog` fails first.
 3. **Q-A/3.** <Badge type="tip" text="FACT" /> No catalog code has the category `Cancelled` (`ErrorCode::category`). The facade gives an empty list for a closed session (core API §2 rule 5). Proposed FFI-02 text: "A handle is valid until `close`. A call on a closed handle gives a defined result: `CLOSED` in the byte channel, an empty action list in the control plane. It never crashes."
-4. **Q-A/4.** The JNI and Swift paths of the benchmark reuse one buffer per stream ([FFI boundary](/engineering/core/ffi) §6.1), so the cost of initialized memory is paid once.
+4. **Q-A/4.** H-174 permits a caller to pass fresh storage from `malloc` or `UnsafeMutableRawBufferPointer.allocate` to `rq_stream_read`. Only `OK` makes the first `out_len` bytes ready to read. A write still requires readable input data.
 5. **Q-A/5.** The registry is an `Arc<StreamRegistry>` in the engine object. The UniFFI method `stream_registry()` gives its address as `u64`. The address is valid while the engine object lives. The SDK wrapper keeps the engine object alive for each C call (the mechanism per language: RESEARCH). The JNI layer turns the `u64` back into a pointer; Miri does not run that code (R-4 of WP-09 S1). Not chosen: a process table of registries (INV-11, a global lock); the UniFFI object handle as the C argument (UniFFI internals).
 6. **Q-A/6.** The memory of a broken registry is bounded by its capacity and the bound of each stream. A clear at the panic would touch a poisoned lock. The engine object closes with the registry (§5); the SDK drops it.
 7. **Sequence number.** <Badge type="tip" text="FACT" /> A stream has one reader, and the bytes come out in the order of the calls ([Streaming](/engineering/core/streaming) §3, row "Order"). <Badge type="info" text="DESIGN" /> A number adds a field and detects no failure that the lock and the order do not prevent.

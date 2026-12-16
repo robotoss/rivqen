@@ -250,7 +250,7 @@ Run these commands from the repository root:
 
 <Badge type="tip" text="FACT" /> `crates/rivqen-ffi/src/abi/` and `crates/rivqen-ffi/include/rivqen_stream.h` (WP-09 S1, T-06). Four C exports move document bytes between a buffer of the foreign caller and a `DocumentStream` ([Streaming](/engineering/core/streaming) §6) that a handle names. Each byte crosses with one copy, during the call (ADR-002 copy budget, ADR-009 option 1). The first version was the C ABI of the WP-04 benchmark (`tools/platform-spikes/ffi-bench/src/abi/c.rs`, DL-245). The new channel differs: the handle is a `u64` of the handle table (§7), not a pointer value; the registry is an object that Rust code makes, not a process-wide global (INV-11); it has a write direction; and a caught panic closes the registry for ever.
 
-<Badge type="info" text="DESIGN" /> The names, the status values, the catalog numbers and the registry pointer are a proposal for the ABI record (Q-A of [WP-09 S1](/engineering/plan/sprints/WP-09-S1)). They are in one module (`src/abi/status.rs`) and in the header, so a change is one edit in each. The JNI and Swift layers come in S2. Planned API — not released.
+<Badge type="info" text="DESIGN" /> The names, the status values, the catalog numbers and the registry pointer are a proposal for the ABI record (Q-A of [WP-09 S1](/engineering/plan/sprints/WP-09-S1)). They are in one module (`src/abi/status.rs`) and in the header, so a change is one edit in each. The platform wrappers use the same four exports. Planned API — not released.
 
 ### 8.1 The registry
 
@@ -260,6 +260,7 @@ Run these commands from the repository root:
 |---|---|
 | `StreamRegistry::new(capacity)` | An empty registry for at most `capacity` live streams (at most `MAX_CAPACITY`). Reserves no memory |
 | `StreamRegistry::open(limits)` | Makes an open stream with these `StreamLimits` and gives its `Handle` |
+| `StreamRegistry::open_document(bytes, chunk)` | Moves a complete document into a finished read handle without a copy. Each read gives at most one chunk |
 | `StreamRegistry::finish(handle)` | The document is complete (`DocumentStream::finish`) |
 | `StreamRegistry::fail(handle, code)` | The document failed with this catalog code (`DocumentStream::fail`) |
 | `StreamRegistry::copied_bytes(handle)` | The bytes that the stream copied in and out (the metric `ffi_copy_bytes`) |
@@ -273,7 +274,7 @@ Run these commands from the repository root:
 
 ### 8.2 The exports
 
-<Badge type="tip" text="FACT" /> Every export is `extern "C"`, runs its body in `catch_unwind` (DL-244) and returns an `int32_t` status. `RqStreamRegistry *` in C is the `*const StreamRegistry` of Rust.
+<Badge type="tip" text="FACT" /> Each C export is `extern "C"`, runs its body in `catch_unwind` (DL-244) and returns an `int32_t` status. `RqStreamRegistry *` in C is the `*const StreamRegistry` of Rust.
 
 | Export | What it does |
 |---|---|
@@ -285,7 +286,7 @@ Run these commands from the repository root:
 Pointer contracts. They are the `# Safety` sections of the Rust exports and the `Safety:` lines of the header (review L-5). A call that breaks one is undefined behavior:
 
 - `registry` is NULL or points to a live registry that Rust code made, for the whole call.
-- `buf` is NULL or valid for writes (`read`) or reads (`write`) of `cap` or `len` bytes, and these bytes are initialized.
+- `buf` is NULL or valid for writes (`read`) of `cap` bytes or reads (`write`) of `len` bytes of input data. A read accepts fresh storage (H-174). Use only the first `out_len` bytes after `OK`.
 - `buf` does not point into memory that the library owns.
 - `out_len` and `out_taken` are NULL or valid for one aligned `size_t` write. They do not overlap `buf`.
 - No other thread uses `buf`, `out_len` or `out_taken` during the call (`write` lets other threads read `buf`).
@@ -324,6 +325,21 @@ Pointer contracts. They are the `# Safety` sections of the Rust exports and the 
 
 <Badge type="info" text="DESIGN" /> A test hook makes a call panic at two points of each export (before the lock, under the lock). The hook is a field of each registry and exists only under `cfg(test)`, so no release build has it and the parallel tests of one binary do not touch each other's registry.
 
+#### Request lifetime
+
+<Badge type="tip" text="FACT" /> Each `SendHttpRequest` opens an input with room for `prefixBufferBytes + maxChunkBytes`. Retry the unwritten suffix after `HttpBodyAvailable`. On this event or `HttpCompleted`, the engine takes a count of the waiting bytes. It reads at most this count in chunks and releases the registry lock before each core call. A concurrent writer cannot extend the loop.
+
+<Badge type="tip" text="FACT" /> The request starts a `timeoutFirstByte` deadline. The first head and each nonempty body read after it reset the deadline. The SDK sends `Tick` for the last `ScheduleTimer`. An early tick arms the next deadline. Expiry removes the input and sends a read failure to the core (CL-33 for an open legacy intercept). A fallback request, an incomplete streamed answer or a closed core session can leave a writer active. The channel drops pending and subsequent input without storage until completion, failure, cancellation or the last progress deadline. Discarded bytes never extend it.
+
+<Badge type="tip" text="FACT" /> A live intercept has the same bound as an input. An answer that cannot fit fails closed. For a complete legacy answer the core can give the head, the whole body and the end together. The registry takes that body or a `LoadDocument` allocation directly. The copy counter starts at zero.
+
+#### Platform calls
+
+<Badge type="tip" text="FACT" /> The header defines `RQ_ABI_VERSION_BASE` (1) and `RQ_ABI_LEGACY_BIT` (0x80000000). Keep the engine alive through each call. Use only its own registry address and handles.
+
+- With feature `jni`, the static methods of `dev.rivqen.NativeStream` map to `Java_dev_rivqen_NativeStream_*`. Pass two Java longs (registry and handle) to `available` and `close`. For `readDirect`, `writeDirect`, `readArray` and `writeArray`, append a direct `ByteBuffer` or a `byte[]`, then two ints (absolute offset and length). Give exclusive access for the call. Offsets start at the buffer base. Use a writable destination. The JVM can copy array elements. The result is a long with the signed C status in the high word and the out value in the low word. Only `close` gives the status as an int.
+- The Swift type `RivqenStream(engine:registryAddress:handle:)` holds the engine. Its `read(into:)`, `write(_:)` and `available()` give a `Reply` with the status and out value. Its `close()` gives the status. Import `rivqen_stream.h` in the bridging header.
+
 ### 8.5 Tests
 
 <Badge type="tip" text="FACT" /> `crates/rivqen-ffi/tests/ffi_stream_unit.rs`, `tests/ffi_stream_prop.rs`, `tests/ffi_header.rs` and `src/abi/tests.rs` (the tests that need the hook).
@@ -356,7 +372,22 @@ Run these commands from the repository root:
 4. Check that the header compiles: `cc -fsyntax-only -Wall -Wextra -Wpedantic -std=c11 -x c crates/rivqen-ffi/include/rivqen_stream.h`.
 5. Fuzz the channel: `cd fuzz && cargo fuzz run ffi_byte_channel -- -max_total_time=60`.
 
-<Badge type="info" text="DESIGN" /> The fuzz target `fuzz/fuzz_targets/ffi_byte_channel.rs` runs steps of write, read, fail, finish, close, available, a forged handle and a new stream against a model of the stream. A forged handle is a random 64-bit value, a handle that the target closed before (also after a new stream took its slot, so with a stale generation), or the live handle with one slot bit or one generation bit flipped. Every such call must give `CLOSED` and change no live stream. Step 5 works after the target is in `fuzz/Cargo.toml`.
+<Badge type="info" text="DESIGN" /> The fuzz target `fuzz/fuzz_targets/ffi_byte_channel.rs` runs steps of write, read, fail, finish, close, available, a forged handle and a new stream against a model of the stream. A forged handle is a random 64-bit value, a handle that the target closed before (also after a new stream took its slot, so with a stale generation), or the live handle with one slot bit or one generation bit flipped. Every such call must give `CLOSED` and change no live stream. The target also reads a complete document into fresh storage and checks the input drain.
+
+<Badge type="tip" text="FACT" /> To run the host smoke test on Linux with JDK 21, build the test fixture separately. The test JVM owns the registry until exit. The SDK does not export the fixture.
+
+```sh
+cargo build -p rivqen-stream -p rivqen-ffi --features jni
+rustc --edition 2024 --cfg 'feature="jni"' --crate-type cdylib \
+  crates/rivqen-ffi/tests/ffi_jni_host.rs -L dependency=target/debug/deps \
+  --extern rivqen_ffi=target/debug/librivqen_ffi.rlib \
+  --extern rivqen_stream=target/debug/librivqen_stream.rlib \
+  -o target/debug/libffi_jni_host.so
+RQ_JNI_FIXTURE="$PWD/target/debug/libffi_jni_host.so" \
+  cargo test -p rivqen-ffi --features jni --test ffi_jni_host -- --ignored
+swiftc -swift-version 6 -typecheck -import-objc-header crates/rivqen-ffi/include/rivqen_stream.h \
+  crates/rivqen-ffi/bindings/swift/RivqenStream.swift
+```
 
 ## 9. The store
 
@@ -442,7 +473,7 @@ Run these commands from the repository root:
 
 <Badge type="info" text="DESIGN" /> ABI version: `RQ_ABI_VERSION_BASE = 1`; a build with the feature `legacy` sets `RQ_ABI_LEGACY_BIT = 0x80000000`. The record types have one form in every build; a build without `legacy` refuses non-empty `legacy_origins` with `CONFIG_INVALID`. T-07 adds the two constants to `rivqen_stream.h`.
 
-<Badge type="warning" text="RESEARCH" /> Interim paths for T-07 (R-10): a copy of the document into a stream of its own size; an intercept stream of `maxDocumentBytes` + `maxChunkBytes`; a simple drain of the input stream under the registry lock; the ×4 rule of the registry capacity.
+<Badge type="warning" text="RESEARCH" /> R-10 still has the ×4 rule of the registry capacity. Section 8 describes the document transfer, the live intercept bound and the input drain.
 
 ### 10.5 How to check the engine
 

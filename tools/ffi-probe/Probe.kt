@@ -12,7 +12,7 @@ import uniffi.ffi_probe.fallible
 import uniffi.ffi_probe.onCaller
 import uniffi.ffi_probe.zeroScalar
 
-private class Listener : Observer {
+private class Listener(private val returnEmpty: Boolean = false) : Observer {
     private val caller = Thread.currentThread()
     val calls = mutableListOf<String>()
 
@@ -25,7 +25,7 @@ private class Listener : Observer {
 
     override fun signal(): Unit = fail("signal")
 
-    override fun bytes(): ByteArray = fail("bytes")
+    override fun bytes(): ByteArray = if (returnEmpty) byteArrayOf() else fail("bytes")
 
     override fun flag(): Boolean = fail("flag")
 }
@@ -46,6 +46,12 @@ internal fun main() {
     check(!onCaller(listener, true))
     check(zeroScalar(listener))
     check(listener.calls == listOf("signal", "flag"))
-    check(emptyBytes(listener)) { "JVM Error did not produce empty bytes" }
+    check(emptyBytes(Listener(returnEmpty = true)))
+    try {
+        emptyBytes(listener)
+        error("callback Error returned a valid byte sequence")
+    } catch (failure: InternalException) {
+        check(failure.message?.contains("not enough bytes remaining in buffer (0 < 4)") == true)
+    }
     check(listener.calls.last() == "bytes")
 }

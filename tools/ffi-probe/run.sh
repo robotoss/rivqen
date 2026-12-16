@@ -12,11 +12,14 @@ case ${1:-host} in
             command -v "$tool" >/dev/null || missing="$missing $tool"
         done
         if [ -n "$missing" ]; then
-            echo "Missing host tools:$missing. Run on macOS with a JDK, Kotlin and Swift." >&2
+            echo "Missing host tools:$missing. Run on Linux or macOS with a JDK, Kotlin and Swift." >&2
             exit 1
         fi
         test -f "${JNA_JAR:-}" || { echo "Set JNA_JAR to the JNA 5.19.1 jar." >&2; exit 1; }
-        test "$(uname -s)" = Darwin || { echo "Host tests require macOS." >&2; exit 1; }
+        if [ -n "${KOTLIN_STDLIB:-}" ] && [ ! -f "$KOTLIN_STDLIB" ]; then
+            echo "KOTLIN_STDLIB must point to the Kotlin standard library jar." >&2
+            exit 1
+        fi
         ;;
     generate) ;;
     *) echo "Usage: ./run.sh [host|generate]" >&2; exit 2 ;;
@@ -55,10 +58,17 @@ if [ "$status" -le 128 ] || ! grep -q 'probe panic' "$out/crash.log"; then
 fi
 
 kt=uniffi/ffi_probe/ffi_probe.kt
-kotlinc -cp "$JNA_JAR" "$gen/$kt" Probe.kt -include-runtime -d "$out/test.jar"
+classpath="$JNA_JAR"
+set -- -include-runtime
+if [ -n "${KOTLIN_STDLIB:-}" ]; then
+    # The standalone compiler wrapper has no runtime to bundle.
+    classpath="$classpath:$KOTLIN_STDLIB"
+    set --
+fi
+kotlinc -cp "$classpath" "$gen/$kt" Probe.kt "$@" -d "$out/test.jar"
 for name in close message; do
     log="$out/$name.log"
-    if kotlinc -cp "$JNA_JAR" "$out/bad-$name/$kt" -d "$out/bad-$name.jar" >"$log" 2>&1; then
+    if kotlinc -cp "$classpath" "$out/bad-$name/$kt" -d "$out/bad-$name.jar" >"$log" 2>&1; then
         echo "Unexpected Kotlin success for $name." >&2
         exit 1
     fi
@@ -68,4 +78,4 @@ for name in close message; do
         exit 1
     fi
 done
-java -Djna.library.path="$bin" -cp "$out/test.jar:$JNA_JAR" ProbeKt
+java -Djna.library.path="$bin" -cp "$out/test.jar:$classpath" ProbeKt

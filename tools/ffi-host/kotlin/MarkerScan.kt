@@ -58,6 +58,11 @@ fun markedResponseHead() =
     FfiResponseHead(1uL, 200u.toUShort(), markedFields, MARKED_URL, true, true, FfiCredentials.PRESENT)
 
 val markerCases = listOf(
+    Case("marker_scan_finds_a_planted_marker", Build.DEFAULT) {
+        // The scan is not empty: a data class without a redacted text leaks.
+        data class Plain(val value: String)
+        check(runCatching { scan("Plain", Plain(Marker.FIELD)) }.isFailure) { "the scan missed a marker" }
+    },
     Case("marker_scan_records_and_enums", Build.DEFAULT) {
         val config = config().copy(
             rqpAllowlist = listOf("https://${Marker.ORIGIN}.example"),

@@ -113,7 +113,11 @@ pub fn cargo_args(features: Option<&str>) -> Vec<String> {
 /// The generator options of one language. `format` is off: the hosts
 /// compile the text as `UniFFI` writes it (no `ktlint`, no `swiftformat`).
 #[must_use]
-pub fn generate_options(library: &Utf8Path, out: &Utf8Path, language: TargetLanguage) -> GenerateOptions {
+pub fn generate_options(
+    library: &Utf8Path,
+    out: &Utf8Path,
+    language: TargetLanguage,
+) -> GenerateOptions {
     let dir = match language {
         TargetLanguage::Kotlin => "kotlin",
         TargetLanguage::Swift => "swift",

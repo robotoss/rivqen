@@ -68,7 +68,13 @@ func markedConfig() -> FfiEngineConfig {
     return c
 }
 
+private struct Plain { let value: String }
+
 func markerCases() -> [Case] { [
+    Case(name: "marker_scan_finds_a_planted_marker", build: .default) {
+        // The scan is not empty: a struct without a redacted text leaks.
+        try check((try? scan("Plain", Plain(value: Marker.field))) == nil, "the scan missed a marker")
+    },
     Case(name: "marker_scan_records_and_enums", build: .default) {
         let request = FfiOpenRequest(url: markedUrl, anonymous: false, networkValid: true, platformFields: markedFields)
         try scan("FfiField", markedFields[0])

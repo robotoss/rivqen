@@ -10,8 +10,8 @@
 # Environment:
 #   JNA_JAR        the JNA 5.19.1 jar; default: download it into build/
 #                  from Maven Central and check its SHA-1
-#   KOTLIN_STDLIB  the Kotlin standard library jar, for a compiler without
-#                  a bundled runtime
+#   KOTLIN_STDLIB  the Kotlin standard library jar; default: lib/kotlin-stdlib.jar
+#                  of the kotlinc distribution on PATH
 #   FFI_HOST_ONLY  kotlin or swift: run one language only
 set -eu
 unset CARGO_TARGET_DIR
@@ -69,9 +69,14 @@ if [ "$only" != swift ]; then
     fi
     [ -f "$JNA_JAR" ] || fail "JNA_JAR is not a file: $JNA_JAR"
     [ "$(sha1 "$JNA_JAR")" = "$jna_sha1" ] || fail "the SHA-1 of $JNA_JAR is not $jna_sha1 (JNA $jna_version)."
-    if [ -n "${KOTLIN_STDLIB:-}" ] && [ ! -f "$KOTLIN_STDLIB" ]; then
-        fail "KOTLIN_STDLIB is not a file: $KOTLIN_STDLIB"
+    if [ -z "${KOTLIN_STDLIB:-}" ]; then
+        # The layout of the kotlinc distribution: bin/kotlinc and lib/kotlin-stdlib.jar.
+        kotlinc_bin=$(command -v kotlinc)
+        kotlinc_real=$(readlink -f "$kotlinc_bin" 2>/dev/null || echo "$kotlinc_bin")
+        KOTLIN_STDLIB="$(dirname "$kotlinc_real")/../lib/kotlin-stdlib.jar"
     fi
+    [ -f "$KOTLIN_STDLIB" ] ||
+        fail "no Kotlin standard library at $KOTLIN_STDLIB; set KOTLIN_STDLIB to kotlin-stdlib.jar."
 fi
 
 # 1. The generator, then the two builds of the library and their bindings.
@@ -88,15 +93,9 @@ status=0
 
 # 2. Kotlin on the host JVM.
 if [ "$only" != swift ]; then
-    classpath="$JNA_JAR"
-    set -- -include-runtime
-    if [ -n "${KOTLIN_STDLIB:-}" ]; then
-        # A compiler wrapper without a runtime to bundle.
-        classpath="$classpath:$KOTLIN_STDLIB"
-        set --
-    fi
+    classpath="$JNA_JAR:$KOTLIN_STDLIB"
     kotlinc -cp "$classpath" "$build/default/kotlin/uniffi/rivqen_ffi/rivqen_ffi.kt" \
-        "$here"/kotlin/*.kt "$@" -d "$build/kotlin-suite.jar" 2>"$build/kotlinc.log" ||
+        "$here"/kotlin/*.kt -d "$build/kotlin-suite.jar" 2>"$build/kotlinc.log" ||
         { cat "$build/kotlinc.log" >&2; fail "the Kotlin suite does not compile."; }
     for variant in default legacy; do
         lib="$build/$variant/lib"

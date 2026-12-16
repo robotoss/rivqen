@@ -11,7 +11,7 @@ This page defines the main data structures of the Rust core. Adapters, fixtures 
 | Type | Format | Meaning | Rules |
 |---|---|---|---|
 | `SessionId` | 128-bit random, opaque | One navigation session | Never reused. Not derived from the URL. |
-| `Generation` | `u64`, monotonic per session | Version of the session state | Increments on reload, account change, cancel. Events with an old generation are ignored. |
+| `Generation` | `u64`, monotonic per session | Version of the session state | Only reload increments it (WP-09 S2, FSM-01: `cancel` and an account change end the session). Events with an old generation are ignored. |
 | `RequestId` | `u64`, monotonic per engine | One HTTP request or channel message | Correlates actions and events. Never reused in one engine. |
 | `NavigationId` | opaque string | One navigation as seen by the page | Sent to the web SDK in bridge messages. |
 | `PartitionId` | 256-bit keyed hash | Account / tenant / environment scope | Computed by the adapter from non-secret IDs and a device key. Never a token. |
@@ -19,7 +19,7 @@ This page defines the main data structures of the Rust core. Adapters, fixtures 
 | `Revision` | string, ≤ 128 bytes | Version of a page or template | legacy: opaque, derived from `etag` / `template-tag`. RQP: content-derived `t1.…` / `r1.…`, 46 ASCII characters ([manifest and patch §1.3](/engineering/protocol/manifest-patch#_1-3-hashes-and-revisions)); compared byte for byte. |
 | `V1SessionKey` | string | Upstream-compatible session/cache id derived from the URL | Only in legacy mode. See [legacy client behavior](/engineering/protocol/legacy-client). |
 
-<Badge type="tip" text="FACT" /> The core API names a session by `SessionHandle` (`rivqen-core`): a `u64` engine id and a `u32` generation. In WP-08 the generation is always the first one: there is no reload ([core API §2](/engineering/core/api#_2-the-event-loop-contract) rule 4). The `SessionId` of `rivqen-session` is a `u64` engine id. It is not the 128-bit id of the first row.
+<Badge type="tip" text="FACT" /> The core API names a session by `SessionHandle` (`rivqen-core`): a `u64` engine id and a `u32` generation. A new handle has the generation 0; only `Engine::reload` gives the next one, with the same id (WP-09 S2, H-177; [core API §2](/engineering/core/api#_2-the-event-loop-contract) rule 4). An event, a `cancel` or a `reload` with another generation than the current one gives no action. The `SessionId` of `rivqen-session` is a `u64` engine id. It is not the 128-bit id of the first row.
 
 ### 1.1 Implemented names (`rivqen-model`)
 
@@ -186,7 +186,7 @@ The core is an event-driven state machine. The adapter sends **events**. The cor
 | `PageRendered` | The page reported first useful render. |
 | `NavigationCancelled` | The user or app left the page. |
 | `PartitionChanged` | The account of this session changed (logout, switch): this session stops. The account change itself is `on_partition_changed`. |
-| `MemoryPressure(level)` | The OS asked to reduce memory. |
+| `MemoryPressure(level)` | The OS asked to reduce memory. <Badge type="tip" text="FACT" /> The event on one handle gives no session input; the adapter calls `Engine::on_memory_pressure`, which stops the sessions that buffer a body at `Critical` (WP-09 S2, DL-238 L-3). |
 | `Tick(Instant)` | Timer event from the adapter's clock. |
 
 | Action | The adapter must |

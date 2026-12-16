@@ -58,8 +58,15 @@
 //! - The handle id 0 names no session: [`Engine::on_partition_changed`]
 //!   gives the revoke of the partition (R-CACHE-04) under it, and an event
 //!   with it gives no action.
-//! - S4 has no reload: the generation of every handle is the first one.
-//!   An event or a `cancel` with another generation gives no action.
+//! - Generations (FSM-01, H-177): only [`Engine::reload`] gives a handle
+//!   the next generation; the id stays. An event, a `cancel` or a `reload`
+//!   with another generation than the current one gives no action. A
+//!   legacy reload is the refresh of CL-35 (a new generation of the same
+//!   session); an RQP reload is a new navigation of the same URL with the
+//!   nonce of the reload (the old RQP session ends without an action).
+//! - Memory pressure (DL-238 L-3, H-173): [`Engine::on_memory_pressure`]
+//!   with `Critical` stops each session that buffers a body, in handle
+//!   order, with `MEMORY_BUDGET_EXCEEDED` and a normal load.
 
 #[cfg(feature = "legacy")]
 mod legacy;
@@ -97,14 +104,20 @@ pub(crate) const MAX_HANDLES: usize = 2048;
 
 /// The most requests that one handle maps to the exchanges of its session.
 /// An RQP session sends at most two requests (the request and the one
-/// fallback load) and a legacy session one per generation (one in S4, which
-/// has no reload); the bound leaves room and keeps the map small.
+/// fallback load); an RQP reload starts a new session with an empty map.
+/// A legacy session sends one request per generation (CL-35), so a legacy
+/// map that is full drops its oldest entry for a new request: the legacy
+/// session keeps at most four exchanges (`MAX_EXCHANGES` of the legacy
+/// FSM), so an entry that goes names an exchange that the session no
+/// longer reads, or one whose late events only end a wait that has its own
+/// deadline (FSM-05). The bound leaves room and keeps the map small.
 pub(crate) const MAX_REQUESTS_PER_SESSION: usize = 8;
 
 /// The handle id that names no session.
 const ENGINE_ID: u64 = 0;
 
-/// The generation of a new handle (S4 has no reload).
+/// The generation of a new handle; only [`Engine::reload`] increments it
+/// (FSM-01).
 const FIRST_GENERATION: u32 = 0;
 
 /// The session engine of a handle and the id of the session in it.
@@ -113,6 +126,17 @@ enum Kind {
     Rqp(SessionId),
     #[cfg(feature = "legacy")]
     Legacy(SessionId),
+}
+
+impl Kind {
+    /// The session is a legacy session.
+    const fn is_legacy(self) -> bool {
+        match self {
+            Self::Rqp(_) => false,
+            #[cfg(feature = "legacy")]
+            Self::Legacy(_) => true,
+        }
+    }
 }
 
 /// The state of one handle.
@@ -275,13 +299,21 @@ impl<'a> Out<'a> {
     }
 
     /// A new request id for the exchange `exchange` of the session, kept in
-    /// the map of the handle. `None` after the close, when the map of the
-    /// handle is full, or when the ids of the engine are used up.
+    /// the map of the handle. `None` after the close, when the map of an
+    /// RQP handle is full, or when the ids of the engine are used up. A
+    /// full legacy map drops its oldest entry ([`MAX_REQUESTS_PER_SESSION`]).
     fn request(&mut self, exchange: ExchangeId) -> Option<RequestId> {
-        if self.slot.closed || self.slot.requests.len() >= MAX_REQUESTS_PER_SESSION {
+        if self.slot.closed {
+            return None;
+        }
+        let full = self.slot.requests.len() >= MAX_REQUESTS_PER_SESSION;
+        if full && !self.slot.kind.is_legacy() {
             return None;
         }
         let id = self.requests.allocate()?;
+        if full {
+            self.slot.requests.remove(0);
+        }
         self.slot.requests.push((id, exchange));
         Some(id)
     }
@@ -906,14 +938,192 @@ impl Engine {
         result
     }
 
-    /// The OS asked to reduce memory (storage section 4).
+    /// The OS asked to reduce memory (storage section 4; DL-238 L-3,
+    /// H-173).
     ///
-    /// The facade holds no cache data: a session keeps only what a later
-    /// event needs (the URL, the buffered body of its request), so there is
-    /// nothing to drop and no action.
-    pub fn on_memory_pressure(&mut self, now: Now, level: PressureLevel) -> Vec<Action> {
-        let _ = (now, level);
-        Vec::new()
+    /// `Moderate` stops no session: the facade holds no cache data, and a
+    /// session keeps only what a later event needs. `Critical` stops each
+    /// session that buffers a body (the RQP engine waits for the network;
+    /// a legacy exchange buffers a body that did not end), in handle order,
+    /// one group per session:
+    ///
+    /// - RQP: the stop of the engine with `MEMORY_BUDGET_EXCEEDED`: the
+    ///   normal load, the result (a fallback with that code), the close.
+    /// - Legacy: the stop of CL-06 (its result, the null answers of the
+    ///   waiting intercepts, the incomplete end of the open streams), with
+    ///   the result code `MEMORY_BUDGET_EXCEEDED` (DL-264). A normal load
+    ///   comes before the close when the web view got nothing (FSM-06) or
+    ///   when a stream to the web view ended incomplete (the page is cut).
+    ///   The engine keeps the key until [`Engine::cancel`] (CL-07).
+    ///
+    /// The stop writes nothing (FSM-07). A session that does not buffer, a
+    /// closed session and a handle with no session get no group.
+    pub fn on_memory_pressure(
+        &mut self,
+        now: Now,
+        level: PressureLevel,
+    ) -> Vec<(SessionHandle, Vec<Action>)> {
+        match level {
+            PressureLevel::Moderate => return Vec::new(),
+            PressureLevel::Critical => {}
+        }
+        // At most `MAX_HANDLES` ids, in handle order (a `BTreeMap` walk).
+        let buffering: Vec<u64> = self
+            .sessions
+            .slots
+            .iter()
+            .filter(|(_, slot)| !slot.closed && self.buffers(slot.kind))
+            .map(|(id, _)| *id)
+            .collect();
+        let mut groups = Vec::with_capacity(buffering.len());
+        for id in buffering {
+            // Invariant: `id` comes from the walk above and no slot went
+            // since, so the slot is there; a missing one gives no group.
+            let Some(mut slot) = self.sessions.slots.remove(&id) else {
+                continue;
+            };
+            let handle = SessionHandle::new(id, slot.generation);
+            let requests = &mut self.sessions.requests;
+            let actions = match slot.kind {
+                Kind::Rqp(session) => {
+                    let effects = self.rqp.stop(now, session, ErrorCode::MemoryBudgetExceeded);
+                    let mut out = Out::new(&mut slot, requests, false);
+                    rqp::apply(&mut out, effects, Vec::new);
+                    out.close();
+                    out.actions
+                }
+                #[cfg(feature = "legacy")]
+                Kind::Legacy(session) => {
+                    let effects = self
+                        .legacy
+                        .as_mut()
+                        .map_or_else(Vec::new, |engine| engine.stop(now, session));
+                    let mut out = Out::new(&mut slot, requests, false);
+                    legacy::stop_for_memory(&mut out, effects);
+                    out.actions
+                }
+            };
+            self.sessions.keep(id, slot);
+            groups.push((handle, actions));
+        }
+        groups
+    }
+
+    /// The session of `kind` buffers a body (DL-238 L-3).
+    fn buffers(&self, kind: Kind) -> bool {
+        match kind {
+            Kind::Rqp(session) => self.rqp.is_buffering(session),
+            #[cfg(feature = "legacy")]
+            Kind::Legacy(session) => self
+                .legacy
+                .as_ref()
+                .is_some_and(|engine| engine.is_buffering(session)),
+        }
+    }
+
+    /// Reloads the session `session` (FSM-01, H-177, DL-238 CR-5): the
+    /// same id with the next generation, and the actions of the new
+    /// generation. From now on only the new handle reaches the session; the
+    /// old one gives no action.
+    ///
+    /// - Legacy: the refresh of CL-35 with `network_valid` (CL-10): a new
+    ///   generation of the same session with a new lookup and cookie read
+    ///   (the waiting intercepts get `null`; the document of the old
+    ///   generation counts as delivered). The legacy request has no nonce,
+    ///   so `nonce` is not read.
+    /// - RQP: a new navigation of the same URL, partition, platform fields
+    ///   and `Vary` key with `nonce` for its first network attempt (`None`:
+    ///   no delta offer). The old RQP session ends without an action: it
+    ///   gives no write, and its result belongs to the old generation.
+    ///   DL-063: a `nonce` equal to the nonce of the old session is no
+    ///   nonce. `network_valid` is not read: RQP has no offline rule.
+    ///
+    /// An old, closed or unknown handle gives the same handle back and no
+    /// action. A handle at the last generation cannot get a next one: its
+    /// session ends as a defect ends it (a normal load, the destroy, the
+    /// close) and the same handle comes back.
+    pub fn reload(
+        &mut self,
+        now: Now,
+        session: SessionHandle,
+        nonce: Option<[u8; 16]>,
+        network_valid: bool,
+    ) -> (SessionHandle, Vec<Action>) {
+        let Some(mut slot) = self.sessions.take(session) else {
+            return (session, Vec::new());
+        };
+        if slot.closed {
+            self.sessions.keep(session.id, slot);
+            return (session, Vec::new());
+        }
+        let Some(generation) = slot.generation.checked_add(1) else {
+            return (session, self.fail_closed(now, slot));
+        };
+        let actions = match slot.kind {
+            Kind::Rqp(old) => {
+                let Some((id, effects)) = self.rqp.reload(now, old, nonce.map(Nonce)) else {
+                    // Invariant: an open RQP slot names an open RQP session
+                    // (the session ends only with `Closed`, which closes
+                    // the slot, and a closed RQP slot goes). Fail closed.
+                    return (session, self.fail_closed(now, slot));
+                };
+                slot = Slot::new(Kind::Rqp(id), slot.url);
+                slot.generation = generation;
+                let mut out = Out::new(&mut slot, &mut self.sessions.requests, false);
+                let rqp_engine = &mut self.rqp;
+                rqp::apply(&mut out, effects, || {
+                    rqp_engine.handle(now, id, RqpInput::Destroy)
+                });
+                out.actions
+            }
+            #[cfg(feature = "legacy")]
+            Kind::Legacy(id) => {
+                let Some(engine) = self.legacy.as_mut() else {
+                    // Invariant: a legacy slot exists only with the legacy
+                    // engine (`open` makes one only then). Fail closed.
+                    return (session, self.fail_closed(now, slot));
+                };
+                let effects = engine.handle(now, id, LegacyInput::Refresh { network_valid });
+                slot.generation = generation;
+                let mut out = Out::new(&mut slot, &mut self.sessions.requests, false);
+                legacy::apply(&mut out, effects, || {
+                    engine.handle(now, id, LegacyInput::Destroy)
+                });
+                out.actions
+            }
+        };
+        #[cfg(not(feature = "legacy"))]
+        let _ = network_valid; // only the legacy refresh reads it
+        self.sessions.keep(session.id, slot);
+        (SessionHandle::new(session.id, generation), actions)
+    }
+
+    /// Ends the open session of `slot` (taken out of the table) as a defect
+    /// ends it: a normal load, the effects of its destroy, the close. The
+    /// slot goes: the destroy frees the legacy key (CL-07).
+    fn fail_closed(&mut self, now: Now, mut slot: Slot) -> Vec<Action> {
+        let requests = &mut self.sessions.requests;
+        match slot.kind {
+            Kind::Rqp(id) => {
+                let effects = self.rqp.handle(now, id, RqpInput::Destroy);
+                let mut out = Out::new(&mut slot, requests, false);
+                out.load_normally();
+                rqp::apply(&mut out, effects, Vec::new);
+                out.close();
+                out.actions
+            }
+            #[cfg(feature = "legacy")]
+            Kind::Legacy(id) => {
+                let effects = self.legacy.as_mut().map_or_else(Vec::new, |engine| {
+                    engine.handle(now, id, LegacyInput::Destroy)
+                });
+                let mut out = Out::new(&mut slot, requests, false);
+                out.load_normally();
+                legacy::apply(&mut out, effects, Vec::new);
+                out.close();
+                out.actions
+            }
+        }
     }
 }
 

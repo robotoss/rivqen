@@ -19,9 +19,18 @@
 //! - No action names a session after its `SessionClosed` (also after
 //!   `cancel`, FSM-04, core API section 2 rule 5). An event of a handle
 //!   of an earlier navigation, of a closed session, of no session or of
-//!   the engine (id 0) gives no action (rule 4; S4 has no reload, so a
-//!   handle with another generation cannot be made outside the crate:
-//!   `src/session/tests.rs` tests it).
+//!   the engine (id 0) gives no action (rule 4). The handle before a
+//!   `reload` is such a handle: its events, `cancel` and `reload` give no
+//!   action.
+//! - `reload` (FSM-01, H-177) keeps the id and gives a later generation,
+//!   never an old one; a closed handle gives itself back with no action.
+//!   An RQP reload is a new navigation (its own two requests and one
+//!   page); a legacy reload is a new generation of the same session (one
+//!   more request at most).
+//! - `on_memory_pressure` (DL-238 L-3): `Moderate` stops nothing;
+//!   `Critical` gives one group per stopped session, in handle order, each
+//!   of an open session, each closed by it (FSM-06 holds), each with a
+//!   result that names `MEMORY_BUDGET_EXCEEDED`, and no cache write.
 //! - `SessionClosed` is the last action of its list. A session that closes
 //!   for another reason than `cancel` has a delivery to the web view (a
 //!   document, a normal load of the URL of the navigation, an intercept
@@ -35,7 +44,7 @@
 //!   M-2).
 //! - An RQP navigation sends at most two requests: the request, then at
 //!   most one fallback load (`RequestSpec::fallback`). A legacy navigation
-//!   sends at most one (S4 has no refresh). No session sends for an origin
+//!   sends at most one per generation. No session sends for an origin
 //!   with no protocol.
 //! - Every `CommitCache` of a session names the request writer of its
 //!   partition with the epoch of its opening lookup (DL-220), and the store
@@ -84,6 +93,7 @@ use rivqen_core::event::{
     ResponseMeta, Snapshot,
 };
 use rivqen_core::session::{Now, OpenRequest, Presentation, SessionHandle};
+use rivqen_model::error::ErrorCode;
 use rivqen_model::http::FieldLine;
 use rivqen_model::ids::{PartitionId, RequestId};
 use rivqen_model::safe::Secret;
@@ -309,6 +319,12 @@ enum Op {
         other: bool,
     },
     Pressure,
+    /// `reload` of the handle `h` (FSM-01, H-177).
+    Reload {
+        h: usize,
+        nonce: bool,
+        network: bool,
+    },
     /// A whole navigation: the open, the lookup answer, the cookie
     /// answer, the response in `pieces` chunks with `WebViewReady` at the
     /// position `ready`, then (with `leave`) the cancel.
@@ -345,6 +361,8 @@ fn op() -> impl Strategy<Value = Op> {
         1 => (h.clone(), req, 0_u8..4).prop_map(|(h, req, kind)| Op::Fail { h, req, kind }),
         2 => (h.clone(), 0_u8..7).prop_map(|(h, advance)| Op::Tick { h, advance }),
         3 => (h.clone(), 0_u8..7).prop_map(|(h, which)| Op::View { h, which }),
+        2 => (h.clone(), any::<bool>(), prop::bool::weighted(0.9))
+            .prop_map(|(h, nonce, network)| Op::Reload { h, nonce, network }),
         1 => (h, 0_u8..3).prop_map(|(h, how)| Op::Cancel { h, how }),
         1 => any::<bool>().prop_map(|other| Op::PartitionChanged { other }),
         1 => Just(Op::Pressure),
@@ -419,6 +437,8 @@ struct Track {
     cookie: bool,
     /// The epoch of the request partition of the opening lookup answer.
     opening: Option<Epoch>,
+    /// The number of reloads of a legacy session (one request each).
+    reloads: usize,
 }
 
 /// Why a list of actions came.
@@ -493,6 +513,7 @@ impl Run {
             lookups: VecDeque::new(),
             cookie: false,
             opening: None,
+            reloads: 0,
         });
         let index = self.tracks.len() - 1;
         if proto == Proto::None {
@@ -656,13 +677,7 @@ impl Run {
             return self.partition_changed(if *other { Q } else { P });
         }
         if let Op::Pressure = op {
-            for level in [PressureLevel::Moderate, PressureLevel::Critical] {
-                prop_assert_eq!(
-                    self.engine.on_memory_pressure(self.now(), level),
-                    Vec::new()
-                );
-            }
-            return Ok(());
+            return self.pressure();
         }
         if self.tracks.is_empty() {
             return Ok(());
@@ -760,8 +775,93 @@ impl Run {
                 ready,
                 leave,
             } => self.flow(legacy, other, nonce, kind, pieces, ready, leave),
+            Op::Reload { h, nonce, network } => self.reload(pick(h), nonce, network),
             Op::Open { .. } | Op::PartitionChanged { .. } | Op::Pressure => Ok(()),
         }
+    }
+
+    /// `reload` of the track `index` (FSM-01, H-177): the same id and a
+    /// later generation for an open session; the old handle then gives no
+    /// action. A closed handle gives itself back with no action.
+    fn reload(&mut self, index: usize, nonce: bool, network: bool) -> TestCaseResult {
+        let old = self.tracks[index].handle;
+        let nonce = nonce.then(|| menu().delta_nonce);
+        let (handle, actions) = self.engine.reload(self.now(), old, nonce, network);
+        if self.tracks[index].closed {
+            prop_assert_eq!(handle, old, "a closed handle gives itself back");
+            prop_assert_eq!(actions, Vec::new(), "a closed handle: no action");
+            return Ok(());
+        }
+        prop_assert_eq!(handle.id(), old.id(), "reload keeps the id");
+        prop_assert!(
+            handle.generation() > old.generation(),
+            "reload never gives back an old generation: {:?} -> {:?}",
+            old,
+            handle
+        );
+        let track = &mut self.tracks[index];
+        track.handle = handle;
+        match track.proto {
+            Proto::Rqp => {
+                // A new navigation: its own requests, lookups and page.
+                track.sends.clear();
+                track.lookups.clear();
+                track.delivered = false;
+                track.opening = None;
+            }
+            Proto::Legacy => track.reloads += 1,
+            Proto::None => prop_assert!(false, "an open track has a protocol"),
+        }
+        self.record(index, actions, Cause::Other)?;
+        // The handle before the reload reaches nothing.
+        let now = self.now();
+        prop_assert_eq!(
+            self.engine.handle(now, old, Event::Tick(Instant(u64::MAX))),
+            Vec::new()
+        );
+        prop_assert_eq!(self.engine.reload(now, old, None, true), (old, Vec::new()));
+        prop_assert_eq!(self.engine.cancel(now, old), Vec::new());
+        Ok(())
+    }
+
+    /// `on_memory_pressure` (DL-238 L-3): `Moderate` stops nothing;
+    /// `Critical` stops sessions in handle order, each with the code
+    /// `MEMORY_BUDGET_EXCEEDED` and no write.
+    fn pressure(&mut self) -> TestCaseResult {
+        let moderate = self
+            .engine
+            .on_memory_pressure(self.now(), PressureLevel::Moderate);
+        prop_assert_eq!(moderate, Vec::new(), "Moderate stops nothing");
+        let groups = self
+            .engine
+            .on_memory_pressure(self.now(), PressureLevel::Critical);
+        let mut previous = 0;
+        for (handle, actions) in groups {
+            prop_assert!(handle.id() > previous, "groups in handle order");
+            previous = handle.id();
+            let index = self
+                .tracks
+                .iter()
+                .position(|t| t.handle == handle)
+                .ok_or_else(|| TestCaseError::fail("a group of an unknown handle"))?;
+            prop_assert!(!self.tracks[index].closed, "a group of a closed session");
+            prop_assert!(
+                !actions.iter().any(|a| matches!(a, Action::CommitCache(_))),
+                "a write at memory pressure: {:?}",
+                actions
+            );
+            let named = actions.iter().any(|a| {
+                matches!(a, Action::Result(r) if r.error == Some(ErrorCode::MemoryBudgetExceeded))
+            });
+            prop_assert!(
+                named,
+                "the result names MEMORY_BUDGET_EXCEEDED: {:?}",
+                actions
+            );
+            self.record(index, actions, Cause::Other)?;
+            prop_assert!(self.tracks[index].closed, "the session stops");
+        }
+        Ok(())
     }
 
     /// The steps of [`Op::Flow`].
@@ -993,7 +1093,10 @@ fn check(track: &mut Track, actions: &[Action], cause: Cause) -> TestCaseResult 
                         prop_assert_eq!(spec.fallback, track.sends.len() == 2);
                     }
                     Proto::Legacy => {
-                        prop_assert!(track.sends.len() <= 1, "a second legacy request");
+                        prop_assert!(
+                            track.sends.len() <= 1 + track.reloads,
+                            "a second legacy request in a generation"
+                        );
                         prop_assert!(!spec.fallback);
                     }
                     Proto::None => prop_assert!(false, "a request with no session"),

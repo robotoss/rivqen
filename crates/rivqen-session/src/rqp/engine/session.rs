@@ -125,7 +125,7 @@ pub(super) struct Session {
     /// The partition of the account.
     pub(super) partition: PartitionId,
     /// The nonce of the first network attempt (DL-063).
-    nonce: Option<Nonce>,
+    pub(super) nonce: Option<Nonce>,
     /// The request fields that the platform adds (H-160).
     pub(super) platform_fields: Vec<FieldLine>,
     /// The key of the `Vary` digests.
@@ -215,6 +215,12 @@ impl Session {
             opening_s: OpeningS::NotUsable,
         };
         (session, RqpEffect::ScheduleTimer(deadline))
+    }
+
+    /// The session waits for the network: it holds the buffer of its
+    /// exchange and the S of its opening (`RqpEngine::is_buffering`).
+    pub(super) const fn buffers(&self) -> bool {
+        matches!(self.state, State::Network { .. })
     }
 
     /// The request values of the `Vary` digests (DL-232 (a)): the engine

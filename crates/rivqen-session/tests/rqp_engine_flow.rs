@@ -572,21 +572,6 @@ fn rqp_engine_response_body_over_the_f_limit_loads_normally() {
 }
 
 #[test]
-fn rqp_engine_response_body_over_max_document_bytes_is_still_buffered() {
-    // DL-253: `RqpEngineConfig::max_document_bytes` is not the buffer
-    // limit: a valid F longer than it is stored and shown.
-    let body = body(STORED);
-    let mut config = engine_config(config());
-    config.max_document_bytes = body.len() - 1;
-    let mut engine = RqpEngine::new(config);
-    let (id, _) = engine.open(at(0), open_with(URL, Some(nonce())));
-    engine.handle(at(0), id, lookup(None, None));
-    let effects = respond(&mut engine, id, 1, 0, 200, &fields(STORED), &body);
-    closed_with(&effects, RqpOutcome::Stored, None);
-    assert_eq!(shown(&effects), Some(body.as_slice()));
-}
-
-#[test]
 fn rqp_engine_response_304_shows_s() {
     let s = scoped(NOT_MODIFIED);
     let (mut engine, id, _) = sent(

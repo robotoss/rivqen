@@ -28,6 +28,14 @@
 //! buffers the body up to the F limit of H-158 (DL-253); streaming is
 //! WP-09. The bridge patch to a page that already shows S is not in S4.
 //!
+//! # Reload and memory (WP-09 S2)
+//!
+//! [`RqpEngine::reload`] ends a session with no effect and opens a new one
+//! for the same navigation with the nonce of the reload (H-177; DL-063: the
+//! nonce of the old session is never used again).
+//! [`RqpEngine::is_buffering`] tells the facade which sessions hold a body
+//! buffer, for the stop at memory pressure (DL-238 L-3).
+//!
 //! # Deadlines (FSM-05)
 //!
 //! Every state that waits for the network has a deadline from
@@ -114,14 +122,13 @@ use session::{Fate, NewSession, Session};
 pub struct RqpEngineConfig {
     /// The configuration of the navigation (allowlist, build, `public`,
     /// consent, limits).
+    ///
+    /// The engine buffers a body up to the F limit of H-158,
+    /// `navigation.limits.template().max_full_bytes()` (`maxDocumentBytes`,
+    /// capped at the M-01 input limit, plus the largest manifest element;
+    /// DL-253); a larger body ends the navigation with a web view load and
+    /// `DOCUMENT_TOO_LARGE`.
     pub navigation: RqpConfig,
-    /// `maxDocumentBytes` as the facade configures it. Not read by the
-    /// engine since DL-253: the engine buffers a body up to the F limit of
-    /// H-158, `navigation.limits.template().max_full_bytes()` (the same
-    /// `maxDocumentBytes`, capped at the M-01 input limit, plus the largest
-    /// manifest element); a larger body ends the navigation with a web view
-    /// load and `DOCUMENT_TOO_LARGE`.
-    pub max_document_bytes: usize,
     /// The largest number of open sessions (`maxActiveSessions`); an open
     /// over it gives a web view load and no session.
     pub max_sessions: usize,
@@ -502,6 +509,47 @@ impl RqpEngine {
         let _fate = state.stop(code, &mut out);
         self.sessions.remove(&session);
         out
+    }
+
+    /// Reloads the session `session` (FSM-01, H-177): a new navigation to
+    /// the same URL, with the same partition, platform fields and `Vary`
+    /// key, and the nonce `nonce` for its first network attempt.
+    ///
+    /// The old session ends without an effect: it gives no write (a
+    /// session writes only at its decision, which ends it), and its result
+    /// and close belong to a generation that the caller replaces. The new
+    /// session opens as [`Self::open`] opens one: a new id, the lookup and
+    /// its deadline, or `LoadUrl` and `Closed` when it does not open (the
+    /// ids are used up). DL-063: the nonce of an opening is never used
+    /// again, so a `nonce` equal to the nonce of the old session is no
+    /// nonce (no delta offer, section 3.9).
+    ///
+    /// `None` for an unknown or closed session: nothing changes.
+    pub fn reload(
+        &mut self,
+        now: Now,
+        session: SessionId,
+        nonce: Option<Nonce>,
+    ) -> Option<(SessionId, Vec<RqpEffect>)> {
+        let old = self.sessions.remove(&session)?;
+        let used = old.nonce;
+        let open = RqpOpen {
+            url: old.url,
+            partition: old.partition,
+            nonce: nonce.filter(|nonce| used != Some(*nonce)),
+            platform_fields: old.platform_fields,
+            vary_key: old.vary_key,
+        };
+        Some(self.open(now, open))
+    }
+
+    /// The session `session` buffers a body (DL-238 L-3): it waits for the
+    /// network, so it holds the buffer of its exchange (up to the F limit)
+    /// and the S of its opening lookup. False for a session that waits for
+    /// its lookup, and for an unknown or closed session.
+    #[must_use]
+    pub fn is_buffering(&self, session: SessionId) -> bool {
+        self.sessions.get(&session).is_some_and(Session::buffers)
     }
 
     /// The account of `partition` changed (cache identity rule 4): every

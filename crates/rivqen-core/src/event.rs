@@ -285,7 +285,9 @@ pub enum Event {
     /// sessions come only from
     /// [`crate::config::Engine::on_partition_changed`].
     PartitionChanged,
-    /// The OS asked to reduce memory. No action for one session.
+    /// The OS asked to reduce memory. No action for one session: the
+    /// adapter calls [`crate::config::Engine::on_memory_pressure`], which
+    /// stops the sessions that buffer a body (DL-238 L-3).
     MemoryPressure(PressureLevel),
     /// A deadline of an [`crate::action::Action::ScheduleTimer`] passed
     /// (FSM-05). The time of the call (H-162) decides; the payload is the

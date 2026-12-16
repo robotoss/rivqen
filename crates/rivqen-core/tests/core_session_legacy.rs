@@ -183,6 +183,38 @@ impl Adapter {
         panic!("more than {MAX_EVENTS} events");
     }
 
+    /// Deliver the queued answers until `chunks` body chunks were given
+    /// and the next one waits: the session has a head and an open body.
+    fn pump_chunks(&mut self, chunks: usize) {
+        let mut given = 0;
+        for _ in 0..MAX_EVENTS {
+            let next_is_chunk = matches!(self.queue.front(), Some((_, Event::HttpBodyChunk(_))));
+            if next_is_chunk && given == chunks {
+                return;
+            }
+            let Some((handle, event)) = self.queue.pop_front() else {
+                panic!("the body ended before {chunks} chunks");
+            };
+            given += usize::from(next_is_chunk);
+            self.event(handle, event);
+        }
+        panic!("more than {MAX_EVENTS} events");
+    }
+
+    /// `reload` now; the I/O actions are executed under the new handle.
+    fn reload(
+        &mut self,
+        handle: SessionHandle,
+        network_valid: bool,
+    ) -> (SessionHandle, Vec<Action>) {
+        self.mono += 1;
+        let (next, actions) = self
+            .engine
+            .reload(self.now(), handle, Some([5; 16]), network_valid);
+        self.execute(next, &actions);
+        (next, actions)
+    }
+
     fn cancel(&mut self, handle: SessionHandle) -> Vec<Action> {
         let actions = self.engine.cancel(self.now(), handle);
         self.execute(handle, &actions);
@@ -846,7 +878,7 @@ fn core_session_partition_disabled_key_closes_with_a_normal_load() {
 }
 
 #[test]
-fn core_session_partition_memory_pressure_keeps_the_session() {
+fn core_memory_pressure_legacy_session_with_an_ended_body_is_kept() {
     let fixture = fixture("FX-LEG-CL-CS03-Q");
     let page = page(&fixture, 0);
     let mut adapter = Adapter::new(&fixture);
@@ -882,4 +914,243 @@ fn core_session_partition_after_a_delivery_gives_no_second_load() {
         "{actions:?}"
     );
     assert_eq!(actions.last(), Some(&Action::SessionClosed));
+}
+
+// --- reload (FSM-01, H-177, CL-35) and memory pressure (DL-238 L-3) ---
+
+/// The sends of a list of actions.
+fn sends(actions: &[Action]) -> Vec<RequestId> {
+    actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::SendHttpRequest(spec) => Some(spec.request),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn core_reload_legacy_is_a_refresh_of_the_same_session() {
+    // CS-03 Quick: the first load, then the reload sends the request of
+    // the new generation with the validators of the stored entry (CL-35)
+    // and gets its `304`.
+    let fixture = fixture("FX-LEG-CL-CS03-Q");
+    let mut adapter = Adapter::new(&fixture);
+    let (handle, _) = adapter.open();
+    adapter.pump();
+    let ready = adapter.event(handle, Event::WebViewReady);
+    assert_eq!(documents(&ready), vec![page(&fixture, 0)]);
+    let first = sends(
+        &adapter
+            .log
+            .iter()
+            .map(|(_, a)| a.clone())
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(first.len(), 1);
+
+    let (next, actions) = adapter.reload(handle, true);
+    assert_eq!(next.id(), handle.id(), "the id stays");
+    assert_eq!(next.generation(), handle.generation() + 1);
+    assert!(
+        matches!(
+            without_timers(&actions).as_slice(),
+            [Action::CacheLookup(_)]
+        ),
+        "{actions:?}"
+    );
+    let start = adapter.log.len();
+    adapter.pump();
+    let after: Vec<Action> = adapter.log[start..]
+        .iter()
+        .map(|(_, a)| a.clone())
+        .collect();
+    let second = sends(&after);
+    assert_eq!(second.len(), 1, "one request of the new generation");
+    assert_ne!(second[0], first[0], "a new request id");
+    assert!(
+        adapter.log[start..].iter().all(|(h, _)| *h == next),
+        "every action names the new handle"
+    );
+    // The old handle reaches nothing.
+    assert_eq!(adapter.event(handle, Event::WebViewReady), Vec::new());
+    assert_eq!(
+        adapter.engine.reload(adapter.now(), handle, None, true),
+        (handle, Vec::new())
+    );
+    assert_eq!(adapter.cancel(handle), Vec::new());
+    // The result of the new generation comes at its close.
+    let closed = adapter.cancel(next);
+    let result = *results(&closed).last().unwrap();
+    assert_eq!(result.legacy.unwrap().src, 304, "{result:?}");
+    adapter.assert_clean_log();
+}
+
+#[test]
+fn core_reload_legacy_without_network_sends_nothing() {
+    // CL-10: the network state of the reload counts (DL-228).
+    let fixture = fixture("FX-LEG-CL-CS03-Q");
+    let mut adapter = Adapter::new(&fixture);
+    let (handle, _) = adapter.open();
+    adapter.pump();
+    adapter.event(handle, Event::WebViewReady);
+    let (next, _) = adapter.reload(handle, false);
+    let start = adapter.log.len();
+    adapter.pump();
+    let after: Vec<Action> = adapter.log[start..]
+        .iter()
+        .map(|(_, a)| a.clone())
+        .collect();
+    assert_eq!(sends(&after), Vec::new(), "{after:?}");
+    assert!(!after.iter().any(|a| matches!(a, Action::ReadCookie)));
+    assert_eq!(adapter.cancel(next).last(), Some(&Action::SessionClosed));
+}
+
+#[test]
+fn core_reload_legacy_closed_session_gives_no_action() {
+    let fixture = fixture("FX-LEG-CL-CS03-Q");
+    let mut adapter = Adapter::new(&fixture);
+    let (handle, _) = adapter.open();
+    adapter.pump();
+    let stopped = stop_by_call(&mut adapter, handle);
+    assert_eq!(stopped.last(), Some(&Action::SessionClosed));
+    // The slot stays until `cancel` (CL-07); a reload of it does nothing.
+    assert_eq!(adapter.reload(handle, true), (handle, Vec::new()));
+    assert_eq!(adapter.cancel(handle), Vec::new());
+    assert_eq!(adapter.reload(handle, true), (handle, Vec::new()));
+}
+
+#[test]
+fn core_memory_pressure_legacy_stops_a_buffering_session_with_the_code() {
+    // DL-238 L-3, DL-264: the stop of CL-06 with MEMORY_BUDGET_EXCEEDED in
+    // the result; nothing was delivered, so a normal load (FSM-06).
+    let fixture = fixture("FX-LEG-CL-CS03-Q");
+    let mut adapter = Adapter::new(&fixture);
+    let (handle, _) = adapter.open();
+    adapter.pump_chunks(1);
+    let now = adapter.now();
+    let moderate = adapter
+        .engine
+        .on_memory_pressure(now, rivqen_core::event::PressureLevel::Moderate);
+    assert_eq!(moderate, Vec::new(), "Moderate stops nothing");
+    let groups = adapter
+        .engine
+        .on_memory_pressure(now, rivqen_core::event::PressureLevel::Critical);
+    let [(stopped, actions)] = groups.as_slice() else {
+        panic!("{groups:?}");
+    };
+    assert_eq!(*stopped, handle);
+    let list = without_timers(actions);
+    let [
+        Action::Result(result),
+        Action::LoadNormally(load),
+        Action::SessionClosed,
+    ] = list.as_slice()
+    else {
+        panic!("{actions:?}");
+    };
+    assert_eq!(load.url, URL);
+    let code = Some(rivqen_model::error::ErrorCode::MemoryBudgetExceeded);
+    assert_eq!(result.error, code);
+    assert!(
+        matches!(result.outcome, Outcome::Fallback(reason) if reason.code == code),
+        "{result:?}"
+    );
+    assert!(result.legacy.is_some(), "the legacy codes stay");
+    assert!(!actions.iter().any(|a| matches!(a, Action::CommitCache(_))));
+    // The session is closed: the rest of the body and a second pressure
+    // call give nothing; the key stays until `cancel` (CL-07).
+    adapter.pump();
+    assert_eq!(adapter.event(handle, Event::WebViewReady), Vec::new());
+    assert_eq!(
+        adapter
+            .engine
+            .on_memory_pressure(adapter.now(), rivqen_core::event::PressureLevel::Critical),
+        Vec::new()
+    );
+    let (refused, actions) = adapter.open();
+    assert_ne!(refused, handle);
+    assert_eq!(
+        shape(&actions),
+        [format!("LoadNormally({URL})"), "SessionClosed".to_owned()]
+    );
+    assert_eq!(adapter.cancel(handle), Vec::new());
+    let (_, actions) = adapter.open();
+    assert!(
+        matches!(actions.as_slice(), [Action::CacheLookup(_)]),
+        "{actions:?}"
+    );
+}
+
+#[test]
+fn core_memory_pressure_legacy_cut_stream_loads_normally() {
+    // CS-01 Standard: the intercept streams the document; the stop ends
+    // the stream incomplete, so the web view loads the page normally.
+    let fixture = fixture("FX-LEG-CL-CS01-S");
+    let mut adapter = Adapter::new(&fixture);
+    let (handle, _) = adapter.open();
+    adapter.pump_chunks(1);
+    let ready = adapter.event(handle, Event::WebViewReady);
+    assert_eq!(shape(&ready), [format!("LoadNormally({URL})")]);
+    let answer = adapter.event(handle, Event::Intercept(InterceptId(9)));
+    assert!(
+        matches!(
+            answer.first(),
+            Some(Action::Intercept(InterceptAnswer::Head { .. }))
+        ),
+        "{answer:?}"
+    );
+    let groups = adapter
+        .engine
+        .on_memory_pressure(adapter.now(), rivqen_core::event::PressureLevel::Critical);
+    let [(stopped, actions)] = groups.as_slice() else {
+        panic!("{groups:?}");
+    };
+    assert_eq!(*stopped, handle);
+    let actions = without_timers(actions);
+    let [
+        Action::Result(result),
+        Action::Intercept(InterceptAnswer::End {
+            intercept,
+            complete: false,
+        }),
+        Action::LoadNormally(load),
+        Action::SessionClosed,
+    ] = actions.as_slice()
+    else {
+        panic!("{actions:?}");
+    };
+    assert_eq!(*intercept, InterceptId(9));
+    assert_eq!(load.url, URL);
+    assert_eq!(
+        result.error,
+        Some(rivqen_model::error::ErrorCode::MemoryBudgetExceeded)
+    );
+    adapter.assert_clean_log();
+}
+
+#[test]
+fn core_memory_pressure_legacy_delivered_page_gets_no_second_load() {
+    // CS-01 Standard: the web view already loads the URL itself (CL-20)
+    // and no stream is open; the stop adds no second normal load.
+    let fixture = fixture("FX-LEG-CL-CS01-S");
+    let mut adapter = Adapter::new(&fixture);
+    let (handle, _) = adapter.open();
+    adapter.pump_chunks(1);
+    let ready = adapter.event(handle, Event::WebViewReady);
+    assert_eq!(shape(&ready), [format!("LoadNormally({URL})")]);
+    let groups = adapter
+        .engine
+        .on_memory_pressure(adapter.now(), rivqen_core::event::PressureLevel::Critical);
+    let [(stopped, actions)] = groups.as_slice() else {
+        panic!("{groups:?}");
+    };
+    assert_eq!(*stopped, handle);
+    assert!(
+        matches!(
+            without_timers(actions).as_slice(),
+            [Action::Result(_), Action::SessionClosed]
+        ),
+        "{actions:?}"
+    );
 }

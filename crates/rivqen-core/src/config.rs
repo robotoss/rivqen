@@ -346,8 +346,6 @@ fn rqp_config(config: &EngineConfig) -> Result<RqpEngineConfig, ConfigError> {
     };
     Ok(RqpEngineConfig {
         navigation,
-        max_document_bytes: usize::try_from(limits.max_document_bytes)
-            .map_err(|_| target_size(Limit::MaxDocumentBytes))?,
         max_sessions: usize::try_from(limits.max_active_sessions)
             .map_err(|_| target_size(Limit::MaxActiveSessions))?,
         deadlines: Deadlines::from_limits(limits),

@@ -533,13 +533,9 @@ proptest! {
     #[test]
     fn rqp_engine_prop_any_input_sequence_keeps_the_rules(
         ops in proptest::collection::vec(op(), 0..48),
-        small in any::<bool>(),
     ) {
         let mut config = engine_config(public_config());
         config.max_sessions = 3;
-        if small {
-            config.max_document_bytes = 512;
-        }
         let world = world();
         let first = run(&config, &world, &ops)?;
         let second = run(&config, &world, &ops)?;

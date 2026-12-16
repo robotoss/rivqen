@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 
 use rivqen_cache::txn::TxnOp;
+use rivqen_model::error::ErrorCode;
 use rivqen_model::ids::PartitionId;
 use rivqen_model::safe::{PageBytes, Secret};
 use rivqen_session::common::{Now, SessionId};
@@ -191,6 +192,37 @@ pub(super) fn apply(
     if out.take_defect() {
         map(out, destroy());
         out.close();
+    }
+}
+
+/// The stop of a legacy session under memory pressure (DL-238 L-3,
+/// DL-264): the effects of `LegacyEngine::stop` without their `Closed`,
+/// then a normal load when a stream to the web view ended incomplete (the
+/// page is cut) or, at the close, when nothing was delivered (FSM-06), then
+/// [`Action::SessionClosed`]. Each result names `MEMORY_BUDGET_EXCEEDED`:
+/// the outcome is a fallback with that code, the legacy codes stay.
+pub(super) fn stop_for_memory(out: &mut Out<'_>, mut effects: Vec<Effect>) {
+    effects.retain(|effect| !matches!(effect, Effect::Closed));
+    apply(out, effects, Vec::new);
+    let cut = out.actions.iter().any(|action| {
+        matches!(
+            action,
+            Action::Intercept(InterceptAnswer::End {
+                complete: false,
+                ..
+            })
+        )
+    });
+    if cut {
+        out.load_normally();
+    }
+    out.close();
+    let code = Some(ErrorCode::MemoryBudgetExceeded);
+    for action in &mut out.actions {
+        if let Action::Result(result) = action {
+            result.error = code;
+            result.outcome = Outcome::Fallback(FallbackReason { code });
+        }
     }
 }
 

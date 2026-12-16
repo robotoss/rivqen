@@ -36,8 +36,8 @@ pub fn registry_capacity(max_active_sessions: u32) -> usize {
 pub struct Sizes {
     /// An input stream: `prefixBufferBytes` + `maxChunkBytes`.
     pub input: StreamLimits,
-    /// An intercept stream (R-10 interim): `maxDocumentBytes` +
-    /// `maxChunkBytes`.
+    /// Complete intercept answers use `maxDocumentBytes` for the size check.
+    /// Live answers use the same prefix and chunk as `input`.
     pub intercept: StreamLimits,
 }
 

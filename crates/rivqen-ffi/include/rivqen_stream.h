@@ -40,6 +40,9 @@
 extern "C" {
 #endif
 
+#define RQ_ABI_VERSION_BASE (1u)
+#define RQ_ABI_LEGACY_BIT (0x80000000u)
+
 /* Status codes. */
 #define RQ_STREAM_OK (0)
 #define RQ_STREAM_END (1)
@@ -80,7 +83,7 @@ typedef struct RqStreamRegistry RqStreamRegistry;
  * RQ_STREAM_INVALID_ARGUMENT for a NULL buf or out_len, cap == 0 or cap > PTRDIFF_MAX; the
  * stream then does not change.
  * Safety: registry is NULL or points to a live registry that Rust code made, for the whole call.
- * Safety: buf is NULL or valid for writes of cap bytes, and these bytes are initialized.
+ * Safety: buf is NULL or valid for writes of cap bytes.
  * Safety: buf does not point into memory that the library owns.
  * Safety: out_len is NULL or valid for one aligned size_t write.
  * Safety: buf and out_len do not overlap.
@@ -95,7 +98,7 @@ int32_t rq_stream_read(const RqStreamRegistry *registry, uint64_t handle, uint8_
  * RQ_STREAM_INVALID_ARGUMENT for a NULL buf or out_taken, len == 0 or len > PTRDIFF_MAX; the
  * stream then does not change.
  * Safety: registry is NULL or points to a live registry that Rust code made, for the whole call.
- * Safety: buf is NULL or valid for reads of len bytes, and these bytes are initialized.
+ * Safety: buf is NULL or valid for reads of len bytes that contain input data.
  * Safety: buf does not point into memory that the library owns.
  * Safety: out_taken is NULL or valid for one aligned size_t write.
  * Safety: buf and out_taken do not overlap.

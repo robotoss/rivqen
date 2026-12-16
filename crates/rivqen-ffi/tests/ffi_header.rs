@@ -211,3 +211,18 @@ fn ffi_header_every_unsafe_fn_has_a_safety_section() {
     assert_eq!(unsafe_fns, 5, "four exports and `put`");
     assert_eq!(SOURCE.matches("/// # Safety").count(), unsafe_fns);
 }
+
+#[test]
+fn ffi_header_abi_version_matches_control() {
+    use rivqen_ffi::control::{RQ_ABI_LEGACY_BIT, RQ_ABI_VERSION_BASE};
+    assert_eq!(
+        HEADER
+            .lines()
+            .filter(|s| s.starts_with("#define RQ_ABI_"))
+            .collect::<Vec<_>>(),
+        [
+            format!("#define RQ_ABI_VERSION_BASE ({RQ_ABI_VERSION_BASE}u)"),
+            format!("#define RQ_ABI_LEGACY_BIT ({RQ_ABI_LEGACY_BIT:#x}u)"),
+        ]
+    );
+}

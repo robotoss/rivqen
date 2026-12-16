@@ -19,7 +19,8 @@ use rivqen_stream::{DocumentStream, ReadOutcome, StreamLimits, StreamState};
 
 fn config() -> ProptestConfig {
     ProptestConfig {
-        cases: 512,
+        // Match the byte channel properties under the interpreter.
+        cases: if cfg!(miri) { 4 } else { 512 },
         rng_seed: RngSeed::Fixed(9),
         failure_persistence: None,
         ..ProptestConfig::default()

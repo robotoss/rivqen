@@ -23,6 +23,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::mem::MaybeUninit;
 
 use rivqen_model::error::ErrorCode;
 
@@ -45,6 +46,7 @@ pub struct DocumentStream {
     pending: VecDeque<u8>,
     /// Bytes that `write` and `read` copied (saturating).
     copied: u64,
+    discarding: bool,
 }
 
 impl DocumentStream {
@@ -71,7 +73,23 @@ impl DocumentStream {
             end_read: false,
             pending: VecDeque::new(),
             copied: 0,
+            discarding: false,
         }
+    }
+
+    /// A complete document. `VecDeque` takes the Vec allocation in O(1).
+    /// The caller bounds the document size before the transfer.
+    #[must_use]
+    pub fn from_document(bytes: Vec<u8>, max_chunk_bytes: usize) -> Self {
+        let mut stream = Self::new(StreamLimits {
+            prefix_buffer_bytes: bytes.capacity().saturating_sub(max_chunk_bytes),
+            max_chunk_bytes,
+        });
+        if stream.state == StreamState::Open {
+            stream.pending = bytes.into();
+            stream.finish();
+        }
+        stream
     }
 
     /// The limits of the stream, as given to [`DocumentStream::new`].
@@ -94,8 +112,8 @@ impl DocumentStream {
     /// with [`ErrorCode::MemoryBudgetExceeded`] and the call gives 0.
     pub fn write(&mut self, bytes: &[u8]) -> usize {
         let want = bytes.len().min(self.free());
-        if want == 0 {
-            return 0;
+        if want == 0 || self.discarding {
+            return want;
         }
         if !self.grow_for(want) {
             self.fail(ErrorCode::MemoryBudgetExceeded);
@@ -145,6 +163,15 @@ impl DocumentStream {
         }
     }
 
+    /// Stop consuming this input. Drop pending bytes and accept future
+    /// writes up to the bound without allocating or retaining them.
+    pub fn discard_input(&mut self) {
+        if self.state == StreamState::Open {
+            self.pending = VecDeque::new();
+            self.discarding = true;
+        }
+    }
+
     /// Reader: copies at most `buf.len()` and at most `max_chunk_bytes`
     /// bytes to the start of `buf`.
     ///
@@ -153,6 +180,18 @@ impl DocumentStream {
     /// `finish` and the last byte, `Failed` after `fail`, `Closed` after
     /// `close`.
     pub fn read(&mut self, buf: &mut [u8]) -> ReadOutcome {
+        self.read_into(buf, <[u8]>::copy_from_slice)
+    }
+
+    /// Like [`Self::read`]. Only `Bytes(n)` writes to the buffer, and
+    /// only the first `n` bytes are then ready to read.
+    pub fn read_uninit(&mut self, buf: &mut [MaybeUninit<u8>]) -> ReadOutcome {
+        self.read_into(buf, |dst, src| {
+            dst.write_copy_of_slice(src);
+        })
+    }
+
+    fn read_into<T>(&mut self, buf: &mut [T], copy: fn(&mut [T], &[u8])) -> ReadOutcome {
         match self.state {
             StreamState::Closed => return ReadOutcome::Closed,
             StreamState::Failed(code) => return ReadOutcome::Failed(code),
@@ -170,11 +209,11 @@ impl DocumentStream {
         // empty default copies nothing and gives `Pending`.
         let dst = buf.get_mut(..limit).unwrap_or_default();
         let (front, back) = self.pending.as_slices();
-        let n = copy_into(dst, front, back);
+        let n = copy_slices(dst, front, back, copy);
         if n == 0 {
             return ReadOutcome::Pending;
         }
-        // Invariant: `copy_into` copies at most `front.len() + back.len()`,
+        // Invariant: `copy_slices` copies at most `front.len() + back.len()`,
         // that is `pending.len()`, so the range is in bounds.
         self.pending.drain(..n);
         self.count(n);
@@ -233,14 +272,14 @@ impl DocumentStream {
 
 /// Copies the start of `front` then `back` into `dst`, as many bytes as fit.
 /// Gives the count: `min(dst.len(), front.len() + back.len())`.
-fn copy_into(dst: &mut [u8], front: &[u8], back: &[u8]) -> usize {
+fn copy_slices<T>(dst: &mut [T], front: &[u8], back: &[u8], copy: fn(&mut [T], &[u8])) -> usize {
     let mut done = 0usize;
     for src in [front, back] {
         let rest = dst.get_mut(done..).unwrap_or_default();
         let k = rest.len().min(src.len());
         // Invariant: `k` is at most both lengths, so both `get`s give `Some`.
         if let (Some(d), Some(s)) = (rest.get_mut(..k), src.get(..k)) {
-            d.copy_from_slice(s);
+            copy(d, s);
             // Invariant: `done + k <= dst.len()`, so no overflow.
             done = done.saturating_add(k);
         }
@@ -248,6 +287,8 @@ fn copy_into(dst: &mut [u8], front: &[u8], back: &[u8]) -> usize {
     done
 }
 
+// The drain flag is private reader state, omitted from the stable diagnostic.
+#[allow(clippy::missing_fields_in_debug)]
 impl fmt::Debug for DocumentStream {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DocumentStream")
@@ -335,6 +376,9 @@ mod tests {
 
     #[test]
     fn copy_into_takes_front_then_back() {
+        fn copy_into(dst: &mut [u8], front: &[u8], back: &[u8]) -> usize {
+            copy_slices(dst, front, back, <[u8]>::copy_from_slice)
+        }
         let mut dst = [0u8; 5];
         assert_eq!(copy_into(&mut dst, &[1, 2], &[3, 4, 5, 6]), 5);
         assert_eq!(dst, [1, 2, 3, 4, 5]);

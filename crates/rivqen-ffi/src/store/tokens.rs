@@ -139,7 +139,8 @@ impl TokenTable {
     /// ([`Self::MAX_ROUTINE_ENTRIES`] entries in use).
     #[must_use]
     pub fn insert_lookup(&self, request: CacheKey, public: Option<CacheKey>) -> Option<u64> {
-        self.lock().insert(Slot::Lookup((request, public)), 0, false)
+        self.lock()
+            .insert(Slot::Lookup((request, public)), 0, false)
     }
     /// Register a core commit. None means closed or full: a maintenance
     /// commit (revoke, clear of all sites) can use all [`Self::MAX_ENTRIES`]

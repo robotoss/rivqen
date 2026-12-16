@@ -422,9 +422,7 @@ proptest! {
     }
 }
 
-/// The same answers as the legacy filter of CL-21, without `Content-Type`,
-/// and the `sonic-etag-key` pointer (module documentation of `rqp::fields`):
-/// the two lists cannot drift apart while both exist (DL-258, DL-260).
+/// Both views share CL-21 (DL-263). Only legacy follows the etag pointer.
 #[cfg(feature = "legacy")]
 mod legacy_equivalence {
     use proptest::prelude::*;
@@ -434,12 +432,15 @@ mod legacy_equivalence {
     use super::field_lines;
 
     #[test]
-    fn rqp_fields_lists_are_the_lists_of_cl_21() {
+    fn rqp_fields_keep_rq_names_unless_legacy_selects_one_as_etag() {
         use rivqen_proto_legacy::fields as legacy;
-        assert_eq!(rqp::CL21_FIELDS, legacy::NOT_PAGE_FIELDS);
-        // DL-258 applies to both lists (DL-260).
-        assert_eq!(rqp::PROTECTED_FIELDS, legacy::PROTECTED_FIELDS);
-        assert_eq!(rqp::PROTECTED_FIELD_PREFIX, legacy::PROTECTED_FIELD_PREFIX);
+        let mut fields = vec![FieldLine::new("Rq-Version", "1")];
+        let kept = vec![FieldLine::new("rq-version", "1")];
+        assert_eq!(rqp::page_fields(&fields), kept);
+        assert_eq!(legacy::page_fields(&fields), kept);
+        fields.push(FieldLine::new("sonic-etag-key", "RQ-Version"));
+        assert_eq!(rqp::page_fields(&fields), kept);
+        assert_eq!(legacy::page_fields(&fields), Vec::<FieldLine>::new());
     }
 
     fn without_content_type(fields: Vec<FieldLine>) -> Vec<FieldLine> {

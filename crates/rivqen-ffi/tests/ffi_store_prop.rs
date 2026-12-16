@@ -27,7 +27,7 @@ proptest! {
                 live.remove(&op);
             } else {
                 let got = table.insert_lookup(key, None);
-                if live.len() == 64 {
+                if live.len() == TokenTable::MAX_ROUTINE_ENTRIES {
                     prop_assert!(got.is_none());
                 } else {
                     last = last.saturating_add(1);

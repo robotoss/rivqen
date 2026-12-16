@@ -20,6 +20,7 @@ rivqen-model.workspace = true
 # No `test-support` (H-154); tools/fulltest.sh step ffi-no-test-api checks it.
 rivqen-store.workspace = true
 rivqen-stream.workspace = true
+rivqen-url.workspace = true
 uniffi.workspace = true
 zeroize.workspace = true
 

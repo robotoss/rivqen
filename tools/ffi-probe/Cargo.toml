@@ -1,0 +1,25 @@
+[workspace]
+
+[package]
+name = "ffi-probe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "src/probe.rs"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "generate"
+path = "src/generate.rs"
+required-features = ["generator"]
+
+[features]
+generator = ["uniffi/cli"]
+bad-close = []
+bad-message = []
+extra-variant = []
+
+[dependencies]
+uniffi = { version = "=0.32.2", default-features = false }

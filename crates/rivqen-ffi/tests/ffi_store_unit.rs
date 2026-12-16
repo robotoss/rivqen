@@ -2,6 +2,9 @@
 // SPDX-FileCopyrightText: The Rivqen Authors
 
 //! Store boundary, including the callback under the driver lock.
+
+// The store runs bundled SQLite (C code) and makes directories: Miri cannot run it.
+#![cfg(not(miri))]
 #![allow(clippy::unwrap_used, clippy::panic)]
 use rivqen_cache::{
     key::{Partition, Protocol},

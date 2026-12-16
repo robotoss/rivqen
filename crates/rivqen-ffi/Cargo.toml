@@ -12,8 +12,12 @@ publish.workspace = true
 [features]
 # The legacy session through the engine (DL-222). WP-23 removes it.
 legacy = ["rivqen-core/legacy"]
+# The JNI functions of the byte channel (DL-271): the Android build and the host
+# JVM tests turn it on; the iOS library and the default build do not link `jni`.
+jni = ["dep:jni"]
 
 [dependencies]
+jni = { workspace = true, optional = true }
 rivqen-cache.workspace = true
 rivqen-core = { workspace = true, default-features = false }
 rivqen-model.workspace = true

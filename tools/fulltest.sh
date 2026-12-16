@@ -106,6 +106,11 @@ group_core() {
   step store-no-test-api 'cargo clippy -p rivqen-store --lib -q -- -D warnings && RUSTDOCFLAGS="-D warnings" cargo doc -p rivqen-store --no-deps -q'
   # H-154. Check normal and build edges for every platform. Propagate cargo errors.
   step ffi-no-test-api 'tree=$(cargo tree -p rivqen-ffi --all-features -e normal,build,features --target all) && if printf "%s\n" "$tree" | grep -F "rivqen-store feature \"test-support\""; then false; else test "$?" -eq 1; fi'
+  # rivqen-ffi with and without the feature legacy (ADR-019 section 1 rule 6). A
+  # workspace run with --features rivqen-testkit/legacy does not turn on
+  # rivqen-ffi/legacy.
+  step ffi-legacy 'RUST_TEST_THREADS=4 cargo test -p rivqen-ffi --features legacy -q'
+  step ffi-no-legacy 'cargo clippy -p rivqen-ffi --all-targets -q -- -D warnings && RUST_TEST_THREADS=4 cargo test -p rivqen-ffi -q'
   # Linear time of the legacy split and rebuild (C-16, DL-077), release build.
   step core-timing 'cargo test -p rivqen-template --release -q --test legacy_timing -- --ignored'
   step core-deny 'cargo deny check'
@@ -146,6 +151,8 @@ group_miri() {
   # The handle table and the byte channel of the FFI under Miri (DL-242). The
   # exports are called from Rust; no foreign code runs.
   step miri-ffi 'MIRIFLAGS=-Zmiri-strict-provenance cargo +nightly-2026-11-01 miri test -p rivqen-ffi -q'
+  # The control plane with the legacy session (unit tests; no store, no file).
+  step miri-ffi-legacy 'MIRIFLAGS=-Zmiri-strict-provenance cargo +nightly-2026-11-01 miri test -p rivqen-ffi --features legacy --lib -q'
 }
 
 group_docs() {

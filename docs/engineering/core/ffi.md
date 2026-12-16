@@ -371,7 +371,84 @@ Run these commands from the repository root:
 
 <Badge type="tip" text="FACT" /> Implement `FfiKeyProvider` without calls to Rivqen. For `data_key(name)`, get or create a persistent 32-byte key. Names are `public` and `p-` with 64 lowercase hex digits. For `random(len)`, give exactly the requested number of system random bytes (maximum 256). All-zero keys and all-zero random buffers of at least eight bytes fail. For `delete_key(name)`, confirm absence with true. Return `FfiKeyError.Unavailable` on failure. A JVM `Error` can give false for deletion or cause a Rust decode panic for bytes (T-01 probe). A caught panic gives `INTERNAL_ERROR` and closes both the driver and the table.
 
-<Badge type="tip" text="FACT" /> In Rust, `tokens()` shares a `TokenTable` (64 entries, 32 MiB of variable payload). Use `insert_lookup` and `insert_commit` to allocate increasing ids from 1. Use `take_lookup` once for `LookupOutcome::Ready` or `Failed`. Use `discard` for rollback. The engine and the store each take the table lock last.
+<Badge type="tip" text="FACT" /> In Rust, `tokens()` shares a `TokenTable` (64 entries, 4 of them only for maintenance commits (DL-269), 32 MiB of variable payload). Use `insert_lookup` and `insert_commit` to allocate increasing ids from 1. Use `take_lookup` once for `LookupOutcome::Ready` or `Failed`. Use `discard` for rollback. The engine and the store each take the table lock last.
+
+## 10. The engine
+
+<Badge type="tip" text="FACT" /> `FfiEngine` (`crates/rivqen-ffi/src/control/`) is the control plane object of the library (ADR-019 §1 to §6, H-171, H-173). It holds the core engine, its own session table, one stream registry and a log queue behind one `Mutex` (DL-243). Under the lock it calls only `rivqen-core`, `rivqen-stream`, this crate and the standard library: no foreign function and no callback. Lock order: the engine lock, then the registry lock, then the token lock (a leaf). The C exports take only the registry lock.
+
+### 10.1 Calls
+
+| Call | Result |
+|---|---|
+| `FfiEngine::new(config, abi_version, store)` | The engine. With a store it shares `store.tokens()`; without a store every lookup goes to the network at once (`CacheFailed`) and every commit is dropped |
+| `open(now, request, partition, vary_key, nonce)` | `FfiSessionActions { session, actions }` |
+| `handle(now, session, event)` | The actions; `NavigationCancelled` is `cancel` |
+| `handle_cookie(now, session, cookie)` | The actions (legacy; an empty list without the feature `legacy`) |
+| `cancel(now, session)` | The actions; frees the entry of the session |
+| `reload(now, session, nonce, network_valid)` | `FfiSessionActions` with the next generation (H-177) |
+| `on_partition_changed(now, partition)` | Groups: first the id 0 with the revoke token, then one group per stopped session |
+| `on_memory_pressure(now, level)` | One group per stopped session |
+| `shutdown()` | Drops the core engine and closes every stream of the engine (H-176: not `close`) |
+| `stream_registry()` | The address of the registry as `u64` (`expose_provenance`) |
+| `take_log(max)` | At most 64 records and the count of dropped records |
+| `ffi_abi_version()`, `ffi_default_engine_config()` | Free functions |
+
+<Badge type="tip" text="FACT" /> Every exported method returns `Result` (probe fact of S2 §1). `FfiNow` is `{ mono_ms, wall_s }`. `FfiSession` is `{ id, generation }`; the id 0 names no session. Secrets go only as method arguments (H-181): `partition` and `vary_key` (32 bytes each), `nonce` (16 bytes), the cookie of `handle_cookie`. The engine wipes its copies of the key and the nonce.
+
+### 10.2 Rules for the SDK
+
+1. Pass `ffi_abi_version()` of your bindings to `new`. Another value gives `ConfigInvalid` with the number 19 and both versions (`library_abi`, `sdk_abi`).
+2. Call `cancel` for every navigation when it ends (R-9). The core `SessionHandle` has no public constructor, so the engine keeps its own table of at most 2048 entries, and only `cancel` frees an entry. A full table gives a normal load with no session and a `SessionLimit` record.
+3. Give the nonce from the system CSPRNG. A nonce that is not 16 bytes or is all zeros becomes no nonce: no delta, a full load, and a `BadNonce` record (DL-265). A partition or a `Vary` key that is not 32 bytes gives a normal load with no session and a `BadKey` record. A partition of `on_partition_changed` that is not 32 bytes gives `InvalidArgument`.
+4. For `SendHttpRequest`, write the body into `body_stream` with `rq_stream_write`, then send `HttpBodyAvailable`. On `PENDING`, stop the network read and send `HttpBodyAvailable`; the engine drains the stream. After the last write send `HttpCompleted`, or `HttpFailed`.
+5. For `CacheLookup`, call `FfiStore::lookup(token)`, then send `CacheLookupDone { token }`, also after a failed read. For `CommitCache`, call `FfiStore::commit(token)`.
+6. For `LoadDocument` and `InterceptHead`, read `stream` with `rq_stream_read` until `END` or `FAILED`, then close it with `rq_stream_close`. These streams stay after `cancel` until the reader closes them.
+7. After `EngineFailed`, load each open navigation normally and drop the engine. `take_log` still works and gives the `Panic` record.
+
+### 10.3 The map
+
+<Badge type="tip" text="FACT" /> The FFI enums are closed. A core action that the map does not carry ends the session fail-closed: `[LoadNormally, Result { Fallback(INTERNAL_ERROR), INTERNAL_ERROR }, SessionClosed]`, a `MapDefect` record, and the core session gets its cancel (H-173). The streams and tokens that the call made roll back. This applies to `StreamDocument`, `ApplyDataPatch`, `ShowCachedDocument`, `InvalidateCache` (no session engine gives the last two today) and to every variant that a later core adds.
+
+| Core action | FFI action |
+|---|---|
+| `SendHttpRequest` | `SendHttpRequest { request, fields, fallback, body_stream }`, a new input stream |
+| `CacheLookup` | `CacheLookup { token }`, or `CacheFailed` to the session at once |
+| `CommitCache` | `CommitCache { token }`, or dropped with a `CommitDropped` record |
+| `LoadDocument` | `LoadDocument { status, fields, stream, len }` |
+| `Intercept` (legacy) | `InterceptNull`, `InterceptHead { stream }`, `InterceptEnd`; the chunk bytes go into the stream |
+| `StoreCookies`, `ReadCookie`, `PageMessage` (legacy) | The same names |
+| Other actions | The same names, with the codes as `FfiErrorCode` |
+
+<Badge type="tip" text="FACT" /> `CacheLookupDone` gives `CacheResult` to the session only for a `Ready` answer of a token of that session. A token of another session, a failed read, or a token that the store did not complete gives `CacheFailed` (H-179); the token of another session stays for its owner.
+
+### 10.4 Bounds and failure
+
+| Bound | Value |
+|---|---|
+| Sessions | 2048 |
+| Input streams per session | 8 |
+| Output streams per session (not closed by the reader) | 8 |
+| Waiting lookups per session | 4 |
+| Registry capacity | `maxActiveSessions` × 4, from 4 to 64 |
+| Log | 64 records and a dropped counter |
+| Tokens | 64; lookups and navigation commits use at most 60 (DL-269) |
+
+<Badge type="tip" text="FACT" /> A refused stream (a full registry or a bound of the session) ends the session fail-closed with `MEMORY_BUDGET_EXCEEDED` and a `StreamRefused` record. A full token table sends the lookup to the network at once with a `LookupDropped` record. The 4 reserved token entries keep the revoke of `on_partition_changed` possible when 60 entries are in use.
+
+<Badge type="tip" text="FACT" /> One broken flag: the flag of the registry. A panic in a method or in a C export sets it. The method gives `EngineFailed { code: INTERNAL_ERROR, number: 18, op }`, and every later method except `take_log` gives the same; every export gives `PANIC`.
+
+<Badge type="tip" text="FACT" /> Log records hold a URL only as its origin (the strict parser `rivqen_url::parse`; INV-18, DL-152 S-4), never a path or a query. Records that can hold a URL, a field value, a cookie or page text have a redacted `Debug` and `Display`, exported to Kotlin `toString` and Swift `description` (H-181). Whether Swift uses the `debugDescription` of a child in a compound `description` is NOT FOUND (T-08).
+
+<Badge type="info" text="DESIGN" /> ABI version: `RQ_ABI_VERSION_BASE = 1`; a build with the feature `legacy` sets `RQ_ABI_LEGACY_BIT = 0x80000000`. The record types have one form in every build; a build without `legacy` refuses non-empty `legacy_origins` with `CONFIG_INVALID`. T-07 adds the two constants to `rivqen_stream.h`.
+
+<Badge type="warning" text="RESEARCH" /> Interim paths for T-07 (R-10): a copy of the document into a stream of its own size; an intercept stream of `maxDocumentBytes` + `maxChunkBytes`; a simple drain of the input stream under the registry lock; the ×4 rule of the registry capacity.
+
+### 10.5 How to check the engine
+
+1. Run the tests: `RUST_TEST_THREADS=4 cargo test -p rivqen-ffi` and `cargo test -p rivqen-ffi --features legacy`.
+2. Run the lifecycle suite without a store under Miri: `MIRIFLAGS=-Zmiri-strict-provenance cargo +nightly-2026-11-01 miri test -p rivqen-ffi --test ffi_lifecycle_rqp`.
+3. Run the unsafe check: `sh tools/rust-core/check-unsafe.sh`.
 
 ## Related
 

@@ -12,7 +12,13 @@ use std::{
 };
 
 const MAX_BYTES: u64 = 32 * 1024 * 1024;
+/// All entries of a table, maintenance commits included.
 const MAX_ENTRIES: usize = 64;
+/// The entries that lookups and navigation commits can use (DL-269). The
+/// other `MAX_ENTRIES - MAX_ROUTINE_ENTRIES` (4) stay free for maintenance
+/// commits: the revoke of a partition and the clear of all sites, so the
+/// account shredding of ADR-011 §4 never waits for a navigation.
+const MAX_ROUTINE_ENTRIES: usize = 60;
 
 /// Rust-only completion of a store read.
 #[non_exhaustive]
@@ -80,8 +86,13 @@ impl State {
             .fold(bytes, |n, (_, b)| n.saturating_add(*b))
             <= MAX_BYTES
     }
-    fn insert(&mut self, slot: Slot, bytes: u64) -> Option<u64> {
-        if self.closed || self.entries.len() >= MAX_ENTRIES || !self.fits(bytes) {
+    fn insert(&mut self, slot: Slot, bytes: u64, maintenance: bool) -> Option<u64> {
+        let limit = if maintenance {
+            MAX_ENTRIES
+        } else {
+            MAX_ROUTINE_ENTRIES
+        };
+        if self.closed || self.entries.len() >= limit || !self.fits(bytes) {
             return None;
         }
         self.last = self.last.checked_add(1)?;
@@ -94,12 +105,28 @@ impl State {
     }
 }
 
+/// A maintenance commit (DL-269): the revoke of a partition or the clear of
+/// all sites. It may use the reserved entries of the table.
+fn is_maintenance(txn: &CacheTxn) -> bool {
+    matches!(
+        txn.transaction().op,
+        TxnOp::RevokePartition { .. } | TxnOp::ClearSite { domain: None }
+    )
+}
+
 /// Shared Rust-only token table. At most 64 slots and 32 MiB of variable
-/// payload. Each id belongs to this table for its lifetime, even after removal.
+/// payload; lookups and navigation commits use at most 60 slots, the last 4
+/// are for maintenance commits (DL-269). Each id belongs to this table for
+/// its lifetime, even after removal.
 #[derive(Default)]
 pub struct TokenTable(Mutex<State>);
 
 impl TokenTable {
+    /// All entries of a table, maintenance commits included.
+    pub const MAX_ENTRIES: usize = MAX_ENTRIES;
+    /// The entries that lookups and navigation commits can use (DL-269).
+    pub const MAX_ROUTINE_ENTRIES: usize = MAX_ROUTINE_ENTRIES;
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.0.lock().unwrap_or_else(|e| {
             let mut state = e.into_inner();
@@ -108,16 +135,31 @@ impl TokenTable {
         })
     }
 
-    /// Register the keys from a core lookup. None means closed or full.
+    /// Register the keys from a core lookup. None means closed or full
+    /// ([`Self::MAX_ROUTINE_ENTRIES`] entries in use).
     #[must_use]
     pub fn insert_lookup(&self, request: CacheKey, public: Option<CacheKey>) -> Option<u64> {
-        self.lock().insert(Slot::Lookup((request, public)), 0)
+        self.lock().insert(Slot::Lookup((request, public)), 0, false)
     }
-    /// Register a core commit. None means closed or full.
+    /// Register a core commit. None means closed or full: a maintenance
+    /// commit (revoke, clear of all sites) can use all [`Self::MAX_ENTRIES`]
+    /// entries, any other commit [`Self::MAX_ROUTINE_ENTRIES`] (DL-269).
     #[must_use]
     pub fn insert_commit(&self, txn: CacheTxn) -> Option<u64> {
         let bytes = commit_bytes(&txn);
-        self.lock().insert(Slot::Commit(txn), bytes)
+        let maintenance = is_maintenance(&txn);
+        self.lock().insert(Slot::Commit(txn), bytes, maintenance)
+    }
+    /// The number of live entries (tokens that wait for the store or the
+    /// engine).
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.lock().entries.len()
+    }
+    /// True when no token is live.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
     /// Consume a completed read once. Pending and unrelated ids stay intact.
     #[must_use]
@@ -174,10 +216,7 @@ impl TokenTable {
         let Slot::Commit(txn) = slot else { return None };
         // Reserve the slot across key deletion. A concurrent insert cannot
         // take the capacity needed for a retry.
-        if matches!(
-            txn.transaction().op,
-            TxnOp::RevokePartition { .. } | TxnOp::ClearSite { domain: None }
-        ) {
+        if is_maintenance(txn) {
             // Only the holder of the store lock can begin a commit.
             return Some(txn.clone());
         }
@@ -192,5 +231,98 @@ impl TokenTable {
     }
     pub(super) fn close(&self) {
         self.lock().close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rivqen_cache::{
+        key::Partition,
+        txn::{CacheTransaction, Epoch, Expect, Preconditions, Writer},
+    };
+    use rivqen_model::ids::{CacheKey as Hash, PartitionId};
+
+    fn txn(op: TxnOp) -> CacheTxn {
+        CacheTxn::new(CacheTransaction {
+            op,
+            pre: Preconditions {
+                entry: Expect::Any,
+                writer: Writer::Maintenance,
+                partition_epoch: Epoch(0),
+                site_epoch: Epoch(0),
+            },
+        })
+    }
+    fn revoke() -> CacheTxn {
+        txn(TxnOp::RevokePartition {
+            partition: Partition::Scoped(PartitionId::from_bytes([0xab; 32])),
+        })
+    }
+    fn key() -> CacheKey {
+        CacheKey::new(Partition::Public, Hash::from_bytes([4; 32]))
+    }
+    fn remove() -> CacheTxn {
+        txn(TxnOp::Remove {
+            partition: Partition::Public,
+            key: Hash::from_bytes([4; 32]),
+        })
+    }
+    fn fill_routine(table: &TokenTable) {
+        for n in 1..=TokenTable::MAX_ROUTINE_ENTRIES {
+            assert_eq!(table.insert_lookup(key(), None), Some(n as u64));
+        }
+    }
+
+    #[test]
+    fn tokens_dl269_limits_are_60_of_64() {
+        assert_eq!(TokenTable::MAX_ROUTINE_ENTRIES, 60);
+        assert_eq!(TokenTable::MAX_ENTRIES, 64);
+    }
+
+    #[test]
+    fn tokens_dl269_61st_lookup_and_navigation_commit_are_refused() {
+        let table = TokenTable::default();
+        fill_routine(&table);
+        assert_eq!(table.len(), 60);
+        assert_eq!(table.insert_lookup(key(), None), None);
+        assert_eq!(table.insert_commit(remove()), None);
+        let site = txn(TxnOp::ClearSite {
+            domain: Some("example.org".into()),
+        });
+        assert_eq!(table.insert_commit(site), None, "a clear of one site");
+    }
+
+    #[test]
+    fn tokens_dl269_reserved_entries_take_maintenance_commits() {
+        let table = TokenTable::default();
+        fill_routine(&table);
+        assert_eq!(table.insert_commit(revoke()), Some(61));
+        assert_eq!(
+            table.insert_commit(txn(TxnOp::ClearSite { domain: None })),
+            Some(62)
+        );
+        assert_eq!(table.insert_commit(revoke()), Some(63));
+        assert_eq!(table.insert_commit(revoke()), Some(64));
+        assert_eq!(table.len(), 64);
+        assert_eq!(table.insert_commit(revoke()), None, "65th entry");
+        // A maintenance commit can also take a freed entry; then 64 are
+        // live and a lookup is refused.
+        table.discard(1);
+        assert_eq!(table.insert_commit(revoke()), Some(65));
+        assert_eq!(table.insert_lookup(key(), None), None);
+    }
+
+    #[test]
+    fn tokens_dl269_routine_entries_below_the_bound_still_work() {
+        let table = TokenTable::default();
+        for _ in 1..TokenTable::MAX_ROUTINE_ENTRIES {
+            assert!(table.insert_lookup(key(), None).is_some());
+        }
+        assert_eq!(table.insert_commit(remove()), Some(60));
+        assert!(table.insert_lookup(key(), None).is_none());
+        assert!(!table.is_empty());
+        let empty = TokenTable::default();
+        assert!(empty.is_empty());
     }
 }

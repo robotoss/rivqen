@@ -1,0 +1,71 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: The Rivqen Authors
+set -eu
+unset CARGO_TARGET_DIR
+cd "$(dirname "$0")"
+
+case ${1:-host} in
+    host)
+        missing=""
+        for tool in java javac kotlinc swiftc; do
+            command -v "$tool" >/dev/null || missing="$missing $tool"
+        done
+        if [ -n "$missing" ]; then
+            echo "Missing host tools:$missing. Run on macOS with a JDK, Kotlin and Swift." >&2
+            exit 1
+        fi
+        test -f "${JNA_JAR:-}" || { echo "Set JNA_JAR to the JNA 5.19.1 jar." >&2; exit 1; }
+        test "$(uname -s)" = Darwin || { echo "Host tests require macOS." >&2; exit 1; }
+        ;;
+    generate) ;;
+    *) echo "Usage: ./run.sh [host|generate]" >&2; exit 2 ;;
+esac
+
+out="$PWD/target"
+bin="$out/debug"
+lib="$bin/libffi_probe.so"
+if [ "$(uname -s)" = Darwin ]; then lib="$bin/libffi_probe.dylib"; fi
+cargo test --locked
+cargo test --locked --features extra-variant
+cargo build --locked --features generator --bin generate
+for feature in bad-close bad-message default; do
+    if [ "$feature" = default ]; then
+        cargo build --locked --lib
+    else
+        cargo build --locked --lib --features "$feature"
+    fi
+    "$bin/generate" generate --language kotlin --language swift --no-format \
+        --metadata-no-deps --out-dir "$out/$feature" "$lib"
+done
+if [ "${1:-host}" = generate ]; then exit 0; fi
+
+gen="$out/default"
+cp "$gen/ffi_probeFFI.modulemap" "$gen/module.modulemap"
+swiftc -swift-version 6 -I "$gen" "$gen/ffi_probe.swift" main.swift \
+    -L "$bin" -lffi_probe -Xlinker -rpath -Xlinker "$bin" -o "$out/swift-test"
+"$out/swift-test"
+ulimit -c 0
+status=0
+"$out/swift-test" crash >"$out/crash.log" 2>&1 || status=$?
+if [ "$status" -le 128 ] || ! grep -q 'probe panic' "$out/crash.log"; then
+    cat "$out/crash.log" >&2
+    echo "Expected a fatal Swift panic." >&2
+    exit 1
+fi
+
+kt=uniffi/ffi_probe/ffi_probe.kt
+kotlinc -cp "$JNA_JAR" "$gen/$kt" Probe.kt -include-runtime -d "$out/test.jar"
+for name in close message; do
+    log="$out/$name.log"
+    if kotlinc -cp "$JNA_JAR" "$out/bad-$name/$kt" -d "$out/bad-$name.jar" >"$log" 2>&1; then
+        echo "Unexpected Kotlin success for $name." >&2
+        exit 1
+    fi
+    if ! grep -Eiq 'error:.*(conflict|hides|overrid|clash)' "$log" ||
+        ! grep -Eiq "(fun|val|var) .?$name" "$log"; then
+        cat "$log" >&2
+        exit 1
+    fi
+done
+java -Djna.library.path="$bin" -cp "$out/test.jar:$JNA_JAR" ProbeKt

@@ -6,7 +6,8 @@
 //! intercept answers through the byte channel, read with `rq_stream_read`
 //! as the SDK reads them.
 
-#![cfg(feature = "legacy")]
+// The store runs bundled SQLite (C code): Miri cannot run it.
+#![cfg(all(feature = "legacy", not(miri)))]
 #![allow(
     unsafe_code,
     clippy::unwrap_used,

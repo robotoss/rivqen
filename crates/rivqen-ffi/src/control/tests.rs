@@ -484,6 +484,7 @@ fn ffi_lifecycle_panic_in_the_byte_channel_closes_the_engine() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "leaks the second panic payload by design")]
 fn ffi_lifecycle_panic_payload_with_a_panicking_drop_is_contained() {
     struct BadDrop;
     impl Drop for BadDrop {

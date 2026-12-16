@@ -5,6 +5,8 @@
 //! H-172, H-179, H-180, DL-269): the lookup and commit tokens between the
 //! engine and the store.
 
+// The store runs bundled SQLite (C code): Miri cannot run it.
+#![cfg(not(miri))]
 #![allow(
     clippy::unwrap_used,
     clippy::panic,

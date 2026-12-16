@@ -238,6 +238,7 @@ fn ffi_control_log_holds_the_origin_only_and_drops_past_its_bound() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "2048 sessions: slow under Miri")]
 fn ffi_control_session_table_is_bounded_and_cancel_frees_it() {
     let engine = engine();
     // An origin with no protocol: the core opens no session, the FFI keeps

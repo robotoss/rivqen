@@ -163,7 +163,7 @@ pub enum Input {
     /// The read of [`Effect::Lookup`] failed (H-179, DL-267): the storage
     /// gave an error, not an answer. At the opening the session does not
     /// open, as for a disabled key (CL-08); at a refresh (CL-35) it works
-    /// as a miss, and the session writes nothing until it ends.
+    /// as a miss, and only removal and disable can pass until it ends (H-185).
     LookupFailed,
     /// The answer to [`Effect::ReadCookie`]: the cookie of the session URL
     /// (`None` or empty: no `cookie` field, CL-11).

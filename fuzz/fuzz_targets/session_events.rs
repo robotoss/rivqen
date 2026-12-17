@@ -86,7 +86,7 @@
 //!   only `LoadNormally` or `Intercept(Null)`, then `SessionClosed`; at
 //!   most one normal load, never with a `null` answer. A legacy refresh
 //!   gives no request, no write and no close at once. After it the
-//!   session gives no `CommitCache` (RQP: until a reload). The handle
+//!   session can only remove or disable (H-185, RQP until a reload). The handle
 //!   before a reload gives no action for it.
 //! - No `Debug` text of an action holds the host or the path.
 //! - After the steps, a drain answers the lookups and cookie reads, gives
@@ -302,7 +302,7 @@ struct Track {
     opening: Option<Epoch>,
     /// The reloads of a legacy session (one request each).
     reloads: usize,
-    /// A cache read of the session failed (H-179): no write from now on.
+    /// A cache read of the session failed (H-179): only removal or disable can pass.
     write_off: bool,
 }
 
@@ -371,7 +371,14 @@ fn check(track: &mut Track, actions: &[Action], cause: Cause) {
                 }
             }
             Action::CommitCache(txn) => {
-                assert!(!track.write_off, "a write after CacheFailed");
+                assert!(
+                    !track.write_off
+                        || matches!(
+                            txn.transaction().op,
+                            TxnOp::Remove { .. } | TxnOp::DisableKey { .. }
+                        ),
+                    "a data write after CacheFailed"
+                );
                 let opening = track.opening.expect("a write after the lookup answer");
                 assert_eq!(
                     txn.transaction().pre.writer,
@@ -571,6 +578,8 @@ impl Run {
                 ),
                 "an RQP failed lookup goes on as a miss"
             );
+            // RQP has no lookup epochs. A removal uses the zero epoch.
+            self.tracks[index].opening = Some(Epoch(0));
             self.tracks[index].write_off = true;
         }
         if open && proto == Proto::Legacy {

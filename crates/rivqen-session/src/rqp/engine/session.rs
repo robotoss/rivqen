@@ -22,7 +22,7 @@
 use core::fmt;
 
 use rivqen_cache::key::Partition;
-use rivqen_cache::txn::{EntryVersion, Epoch, SnapshotBody, StoredEntry};
+use rivqen_cache::txn::{EntryVersion, Epoch, SnapshotBody, StoredEntry, TxnOp};
 use rivqen_model::error::ErrorCode;
 use rivqen_model::http::FieldLine;
 use rivqen_model::ids::PartitionId;
@@ -123,7 +123,7 @@ enum State {
 enum Write {
     /// The session writes its decisions.
     On,
-    /// A cache read failed: the session writes nothing until it ends.
+    /// A cache read failed: the session stores no data until it ends.
     Off,
 }
 
@@ -149,8 +149,8 @@ pub(super) struct Session {
     /// A `Result` effect was given.
     result_given: bool,
     /// `Off` after a failed opening read (H-179, DL-266): the session
-    /// writes nothing, and a later lookup answer gives no effect.
-    /// [`Session::handle`] cuts every `Cache` effect.
+    /// stores no data, and a later lookup answer gives no effect.
+    /// [`Session::handle`] keeps removal and disable (H-185).
     write: Write,
     /// What the opening lookup gave (DL-238 CR-3): a `Stored` result
     /// replaces a usable S.
@@ -249,7 +249,7 @@ impl Session {
     /// One input (module documentation).
     ///
     /// The one point of the write switch (H-179): after a failed opening
-    /// read, every `Cache` effect of this input is cut.
+    /// read, cut only `Replace` and `UpdateFields` (H-185).
     pub(super) fn handle(
         &mut self,
         config: &RqpEngineConfig,
@@ -261,7 +261,12 @@ impl Session {
         let fate = self.route(config, now, input, out);
         if self.write == Write::Off {
             let mut tail = out.split_off(start);
-            tail.retain(|effect| !matches!(effect, RqpEffect::Cache(_)));
+            tail.retain(|effect| match effect {
+                RqpEffect::Cache(txn) => {
+                    !matches!(txn.op, TxnOp::Replace { .. } | TxnOp::UpdateFields { .. })
+                }
+                _ => true,
+            });
             out.append(&mut tail);
         }
         fate
@@ -314,7 +319,7 @@ impl Session {
         if let State::Network { opening, .. } = &self.state {
             if self.write == Write::Off {
                 // DL-266: after a failed opening read the opening has no
-                // epochs to compare, and the session does not write.
+                // epochs to compare.
                 return Fate::Stays;
             }
             let same = opening.request_epoch == lookup.request_epoch
@@ -345,8 +350,8 @@ impl Session {
 
     /// The failed opening read (H-179, DL-266): the request goes at once as
     /// a miss (no S, so no validators and no delta offer), and the session
-    /// writes nothing. The opening has no epochs (they are never read: no
-    /// write and no later lookup check). Out of the lookup wait it changes
+    /// stores no data. A removal uses zero epochs and `Expect::Absent`
+    /// because the lookup gave no entry. Out of the lookup wait it changes
     /// nothing.
     fn on_lookup_failed(
         &mut self,

@@ -3,7 +3,7 @@
 
 //! A failed cache read of an RQP session (`RqpInput::LookupFailed`, H-179,
 //! DL-266) through the public API of `rqp::engine` (WP-09 S2 FX-04 to
-//! FX-06): the request goes at once as a miss, the session writes nothing,
+//! FX-06): the request goes at once as a miss, the session stores no data,
 //! and a later lookup answer gives no effect.
 
 #![allow(
@@ -18,7 +18,8 @@ mod rqp_engine_support;
 mod rqp_navigation_support;
 
 use rivqen_cache::key::Partition;
-use rivqen_cache::txn::Epoch;
+use rivqen_cache::txn::{Epoch, Expect, TxnOp};
+use rivqen_model::http::FieldLine;
 use rivqen_session::rqp::engine::{RqpEffect, RqpEngine, RqpInput, RqpLookup};
 use rivqen_session::rqp::types::RqpOutcome;
 use rqp_engine_support::{
@@ -67,7 +68,20 @@ fn rqp_engine_lookup_failed_sends_the_request_at_once_as_a_miss() {
 }
 
 #[test]
-fn rqp_engine_lookup_failed_session_writes_nothing() {
+fn rqp_engine_lookup_failed_keeps_removal_for_invalid_page_fields() {
+    let (mut engine, id) = opened();
+    engine.handle(at(0), id, RqpInput::LookupFailed);
+    let mut head = fields(STORED);
+    head.push(FieldLine::new("bad name", "invalid"));
+    let effects = respond(&mut engine, id, 1, 0, 200, &head, &body(STORED));
+    let transactions = writes(&effects);
+    assert_eq!(transactions.len(), 1, "{effects:?}");
+    assert!(matches!(transactions[0].op, TxnOp::Remove { .. }));
+    assert_eq!(transactions[0].pre.entry, Expect::Absent);
+}
+
+#[test]
+fn rqp_engine_lookup_failed_blocks_storage_of_a_full_document() {
     let (mut engine, id) = opened();
     engine.handle(at(0), id, RqpInput::LookupFailed);
     let effects = respond(&mut engine, id, 1, 0, 200, &fields(STORED), &body(STORED));

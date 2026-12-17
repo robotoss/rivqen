@@ -127,7 +127,7 @@ flowchart TD
 
 <Badge type="info" text="DESIGN" /> **Recommendation: (a).** The rules of the map:
 
-1. **Methods.** `new(config, abi)`, `open(now, request)`, `handle(now, session, event)`, `cancel(now, session)`, `reload(now, session)` (§8), `on_partition_changed(now, partition)`, `on_memory_pressure(now, level)` (§8), `close()`, `stream_registry()` (§3), `take_log(max)` (§6). `Now` is a record `{ mono_ms: u64, wall_s: u64 }` (`Instant(u64)`, `UnixTime(u64)` of `rivqen-model`).
+1. **Methods.** `new(config, abi)`, `open(now, request)`, `handle(now, session, event)`, `cancel(now, session)`, `reload(now, session)` (§8), `on_partition_changed(now, partition)`, `on_memory_pressure(now, level)` (§8), `close()`, `stream_channel()` (§3), `take_log(max)` (§6). `Now` is a record `{ mono_ms: u64, wall_s: u64 }` (`Instant(u64)`, `UnixTime(u64)` of `rivqen-model`).
 2. **Results.** `open` gives a record with the session and the actions. The calls that stop many sessions give a list of `{ session, actions }` groups, as `on_partition_changed` does today.
 3. **Closed enums.** The FFI enums are closed. The map from a core enum has a wildcard arm, because the core enum is `#[non_exhaustive]`. The wildcard arm fails closed, as the facade does for an unknown effect: `LoadNormally`, a `Result` with `INTERNAL_ERROR`, `SessionClosed`, and the session is destroyed. A test maps every variant that exists today.
 4. **Secrets.** `vary_key` crosses as 32 bytes and the cookies as strings in their own fields. `rivqen-ffi` wraps them in `Secret` at once; a `vary_key` that is not 32 bytes gives a normal load. The generated records are internal to the SDK (ADR-002 "Consequences"). The public types of WP-10 and WP-11 print no secret. S2 checks the text form of the generated records with a marker scan (RESEARCH, above).
@@ -178,7 +178,7 @@ flowchart TD
 | Q-A/2: numbers | 1 to 20 in the order of `ErrorCode::ALL` | Keep; the same numbers at every boundary |
 | Q-A/3: FFI-02 says `Cancelled` | `CLOSED` | Change the FFI-02 text |
 | Q-A/4: caller memory | Writable for `read` | H-174 permits fresh storage through `read_uninit` |
-| Q-A/5: registry form | A pointer that lives as long as the engine object | Keep; the address crosses as `u64` |
+| Q-A/5: registry form | A pointer that lives as long as the engine object | H-183 shares ownership with the channel. The address crosses as `u64` |
 | Q-A/6: broken registry | Keeps its streams until drop | Keep |
 | Q-A/7: panic location | None until a log sink | Keep; see §5 |
 | Q-A/8: other registry | Names a stream of this one | Accept; see §2 |
@@ -189,8 +189,8 @@ flowchart TD
 1. **Q-A/1.** The out pointer is already there, and the export always writes it ([FFI boundary](/engineering/core/ffi) §8.3). A fifth export costs a second lock and a second call. An extra parameter changes three signatures.
 2. **Q-A/2.** One numbering for the C channel and the UniFFI error record (§5) gives one code table to keep stable. The numbers live in `rivqen_ffi::abi::status::error_number`. [Errors](/engineering/core/errors) §2 gets a column "FFI number" in S2. A code unknown to the table reads as 18 (`INTERNAL_ERROR`); the test `ffi_stream_error_numbers_cover_the_catalog` fails first.
 3. **Q-A/3.** <Badge type="tip" text="FACT" /> No catalog code has the category `Cancelled` (`ErrorCode::category`). The facade gives an empty list for a closed session (core API §2 rule 5). Proposed FFI-02 text: "A handle is valid until `close`. A call on a closed handle gives a defined result: `CLOSED` in the byte channel, an empty action list in the control plane. It never crashes."
-4. **Q-A/4.** H-174 permits a caller to pass fresh storage from `malloc` or `UnsafeMutableRawBufferPointer.allocate` to `rq_stream_read`. Only `OK` makes the first `out_len` bytes ready to read. A write still requires readable input data.
-5. **Q-A/5.** The registry is an `Arc<StreamRegistry>` in the engine object. The UniFFI method `stream_registry()` gives its address as `u64`. The address is valid while the engine object lives. The SDK wrapper keeps the engine object alive for each C call (the mechanism per language: RESEARCH). The JNI layer turns the `u64` back into a pointer; Miri does not run that code (R-4 of WP-09 S1). Not chosen: a process table of registries (INV-11, a global lock); the UniFFI object handle as the C argument (UniFFI internals).
+4. **Q-A/4.** H-174 permits a caller to pass fresh storage from `malloc` or `UnsafeMutableRawBufferPointer.allocate` to `rq_stream_read`. Only `OK` makes the first `out_len` bytes ready to read. A write still requires initialized input data.
+5. **Q-A/5.** H-183 shares an `Arc<StreamRegistry>` between the engine and the `FfiStreamChannel` from `stream_channel()`. The channel supplies `address()` as a `u64`. Keep the channel alive through each native call with Kotlin `Reference.reachabilityFence` or Swift `withExtendedLifetime`. After engine shutdown or release the registry remains valid and stream calls give `CLOSED`. The JNI layer turns the `u64` back into a pointer; Miri does not run that code (R-4 of WP-09 S1). Not chosen: a process table of registries (INV-11, a global lock); the UniFFI object handle as the C argument (UniFFI internals).
 6. **Q-A/6.** The memory of a broken registry is bounded by its capacity and the bound of each stream. A clear at the panic would touch a poisoned lock. The engine object closes with the registry (§5); the SDK drops it.
 7. **Sequence number.** <Badge type="tip" text="FACT" /> A stream has one reader, and the bytes come out in the order of the calls ([Streaming](/engineering/core/streaming) §3, row "Order"). <Badge type="info" text="DESIGN" /> A number adds a field and detects no failure that the lock and the order do not prevent.
 
@@ -201,7 +201,7 @@ flowchart TD
 
 <Badge type="info" text="DESIGN" /> Cost of the recommendation: none for S1 code; the FFI-02 text and the errors table change. Risk of the other choices: a process table breaks INV-11; a fifth export doubles the lock work per failure.
 
-<Badge type="info" text="DESIGN" /> **S2 builds:** the registry in the engine object; `stream_registry()`; the read handle of a complete document with tests and fuzz steps; the capacity rule; the JNI functions over the four exports (as in the benchmark, with the L-1 refusal of a read-only direct buffer); the Swift wrapper over the header.
+<Badge type="info" text="DESIGN" /> **S2 builds:** the registry in the engine object; `stream_channel()`; the read handle of a complete document with tests and fuzz steps; the capacity rule; the JNI functions over the four exports (as in the benchmark, with the L-1 refusal of a read-only direct buffer); the Swift wrapper over the header.
 
 ## 4. The write direction
 

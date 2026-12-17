@@ -32,7 +32,7 @@ ignores (DL-247).
 
 <Badge type="tip" text="FACT" /> Measured on 2026-12-17 in the sandbox
 (Linux aarch64, Rust 1.99.1, OpenJDK 21.0.13, Kotlin 2.4.20, JNA 5.19.1,
-Swift 6.4.4): `sh tools/ffi-host/run.sh` gives exit status 0, 60 `PASS` lines.
+Swift 6.4.4): `sh tools/ffi-host/run.sh` gives exit status 0, 62 `PASS` lines.
 
 | Case | Build | Kotlin (JVM) | Swift (Linux) |
 |---|---|---|---|
@@ -42,6 +42,7 @@ Swift 6.4.4): `sh tools/ffi-host/run.sh` gives exit status 0, 60 `PASS` lines.
 | `reload_gives_the_next_generation` | default | Pass | Pass |
 | `old_generation_reaches_nothing` | default | Pass | Pass |
 | `shutdown_then_use_after_it` | default | Pass | Pass |
+| `partition_change_after_store_shutdown` | default | Pass | Pass |
 | `engine_errors_are_typed` | default | Pass | Pass |
 | `bad_key_is_a_normal_load_and_a_record` | default | Pass | Pass |
 | `memory_pressure_stops_a_buffering_session` | default | Pass | Pass |

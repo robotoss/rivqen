@@ -993,13 +993,11 @@ impl FfiEngine {
         config: FfiEngineConfig,
         tokens: Arc<TokenTable>,
     ) -> Result<Arc<Self>, FfiEngineError> {
-        let engine = Arc::into_inner(Self::new(config, RQ_ABI_VERSION, None)?)
+        let mut engine = Arc::into_inner(Self::new(config, RQ_ABI_VERSION, None)?)
             .ok_or_else(|| engine_failed("engine_new"))?;
-        Ok(Arc::new(Self {
-            tokens,
-            has_store: true,
-            ..engine
-        }))
+        engine.tokens = tokens;
+        engine.has_store = true;
+        Ok(Arc::new(engine))
     }
 
     #[cfg(test)]
@@ -1110,8 +1108,8 @@ impl FfiEngine {
 /// a Rust caller and the leak counters of the lifecycle suite (ADR-019
 /// verification 1).
 impl FfiEngine {
-    /// The stream registry of this engine. Its address is
-    /// [`FfiEngine::stream_registry`].
+    /// The stream registry of this engine. Share its lifetime with
+    /// [`FfiEngine::stream_channel`].
     #[must_use]
     pub fn registry(&self) -> &StreamRegistry {
         &self.registry
@@ -1617,6 +1615,7 @@ impl FfiEngine {
                     }
                 }
             }
+            self.registry.close_all();
             Ok(())
         });
         if result.is_ok() {

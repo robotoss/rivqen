@@ -420,7 +420,7 @@ FFI_HOST_ONLY=swift sh tools/ffi-host/run.sh
 | `on_partition_changed(now, partition)` | Groups: first the id 0 with the revoke token, then one group per stopped session; `RevokeLost` when no token carries the revoke (H-184) |
 | `on_memory_pressure(now, level)` | One group per stopped session |
 | `shutdown()` | Drops the core engine and closes every stream of the engine (H-176: not `close`); later `on_partition_changed` calls give `RevokeLost` |
-| `stream_registry()` | The address of the registry as `u64` (`expose_provenance`) |
+| `stream_channel()` | A shared `FfiStreamChannel` whose `address()` supplies the registry pointer (§8.4, H-183) |
 | `take_log(max)` | At most 64 records and the count of dropped records |
 | `ffi_abi_version()`, `ffi_default_engine_config()` | Free functions |
 
@@ -492,7 +492,7 @@ FFI_HOST_ONLY=swift sh tools/ffi-host/run.sh
 
 ### 10.6 The bindings and the host suites
 
-<Badge type="tip" text="FACT" /> `tools/ffi-bindgen` (own workspace) builds `librivqen_ffi` as a `cdylib` for the host (`cargo rustc --crate-type cdylib`, no change of the crate manifest) and writes the Kotlin and Swift bindings with `uniffi_bindgen` 0.32.2 in library mode. The bindings are build output (DL-247, H-178). `tools/ffi-host` has the lifecycle suites in Kotlin (host JVM, JNA 5.19.1) and Swift (Swift 6 for Linux). They have the cases of the Rust layer (§10.5), the H-181 marker scan, and the byte channel through `dev.rivqen.NativeStream` and `RivqenStream.swift` (§8.4). Both suites release the engine between two reads of one stream. Measured on 2026-12-17 on Linux aarch64, 60 cases pass on the `default` (`jni`) and `legacy` (`legacy,jni`) builds.
+<Badge type="tip" text="FACT" /> `tools/ffi-bindgen` (own workspace) builds `librivqen_ffi` as a `cdylib` for the host (`cargo rustc --crate-type cdylib`, no change of the crate manifest) and writes the Kotlin and Swift bindings with `uniffi_bindgen` 0.32.2 in library mode. The bindings are build output (DL-247, H-178). `tools/ffi-host` has the lifecycle suites in Kotlin (host JVM, JNA 5.19.1) and Swift (Swift 6 for Linux). They have the cases of the Rust layer (§10.5), the H-181 marker scan, and the byte channel through `dev.rivqen.NativeStream` and `RivqenStream.swift` (§8.4). Both suites release the engine between two reads of one stream. They check that a partition change gives `RevokeLost` after store shutdown and succeeds without a store (H-184). Measured on 2026-12-17 on Linux aarch64, 62 cases pass on the `default` (`jni`) and `legacy` (`legacy,jni`) builds.
 
 <Badge type="tip" text="FACT" /> The redacted text forms hold no marker: Kotlin `toString`, templates and collections; Swift `description`, `debugDescription`, `String(reflecting:)` and interpolation. Swift `dump()` and `Mirror` show the stored fields: the SDK never dumps an FFI value (H-181).
 

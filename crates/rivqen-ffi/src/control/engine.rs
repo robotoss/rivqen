@@ -1062,13 +1062,19 @@ impl FfiEngine {
 
     /// The group with no session: the revoke of a partition (a maintenance
     /// commit, DL-269). Any other action is a defect: dropped and logged.
-    /// `revoked` becomes true when a commit got a token.
+    /// `revoked` becomes true when a commit got a token, or when the engine
+    /// has no store (no cache data to revoke).
     fn engine_group(ctx: &mut Ctx<'_>, actions: Vec<Action>, revoked: &mut bool) -> Vec<FfiAction> {
         let mut out = Vec::new();
         for action in actions {
             let token = match action {
                 Action::CommitCache(txn) if ctx.has_store => ctx.tokens.insert_commit(txn),
-                Action::CommitCache(_) => None,
+                Action::CommitCache(_) => {
+                    // No store: the engine holds no cache data, so there is
+                    // nothing to revoke (DL-274, H-184). No record.
+                    *revoked = true;
+                    continue;
+                }
                 _ => {
                     ctx.log.push(
                         FfiLogKind::MapDefect,
@@ -1527,7 +1533,8 @@ impl FfiEngine {
     ///
     /// `InvalidArgument` when `partition` is not 32 bytes (nothing
     /// changes); `RevokeLost` when no token carries the revoke (a closed
-    /// store, or no store; H-184): the sessions stopped and their streams
+    /// store table; H-184; an engine without a store has no cache data and
+    /// gives the groups): the sessions stopped and their streams
     /// closed as above, but the groups are not given. Load the navigations
     /// of the partition normally, open the store again and call this method
     /// again. `RevokeLost` also after `shutdown` (no core engine gives the

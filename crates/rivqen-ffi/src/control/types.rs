@@ -668,8 +668,9 @@ pub enum FfiEngineError {
         op: String,
     },
     /// `on_partition_changed` could not keep the revoke of the old account
-    /// (H-184): the store table is closed or the engine has no store, so no
-    /// token carries the revoke (`STORAGE_UNAVAILABLE`). The sessions of
+    /// (H-184): the store table is closed, or the engine is shut down, so
+    /// no token carries the revoke (`STORAGE_UNAVAILABLE`). An engine
+    /// without a store has no cache data and does not give it. The sessions of
     /// the partition stopped and their streams closed before this error.
     /// Load the navigations of the partition normally, open the store
     /// again, and call `on_partition_changed` again.

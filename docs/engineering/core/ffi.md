@@ -412,7 +412,7 @@ swiftc -swift-version 6 -typecheck -import-objc-header crates/rivqen-ffi/include
 
 | Call | Result |
 |---|---|
-| `FfiEngine::new(config, abi_version, store)` | The engine. With a store it shares `store.tokens()`; without a store every lookup goes to the network at once (`CacheFailed`) and every commit is dropped |
+| `FfiEngine::new(config, abi_version, store)` | The engine. With a store it shares `store.tokens()`; without a store every lookup goes to the network at once (`CacheFailed`), every commit of a session is dropped, and `on_partition_changed` has nothing to revoke |
 | `open(now, request, partition, vary_key, nonce)` | `FfiSessionActions { session, actions }` |
 | `handle(now, session, event)` | The actions; `NavigationCancelled` is `cancel` |
 | `handle_cookie(now, session, cookie)` | The actions (legacy; an empty list without the feature `legacy`) |
@@ -438,7 +438,7 @@ swiftc -swift-version 6 -typecheck -import-objc-header crates/rivqen-ffi/include
 5. Keep one timer per session. Arm it with the last `ScheduleTimer` and send `Tick` when it fires. The engine puts no head or progress deadline of its own on a request: the core deadlines decide (DL-234 (d), DL-274 (3)). The deadline of the engine only ends a discarding drain (DL-262).
 6. For `CacheLookup`, call `FfiStore::lookup(token)`, then send `CacheLookupDone { token }`, also after a failed read. For `CommitCache`, call `FfiStore::commit(token)`.
 7. For `LoadDocument` and `InterceptHead`, read `stream` with `rq_stream_read` until `END` or `FAILED`, then close it with `rq_stream_close`. These streams stay after `cancel` until the reader closes them. After `on_partition_changed`, the streams of the navigations of that partition give `FAILED` with `AUTH_PARTITION_CHANGED`; a stream that already gave `END` does not change (DL-273). Show nothing more of a failed stream.
-8. When `on_partition_changed` gives `RevokeLost` (H-184), the store table is closed or the engine has no store, so the revoke of the old account has no token. The sessions of the partition stopped and their streams closed before the error, but the groups are lost. Load the navigations of the partition normally. Open the store again. Call `on_partition_changed` again with the same partition, and commit the revoke token of its first group.
+8. When `on_partition_changed` gives `RevokeLost` (H-184), the store table is closed or the engine is shut down, so the revoke of the old account has no token. The sessions of the partition stopped and their streams closed before the error, but the groups are lost. Load the navigations of the partition normally. Open the store again. Call `on_partition_changed` again with the same partition (after `shutdown`, on a new engine), and commit the revoke token of its first group.
 9. After `EngineFailed`, load each open navigation normally and drop the engine. `take_log` still works and gives the `Panic` record.
 
 ### 10.3 The map
@@ -473,7 +473,7 @@ swiftc -swift-version 6 -typecheck -import-objc-header crates/rivqen-ffi/include
 
 <Badge type="tip" text="FACT" /> The engine keeps the partition of each entry (DL-273). `on_partition_changed` first stops the sessions of the partition (the groups of the core), then fails every output stream of the entries of that partition with `AUTH_PARTITION_CHANGED`. An entry stays until `cancel`, so this covers a session that closed before the change. A stream of a cancelled navigation has no entry and does not change.
 
-<Badge type="tip" text="FACT" /> `RevokeLost { number: 20, op }` (`STORAGE_UNAVAILABLE`, H-184): no token carries the revoke of `on_partition_changed`. Causes: the store table is closed (`FfiStore::shutdown`), the engine has no store, or the engine is shut down (no core engine gives the revoke). The `CommitDropped` record stays. A full table is not a cause: the revoke takes a reserved entry (DL-269).
+<Badge type="tip" text="FACT" /> `RevokeLost { number: 20, op }` (`STORAGE_UNAVAILABLE`, H-184): no token carries the revoke of `on_partition_changed`. Causes: the store table is closed (`FfiStore::shutdown`; a `CommitDropped` record), or the engine is shut down (a store may still hold the data of the old account). An engine without a store has no cache data: it gives the groups, the group with the id 0 has no action, and no record (DL-274). A full table is not a cause: the revoke takes a reserved entry (DL-269).
 
 <Badge type="tip" text="FACT" /> A refused stream (a full registry or a bound of the session) ends the session fail-closed with `MEMORY_BUDGET_EXCEEDED` and a `StreamRefused` record. A full token table sends the lookup to the network at once with a `LookupDropped` record. The 4 reserved token entries keep the revoke of `on_partition_changed` possible when 60 entries are in use.
 

@@ -249,7 +249,7 @@ impl Session {
     /// One input (module documentation).
     ///
     /// The one point of the write switch (H-179): after a failed opening
-    /// read, cut only `Replace` and `UpdateFields` (H-185).
+    /// read, keep only `Remove` and `DisableKey` (H-185).
     pub(super) fn handle(
         &mut self,
         config: &RqpEngineConfig,
@@ -261,9 +261,11 @@ impl Session {
         let fate = self.route(config, now, input, out);
         if self.write == Write::Off {
             let mut tail = out.split_off(start);
+            // Invariant (H-185): only removal and disable pass; any other
+            // operation, also one added later, is cut (fail-closed).
             tail.retain(|effect| match effect {
                 RqpEffect::Cache(txn) => {
-                    !matches!(txn.op, TxnOp::Replace { .. } | TxnOp::UpdateFields { .. })
+                    matches!(txn.op, TxnOp::Remove { .. } | TxnOp::DisableKey { .. })
                 }
                 _ => true,
             });

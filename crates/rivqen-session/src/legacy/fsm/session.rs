@@ -415,15 +415,17 @@ impl Session {
     /// One input. The engine never calls it for a stopped session.
     ///
     /// The one point of the write switch (H-179): when a cache read of the
-    /// session failed, cut only `Replace` and `UpdateFields` (H-185).
+    /// session failed, keep only `Remove` and `DisableKey` (H-185).
     pub(crate) fn handle(&mut self, env: &Env<'_>, input: Input, out: &mut Vec<Effect>) -> Fate {
         let start = out.len();
         let fate = self.route(env, input, out);
         if self.write_off {
             let mut tail = out.split_off(start);
+            // Invariant (H-185): only removal and disable pass; any other
+            // operation, also one added later, is cut (fail-closed).
             tail.retain(|effect| match effect {
                 Effect::Cache(txn) => {
-                    !matches!(txn.op, TxnOp::Replace { .. } | TxnOp::UpdateFields { .. })
+                    matches!(txn.op, TxnOp::Remove { .. } | TxnOp::DisableKey { .. })
                 }
                 _ => true,
             });

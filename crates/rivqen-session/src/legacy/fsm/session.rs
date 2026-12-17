@@ -37,7 +37,7 @@ use core::fmt;
 use std::collections::VecDeque;
 
 use rivqen_cache::key::Partition;
-use rivqen_cache::txn::{CacheTransaction, Epoch, Expect, StoredEntry};
+use rivqen_cache::txn::{CacheTransaction, Epoch, Expect, StoredEntry, TxnOp};
 use rivqen_diff::legacy::Rebuilt;
 use rivqen_model::http::FieldLine;
 use rivqen_model::ids::{CacheKey, PartitionId};
@@ -218,8 +218,8 @@ pub(crate) struct Session {
     // --- generation (CL-35) ---
     pub(super) generation: u64,
     pub(super) refreshed: bool,
-    /// A cache read failed (H-179, DL-267): the session writes nothing
-    /// until it ends. [`Session::handle`] cuts every `Cache` effect.
+    /// A cache read failed (H-179, DL-267): the session stores no data
+    /// until it ends. [`Session::handle`] keeps removal and disable (H-185).
     write_off: bool,
     pub(super) kind: Option<Kind>,
 
@@ -415,13 +415,20 @@ impl Session {
     /// One input. The engine never calls it for a stopped session.
     ///
     /// The one point of the write switch (H-179): when a cache read of the
-    /// session failed, every `Cache` effect of this input is cut.
+    /// session failed, keep only `Remove` and `DisableKey` (H-185).
     pub(crate) fn handle(&mut self, env: &Env<'_>, input: Input, out: &mut Vec<Effect>) -> Fate {
         let start = out.len();
         let fate = self.route(env, input, out);
         if self.write_off {
             let mut tail = out.split_off(start);
-            tail.retain(|effect| !matches!(effect, Effect::Cache(_)));
+            // Invariant (H-185): only removal and disable pass; any other
+            // operation, also one added later, is cut (fail-closed).
+            tail.retain(|effect| match effect {
+                Effect::Cache(txn) => {
+                    matches!(txn.op, TxnOp::Remove { .. } | TxnOp::DisableKey { .. })
+                }
+                _ => true,
+            });
             out.append(&mut tail);
         }
         fate
@@ -579,7 +586,7 @@ impl Session {
     /// The failed read of the lookup (H-179, DL-267). At the opening the
     /// session does not open, as for a disabled key (CL-08). At a refresh
     /// (CL-35) it is a miss: the generation goes on with no entry, the
-    /// epochs of the opening stay, and the session writes nothing until it
+    /// epochs of the opening stay, and the session stores no data until it
     /// ends. Out of the lookup step it changes nothing.
     fn on_lookup_failed(&mut self, env: &Env<'_>, out: &mut Vec<Effect>) -> Fate {
         let Step::Lookup { opening } = self.step else {

@@ -74,6 +74,14 @@ fn load_only(url: &str) -> FfiSessionActions {
     }
 }
 
+/// `RevokeLost` with the number of `STORAGE_UNAVAILABLE` (H-184).
+fn revoke_lost() -> FfiEngineError {
+    FfiEngineError::RevokeLost {
+        number: 20,
+        op: "on_partition_changed".to_owned(),
+    }
+}
+
 fn config_invalid(err: &FfiEngineError) -> (&str, u32, u32) {
     match err {
         FfiEngineError::ConfigInvalid {
@@ -326,19 +334,25 @@ fn ffi_control_without_a_store_every_lookup_goes_to_the_network_and_commits_drop
     assert_eq!(engine.tokens().len(), 0);
     // No log record for the lookup: without a store it is the rule.
     assert_eq!(engine.take_log(64).unwrap().records, []);
+}
+
+#[test]
+fn ffi_control_without_a_store_partition_change_gives_the_groups_and_no_revoke() {
+    // DL-274, H-184: an engine without a store has no cache data, so there
+    // is nothing to revoke: no `RevokeLost`, no `CommitDropped` record.
+    let engine = engine();
     let groups = engine.on_partition_changed(now(1), vec![7; 32]).unwrap();
     assert_eq!(
-        groups[0].session,
-        FfiSession {
-            id: 0,
-            generation: 0
-        }
+        groups,
+        [FfiSessionActions {
+            session: FfiSession {
+                id: 0,
+                generation: 0
+            },
+            actions: Vec::new()
+        }]
     );
-    assert_eq!(groups[0].actions, []);
-    let log = engine.take_log(64).unwrap();
-    assert_eq!(log.records.len(), 1);
-    assert_eq!(log.records[0].kind, FfiLogKind::CommitDropped);
-    assert_eq!(log.records[0].op, "on_partition_changed");
+    assert_eq!(engine.take_log(64).unwrap().records, []);
 }
 
 #[test]
@@ -360,7 +374,11 @@ fn ffi_control_partition_change_needs_32_bytes() {
 fn ffi_control_partition_change_stops_the_sessions_of_the_partition() {
     let engine = engine();
     let out = open(&engine);
-    let groups = engine.on_partition_changed(now(1), vec![7; 32]).unwrap();
+    // Another partition stops nothing.
+    let groups = engine.on_partition_changed(now(1), vec![8; 32]).unwrap();
+    assert_eq!(groups.len(), 1, "{groups:?}");
+    assert_eq!(engine.registry().live_streams().unwrap(), 1);
+    let groups = engine.on_partition_changed(now(2), vec![7; 32]).unwrap();
     assert_eq!(groups.len(), 2, "{groups:?}");
     assert_eq!(groups[1].session, out.session);
     assert_eq!(groups[1].actions.last(), Some(&FfiAction::SessionClosed));
@@ -371,11 +389,16 @@ fn ffi_control_partition_change_stops_the_sessions_of_the_partition() {
             ..
         }
     )));
-    // The session closed: its input stream went.
+    // The session closed: its input stream went, and it takes no more
+    // events.
     assert_eq!(engine.registry().live_streams().unwrap(), 0);
-    // Another partition stops nothing.
-    let groups = engine.on_partition_changed(now(2), vec![8; 32]).unwrap();
-    assert_eq!(groups.len(), 1);
+    assert_eq!(
+        engine
+            .handle(now(3), out.session, FfiEvent::WebViewReady)
+            .unwrap(),
+        []
+    );
+    assert_eq!(engine.take_log(64).unwrap().records, []);
 }
 
 #[test]
@@ -414,9 +437,10 @@ fn ffi_control_shutdown_closes_every_stream_and_later_calls_load_normally() {
             .actions,
         []
     );
+    // No core engine, so no revoke (H-184).
     assert_eq!(
-        engine.on_partition_changed(now(1), vec![7; 32]).unwrap(),
-        []
+        engine.on_partition_changed(now(1), vec![7; 32]),
+        Err(revoke_lost())
     );
     assert_eq!(
         engine

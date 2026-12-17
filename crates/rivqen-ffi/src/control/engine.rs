@@ -15,7 +15,7 @@
 //! sets it; a panic in a C export sets it too. After it, every method
 //! except `take_log` gives `EngineFailed` and every export gives `PANIC`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -73,12 +73,28 @@ fn incomplete_answer(action: &Action) -> bool {
     }
 }
 
+/// The input stream of one request. The FFI puts no head or progress
+/// deadline on a request: the deadlines are those of the core
+/// (`ScheduleTimer`, `Tick`; DL-234 (d), DL-274 (3)).
 struct Input {
     handle: Handle,
-    deadline: u64,
-    head_seen: bool,
-    discarding: bool,
+    /// `Some` when the core reads no more of this request: the drain
+    /// discards the rest of the body and ends the stream at this time
+    /// (DL-262).
+    drain_until: Option<u64>,
 }
+
+impl Input {
+    const fn discarding(&self) -> bool {
+        self.drain_until.is_some()
+    }
+}
+
+/// The most request ids that one entry remembers as ended by the FFI
+/// (DL-274 (6)). The SDK sends one terminal event per request (rule 4 of
+/// the SDK rules), which removes the id; the bound keeps an SDK that never
+/// sends it from growing the set.
+const ENDED: usize = 16;
 
 /// The FFI state of one session. The core keeps the session; this entry
 /// keeps the current core handle and the streams and tokens of the session.
@@ -87,6 +103,12 @@ struct Entry {
     /// The URL of the navigation (the normal load of a fail-closed end and
     /// the origin of a log record).
     url: String,
+    /// The partition of the navigation: `on_partition_changed` fails the
+    /// output streams of the entries of that partition (DL-273).
+    partition: PartitionId,
+    /// An RQP session. The cleanup of the old generation at `reload` is for
+    /// RQP only; a legacy refresh keeps its exchanges (DL-274 (1), (2)).
+    rqp: bool,
     /// The input stream of each request id.
     inputs: BTreeMap<u64, Input>,
     core_timer: Option<u64>,
@@ -98,19 +120,35 @@ struct Entry {
     intercepts: BTreeMap<u64, Handle>,
     /// The lookup tokens that wait for `CacheLookupDone`.
     lookups: Vec<u64>,
+    /// The requests that the FFI ended with `HttpFailed` to the core (a
+    /// failed read of the input stream): the terminal event of the SDK for
+    /// them does not reach the core (DL-274 (6)).
+    ended: BTreeSet<u64>,
 }
 
 impl Entry {
-    const fn new(handle: SessionHandle, url: String) -> Self {
+    const fn new(handle: SessionHandle, url: String, partition: PartitionId, rqp: bool) -> Self {
         Self {
             handle,
             url,
+            partition,
+            rqp,
             inputs: BTreeMap::new(),
             core_timer: None,
             armed: None,
             outputs: Vec::new(),
             intercepts: BTreeMap::new(),
             lookups: Vec::new(),
+            ended: BTreeSet::new(),
+        }
+    }
+
+    /// Records that the FFI gave the core the terminal event of `request`.
+    fn end(&mut self, request: u64) {
+        self.ended.insert(request);
+        if self.ended.len() > ENDED {
+            // The oldest id (request ids grow, DL-238 M-2).
+            self.ended.pop_first();
         }
     }
 
@@ -132,19 +170,25 @@ struct Inner {
     sessions: BTreeMap<u64, Entry>,
     /// The limits of an input stream (`prefixBufferBytes`, `maxChunkBytes`).
     input: StreamLimits,
-    progress_ms: u64,
-    /// Size check for a complete legacy answer.
+    /// How long a discarding drain runs after the core stops reading a
+    /// request (`timeoutFirstByte`; DL-262). It ends only the drain, never
+    /// a request that the core reads.
+    drain_ms: u64,
+    /// A legacy intercept answer: `maxDocumentBytes` + `maxChunkBytes`, for
+    /// a complete answer and for a live stream (DL-274 (4)).
     #[cfg_attr(not(feature = "legacy"), allow(dead_code))]
     intercept: StreamLimits,
 }
 
-/// The test hooks (`cfg(test)`): a method that panics next and a core
-/// action added to the next session run.
+/// The test hooks (`cfg(test)`): a method that panics next and the core
+/// actions added to the next session run.
 #[cfg(test)]
 #[derive(Default)]
 pub(super) struct Hooks {
     pub(super) panic_in: Option<&'static str>,
-    pub(super) inject: Option<Action>,
+    pub(super) inject: Vec<Action>,
+    /// The request id of each terminal HTTP event that reached the core.
+    pub(super) terminals: Vec<u64>,
 }
 
 /// Everything under the one lock (DL-243).
@@ -265,10 +309,31 @@ struct Ctx<'a> {
     log: &'a mut Log,
     op: &'static str,
     #[cfg(test)]
-    inject: &'a mut Option<Action>,
+    inject: &'a mut Vec<Action>,
+    #[cfg(test)]
+    terminals: &'a mut Vec<u64>,
 }
 
 impl Ctx<'_> {
+    /// Gives the core the terminal event (`HttpCompleted` or `HttpFailed`)
+    /// of a request.
+    #[cfg_attr(not(test), allow(clippy::unused_self))]
+    fn terminal(
+        &mut self,
+        inner: &mut Inner,
+        now: Now,
+        handle: SessionHandle,
+        event: Event,
+    ) -> Vec<Action> {
+        #[cfg(test)]
+        if let Event::HttpCompleted(request) = &event {
+            self.terminals.push(request.get());
+        } else if let Event::HttpFailed(failure) = &event {
+            self.terminals.push(failure.request.get());
+        }
+        inner.core.handle(now, handle, event)
+    }
+
     fn record(&mut self, kind: FfiLogKind, code: Option<FfiErrorCode>, entry: &Entry) {
         self.log
             .push(kind, code, self.op, entry.session(), None, Some(&entry.url));
@@ -402,13 +467,11 @@ impl Ctx<'_> {
                 };
                 let request = spec.request.get();
                 if spec.fallback {
-                    self.discard(entry);
+                    self.discard(inner, entry, now);
                 }
                 let input = Input {
                     handle,
-                    deadline: now.mono.0.saturating_add(inner.progress_ms),
-                    head_seen: false,
-                    discarding: false,
+                    drain_until: None,
                 };
                 if let Some(old) = entry.inputs.insert(request, input) {
                     // Invariant: request ids of an engine are never used
@@ -452,7 +515,7 @@ impl Ctx<'_> {
                 .push(FfiAction::ScheduleTimer { deadline_ms: at.0 }),
             Action::Result(result) => call.actions.push(map::result(result)),
             Action::SessionClosed => {
-                self.discard(entry);
+                self.discard(inner, entry, now);
                 self.release_answers(entry);
                 call.actions.push(FfiAction::SessionClosed);
             }
@@ -495,8 +558,10 @@ impl Ctx<'_> {
                 status,
                 fields,
             } => {
+                // DL-274 (4): a live answer holds the whole document, as a
+                // complete one does.
                 let Some(handle) =
-                    self.open_output(entry, call, || self.registry.open(inner.input))
+                    self.open_output(entry, call, || self.registry.open(inner.intercept))
                 else {
                     return;
                 };
@@ -575,9 +640,7 @@ impl Ctx<'_> {
         let mut call = Call::default();
         let mut batch = actions;
         #[cfg(test)]
-        if let Some(extra) = self.inject.take() {
-            batch.push(extra);
-        }
+        batch.append(self.inject);
         let mut rounds: usize = 0;
         loop {
             let mut iter = batch.into_iter();
@@ -660,15 +723,26 @@ impl Ctx<'_> {
         map::fail_closed(entry.url.clone(), code)
     }
 
-    /// Keep a writer moving until completion or the last progress deadline.
-    fn discard(&self, entry: &mut Entry) {
+    /// The core reads no more of the open requests of `entry`: each input
+    /// stream discards the rest of its body until the request ends or the
+    /// drain deadline passes (DL-262), so the writer of the SDK never
+    /// blocks.
+    fn discard(&self, inner: &Inner, entry: &mut Entry, now: Now) {
         for input in entry.inputs.values_mut() {
-            input.discarding = true;
-            settle(
-                self.registry
-                    .with_stream(input.handle, rivqen_stream::DocumentStream::discard_input),
-            );
+            self.discard_input(inner, input, now);
         }
+    }
+
+    /// See [`Self::discard`]; a drain that runs keeps its deadline.
+    fn discard_input(&self, inner: &Inner, input: &mut Input, now: Now) {
+        if input.discarding() {
+            return;
+        }
+        input.drain_until = Some(now.mono.0.saturating_add(inner.drain_ms));
+        settle(
+            self.registry
+                .with_stream(input.handle, rivqen_stream::DocumentStream::discard_input),
+        );
     }
 
     /// The SDK has one timer. An earlier wakeup can stay armed when
@@ -687,7 +761,7 @@ impl Ctx<'_> {
         let next = entry
             .inputs
             .values()
-            .map(|i| i.deadline)
+            .filter_map(|i| i.drain_until)
             .chain(entry.core_timer)
             .min();
         if let Some(at) = next
@@ -706,39 +780,62 @@ impl Ctx<'_> {
         }
     }
 
-    fn expire(&self, inner: &mut Inner, entry: &mut Entry, now: Now) -> Vec<Action> {
-        let mut actions = Vec::new();
-        entry.inputs.retain(|request, input| {
-            if input.deadline > now.mono.0 {
-                return true;
+    /// Ends the discarding drains whose deadline passed (DL-262). The core
+    /// reads none of these requests, so it gets no event.
+    fn expire(&self, entry: &mut Entry, now: Now) {
+        entry.inputs.retain(|_, input| match input.drain_until {
+            Some(at) if at <= now.mono.0 => {
+                self.remove_stream(input.handle);
+                false
             }
-            self.remove_stream(input.handle);
-            if !input.discarding {
-                actions.extend(inner.core.handle(
-                    now,
-                    entry.handle,
-                    Event::HttpFailed(map::failure(
-                        *request,
-                        super::types::FfiHttpFailureKind::Read,
-                    )),
-                ));
-            }
-            false
+            _ => true,
         });
-        actions
+    }
+
+    /// The FFI ends `request` with `HttpFailed` to the core: its input
+    /// stream cannot supply the bytes. The stream goes, and the terminal
+    /// event of the SDK for the request does not reach the core (one
+    /// terminal event per request, DL-274 (6)).
+    fn fail_request(
+        &mut self,
+        inner: &mut Inner,
+        entry: &mut Entry,
+        now: Now,
+        request: u64,
+    ) -> Vec<Action> {
+        if let Some(input) = entry.inputs.remove(&request) {
+            self.remove_stream(input.handle);
+        }
+        entry.end(request);
+        self.terminal(
+            inner,
+            now,
+            entry.handle,
+            Event::HttpFailed(map::failure(
+                request,
+                super::types::FfiHttpFailureKind::Read,
+            )),
+        )
     }
 
     /// Take only the bytes pending at entry, even with a concurrent writer.
-    /// Each registry lock covers at most one chunk. Run the core unlocked.
-    fn drain(&self, inner: &mut Inner, entry: &mut Entry, now: Now, request: u64) -> Vec<Action> {
+    /// Each registry lock covers at most one chunk.
+    fn drain(
+        &mut self,
+        inner: &mut Inner,
+        entry: &mut Entry,
+        now: Now,
+        request: u64,
+    ) -> Vec<Action> {
         let Some(input) = entry.inputs.get_mut(&request) else {
             return Vec::new();
         };
-        if input.discarding {
+        if input.discarding() {
             return Vec::new();
         }
+        let handle = input.handle;
         let mut actions = Vec::new();
-        let remaining = self.registry.with_stream(input.handle, |s| {
+        let remaining = self.registry.with_stream(handle, |s| {
             inner
                 .input
                 .prefix_buffer_bytes
@@ -747,39 +844,19 @@ impl Ctx<'_> {
         });
         let Ok(mut remaining) = remaining else {
             // The producer closed the stream without a terminal event.
-            return inner.core.handle(
-                now,
-                entry.handle,
-                Event::HttpFailed(map::failure(
-                    request,
-                    super::types::FfiHttpFailureKind::Read,
-                )),
-            );
+            return self.fail_request(inner, entry, now, request);
         };
         while remaining > 0 {
             let mut bytes = vec![0; remaining.min(inner.input.max_chunk_bytes)];
-            let Ok(ReadOutcome::Bytes(n)) = self
-                .registry
-                .with_stream(input.handle, |s| s.read(&mut bytes))
+            let Ok(ReadOutcome::Bytes(n)) =
+                self.registry.with_stream(handle, |s| s.read(&mut bytes))
             else {
                 // A closed or failed stream cannot supply the advertised bytes.
-                self.remove_stream(input.handle);
-                input.discarding = true;
-                actions.extend(inner.core.handle(
-                    now,
-                    entry.handle,
-                    Event::HttpFailed(map::failure(
-                        request,
-                        super::types::FfiHttpFailureKind::Read,
-                    )),
-                ));
+                actions.extend(self.fail_request(inner, entry, now, request));
                 break;
             };
             remaining = remaining.saturating_sub(n);
             bytes.truncate(n);
-            if input.head_seen {
-                input.deadline = now.mono.0.saturating_add(inner.progress_ms);
-            }
             let batch = inner.core.handle(
                 now,
                 entry.handle,
@@ -791,11 +868,11 @@ impl Ctx<'_> {
             });
             actions.extend(batch);
             if stopped {
-                input.discarding = true;
-                settle(
-                    self.registry
-                        .with_stream(input.handle, rivqen_stream::DocumentStream::discard_input),
-                );
+                // Invariant: the input of `request` is still in the entry
+                // (only `fail_request` removes it, and it ends the loop).
+                if let Some(input) = entry.inputs.get_mut(&request) {
+                    self.discard_input(inner, input, now);
+                }
                 break;
             }
         }
@@ -838,6 +915,8 @@ impl FfiEngine {
                 op,
                 #[cfg(test)]
                 inject: &mut state.hooks.inject,
+                #[cfg(test)]
+                terminals: &mut state.hooks.terminals,
             };
             body(&mut ctx, state.inner.as_mut())
         }));
@@ -907,6 +986,22 @@ impl FfiEngine {
         self.lock()
     }
 
+    /// Test access: an engine whose commits and lookups go to `tokens`, as
+    /// with a store, without the SQLite store (Miri runs these tests).
+    #[cfg(test)]
+    pub(super) fn with_tokens_for_test(
+        config: FfiEngineConfig,
+        tokens: Arc<TokenTable>,
+    ) -> Result<Arc<Self>, FfiEngineError> {
+        let engine = Arc::into_inner(Self::new(config, RQ_ABI_VERSION, None)?)
+            .ok_or_else(|| engine_failed("engine_new"))?;
+        Ok(Arc::new(Self {
+            tokens,
+            has_store: true,
+            ..engine
+        }))
+    }
+
     #[cfg(test)]
     pub(super) fn with_hooks<R>(&self, f: impl FnOnce(&mut Hooks) -> R) -> R {
         f(&mut self.lock().hooks)
@@ -927,18 +1022,21 @@ impl FfiEngine {
     }
 
     /// The groups of `on_partition_changed` and `on_memory_pressure`.
+    /// `revoked` becomes true when the group with no session gave a commit
+    /// token.
     fn groups(
         ctx: &mut Ctx<'_>,
         inner: &mut Inner,
         now: Now,
         groups: Vec<(SessionHandle, Vec<Action>)>,
+        revoked: &mut bool,
     ) -> Vec<FfiSessionActions> {
         let mut out = Vec::with_capacity(groups.len());
         for (handle, actions) in groups {
             if handle.id() == 0 {
                 out.push(FfiSessionActions {
                     session: NO_SESSION,
-                    actions: Self::engine_group(ctx, actions),
+                    actions: Self::engine_group(ctx, actions, revoked),
                 });
                 continue;
             }
@@ -964,12 +1062,19 @@ impl FfiEngine {
 
     /// The group with no session: the revoke of a partition (a maintenance
     /// commit, DL-269). Any other action is a defect: dropped and logged.
-    fn engine_group(ctx: &mut Ctx<'_>, actions: Vec<Action>) -> Vec<FfiAction> {
+    /// `revoked` becomes true when a commit got a token, or when the engine
+    /// has no store (no cache data to revoke).
+    fn engine_group(ctx: &mut Ctx<'_>, actions: Vec<Action>, revoked: &mut bool) -> Vec<FfiAction> {
         let mut out = Vec::new();
         for action in actions {
             let token = match action {
                 Action::CommitCache(txn) if ctx.has_store => ctx.tokens.insert_commit(txn),
-                Action::CommitCache(_) => None,
+                Action::CommitCache(_) => {
+                    // No store: the engine holds no cache data, so there is
+                    // nothing to revoke (DL-274, H-184). No record.
+                    *revoked = true;
+                    continue;
+                }
                 _ => {
                     ctx.log.push(
                         FfiLogKind::MapDefect,
@@ -983,7 +1088,10 @@ impl FfiEngine {
                 }
             };
             match token {
-                Some(token) => out.push(FfiAction::CommitCache { token }),
+                Some(token) => {
+                    *revoked = true;
+                    out.push(FfiAction::CommitCache { token });
+                }
                 None => ctx.log.push(
                     FfiLogKind::CommitDropped,
                     None,
@@ -1026,6 +1134,19 @@ impl FfiEngine {
     }
 }
 
+/// True when the core serves `url` with RQP (DL-234 (f): the origin is in
+/// the RQP allowlist). The engine reads it once at `open`; a URL that does
+/// not parse gets no session, so its value is not read.
+fn is_rqp(core: &Engine, url: &str) -> bool {
+    rivqen_url::parse(url).is_ok_and(|url| {
+        core.config()
+            .protocols
+            .rqp_allowlist
+            .iter()
+            .any(|entry| entry == url.origin())
+    })
+}
+
 /// The normal load of `url` with no session.
 fn load_only(url: String) -> FfiSessionActions {
     FfiSessionActions {
@@ -1065,7 +1186,7 @@ impl FfiEngine {
             let sizes = limits::Sizes::of(&config.limits)
                 .ok_or_else(|| config_invalid("a limit does not fit this target".to_owned(), abi_version))?;
             let capacity = limits::registry_capacity(config.limits.max_active_sessions);
-            let progress_ms = config.limits.timeout_first_byte_ms;
+            let drain_ms = config.limits.timeout_first_byte_ms;
             let core = Engine::new(config).map_err(|e| {
                 let detail = ConfigError::of(&e)
                     .map(ToString::to_string)
@@ -1080,7 +1201,7 @@ impl FfiEngine {
                     inner: Some(Inner {
                         core,
                         sessions: BTreeMap::new(),
-                        progress_ms,
+                        drain_ms,
                         input: sizes.input,
                         intercept: sizes.intercept,
                     }),
@@ -1151,17 +1272,15 @@ impl FfiEngine {
                 );
                 return Ok(load_only(url));
             }
-            let mut open = OpenRequest::new(
-                url.clone(),
-                PartitionId::from_bytes(partition),
-                Secret::new(vary_key),
-            );
+            let partition = PartitionId::from_bytes(partition);
+            let rqp = is_rqp(&inner.core, &url);
+            let mut open = OpenRequest::new(url.clone(), partition, Secret::new(vary_key));
             open.anonymous = anonymous;
             open.network_valid = network_valid;
             open.platform_fields = map::core_fields(platform_fields);
             open.nonce = nonce.unwrap_or(None);
             let (handle, actions) = inner.core.open(map::now(now), open);
-            let mut entry = Entry::new(handle, url);
+            let mut entry = Entry::new(handle, url, partition, rqp);
             if nonce.is_err() {
                 ctx.record(FfiLogKind::BadNonce, None, &entry);
             }
@@ -1208,16 +1327,8 @@ impl FfiEngine {
                     entry.core_timer = None;
                 }
             }
-            let mut actions = ctx.expire(inner, &mut entry, now);
-            if let FfiEvent::HttpResponseHead { head } = &event
-                && let Some(input) = entry.inputs.get_mut(&head.request)
-                && !input.head_seen
-                && !input.discarding
-            {
-                input.head_seen = true;
-                input.deadline = now.mono.0.saturating_add(inner.progress_ms);
-            }
-            let next = match event {
+            ctx.expire(&mut entry, now);
+            let actions = match event {
                 FfiEvent::CacheLookupDone { token } => {
                     let own = entry.lookups.contains(&token);
                     let event = if own {
@@ -1248,25 +1359,37 @@ impl FfiEngine {
                     if let Some(stream) = entry.inputs.remove(&request) {
                         ctx.remove_stream(stream.handle);
                     }
-                    actions.extend(inner.core.handle(
-                        now,
-                        handle,
-                        Event::HttpCompleted(RequestId::new(request)),
-                    ));
+                    // The FFI already gave the core `HttpFailed` for this
+                    // request (a failed read): one terminal event per
+                    // request (DL-274 (6)).
+                    if !entry.ended.remove(&request) {
+                        actions.extend(ctx.terminal(
+                            inner,
+                            now,
+                            handle,
+                            Event::HttpCompleted(RequestId::new(request)),
+                        ));
+                    }
                     actions
                 }
                 FfiEvent::HttpFailed { request, kind } => {
                     if let Some(stream) = entry.inputs.remove(&request) {
                         ctx.remove_stream(stream.handle);
                     }
-                    inner
-                        .core
-                        .handle(now, handle, Event::HttpFailed(map::failure(request, kind)))
+                    if entry.ended.remove(&request) {
+                        Vec::new()
+                    } else {
+                        ctx.terminal(
+                            inner,
+                            now,
+                            handle,
+                            Event::HttpFailed(map::failure(request, kind)),
+                        )
+                    }
                 }
                 other => map::simple_event(other)
                     .map_or_else(Vec::new, |event| inner.core.handle(now, handle, event)),
             };
-            actions.extend(next);
             let actions = ctx.run(inner, now, &mut entry, actions);
             inner.sessions.insert(entry.handle.id(), entry);
             Ok(actions)
@@ -1371,10 +1494,13 @@ impl FfiEngine {
                 inner
                     .core
                     .reload(now, entry.handle, nonce.unwrap_or(None), network_valid);
-            if handle != entry.handle {
-                // The old generation reads no more: its input streams and
-                // waiting lookups go; open intercept answers end in the
-                // actions of the new generation.
+            if handle != entry.handle && entry.rqp {
+                // RQP: the old generation is a navigation that reads no
+                // more: its input streams, its core timer and its waiting
+                // lookups go. A legacy refresh (CL-35) is the same session:
+                // it keeps its requests, its intercept answers, its core
+                // timer and a running lookup, and asks no new lookup
+                // (DL-274 (1), (2)).
                 for (_, stream) in std::mem::take(&mut entry.inputs) {
                     ctx.remove_stream(stream.handle);
                 }
@@ -1383,8 +1509,9 @@ impl FfiEngine {
                 for token in std::mem::take(&mut entry.lookups) {
                     ctx.tokens.discard(token);
                 }
-                entry.handle = handle;
+                entry.ended.clear();
             }
+            entry.handle = handle;
             let actions = ctx.run(inner, now, &mut entry, actions);
             let result = FfiSessionActions {
                 session: entry.session(),
@@ -1397,11 +1524,21 @@ impl FfiEngine {
 
     /// The account of `partition` (32 bytes) changed. The first group has
     /// the session id 0 and the commit token of the revoke (a maintenance
-    /// commit, DL-269); then one group per stopped session.
+    /// commit, DL-269); then one group per stopped session. Every output
+    /// stream (`LoadDocument`, `InterceptHead`) of the navigations of the
+    /// partition fails with `AUTH_PARTITION_CHANGED`, except a stream whose
+    /// reader already read `END` (DL-273).
     ///
     /// # Errors
     ///
-    /// `InvalidArgument` when `partition` is not 32 bytes; `EngineFailed`.
+    /// `InvalidArgument` when `partition` is not 32 bytes (nothing
+    /// changes); `RevokeLost` when no token carries the revoke (a closed
+    /// store table; H-184; an engine without a store has no cache data and
+    /// gives the groups): the sessions stopped and their streams
+    /// closed as above, but the groups are not given. Load the navigations
+    /// of the partition normally, open the store again and call this method
+    /// again. `RevokeLost` also after `shutdown` (no core engine gives the
+    /// revoke). `EngineFailed`.
     pub fn on_partition_changed(
         &self,
         now: FfiNow,
@@ -1412,14 +1549,32 @@ impl FfiEngine {
             let Some(partition) = partition else {
                 return Err(invalid_argument(ctx.op));
             };
+            let op = ctx.op;
+            let revoke_lost = move || FfiEngineError::RevokeLost {
+                number: map::number(ErrorCode::StorageUnavailable),
+                op: op.to_owned(),
+            };
             let Some(inner) = inner else {
-                return Ok(Vec::new());
+                // After `shutdown`: no core engine gives the revoke.
+                return Err(revoke_lost());
             };
             let now = map::now(now);
-            let groups = inner
-                .core
-                .on_partition_changed(now, PartitionId::from_bytes(partition));
-            Ok(Self::groups(ctx, inner, now, groups))
+            let partition = PartitionId::from_bytes(partition);
+            let groups = inner.core.on_partition_changed(now, partition);
+            let mut revoked = false;
+            let groups = Self::groups(ctx, inner, now, groups, &mut revoked);
+            for entry in inner.sessions.values().filter(|e| e.partition == partition) {
+                for handle in &entry.outputs {
+                    // A stream whose reader read `END` does not change; a
+                    // stream that the reader closed is gone (`settle`).
+                    settle(ctx.registry.fail(*handle, ErrorCode::AuthPartitionChanged));
+                }
+            }
+            if revoked {
+                Ok(groups)
+            } else {
+                Err(revoke_lost())
+            }
         })
     }
 
@@ -1440,7 +1595,7 @@ impl FfiEngine {
             };
             let now = map::now(now);
             let groups = inner.core.on_memory_pressure(now, map::pressure(level));
-            Ok(Self::groups(ctx, inner, now, groups))
+            Ok(Self::groups(ctx, inner, now, groups, &mut false))
         })
     }
 

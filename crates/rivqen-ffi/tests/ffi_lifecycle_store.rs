@@ -20,8 +20,8 @@ use std::sync::Arc;
 use rivqen_cache::key::Partition;
 use rivqen_core::action::CacheKey;
 use rivqen_ffi::control::{
-    FfiAction, FfiEngine, FfiEvent, FfiLogKind, FfiNow, FfiOpenRequest, FfiSession,
-    FfiSessionActions, ffi_abi_version, ffi_default_engine_config,
+    FfiAction, FfiEngine, FfiEngineConfig, FfiEngineError, FfiEvent, FfiLogKind, FfiNow,
+    FfiOpenRequest, FfiSession, FfiSessionActions, ffi_abi_version, ffi_default_engine_config,
 };
 use rivqen_ffi::store::{
     FfiCommitOutcome, FfiKeyError, FfiKeyProvider, FfiStore, FfiStoreError, TokenTable,
@@ -64,9 +64,7 @@ impl Fixture {
         drop(std::fs::remove_dir_all(&dir));
         std::fs::create_dir_all(&dir).unwrap();
         let store = FfiStore::open(dir.to_str().unwrap().into(), Box::new(Keys), WALL).unwrap();
-        let mut config = ffi_default_engine_config();
-        config.rqp_allowlist = vec![ORIGIN.to_owned()];
-        let engine = FfiEngine::new(config, ffi_abi_version(), Some(Arc::clone(&store))).unwrap();
+        let engine = FfiEngine::new(config(), ffi_abi_version(), Some(Arc::clone(&store))).unwrap();
         Self { dir, store, engine }
     }
 }
@@ -76,6 +74,16 @@ impl Drop for Fixture {
         drop(self.store.shutdown());
         drop(std::fs::remove_dir_all(&self.dir));
     }
+}
+
+fn config() -> FfiEngineConfig {
+    let mut config = ffi_default_engine_config();
+    config.rqp_allowlist = vec![ORIGIN.to_owned()];
+    config
+}
+
+fn live(engine: &FfiEngine) -> usize {
+    engine.registry().live_streams().unwrap()
 }
 
 fn now(mono_ms: u64) -> FfiNow {
@@ -129,6 +137,8 @@ fn ffi_lifecycle_store_lookup_token_round_trip() {
     assert_eq!(sends(&out.actions), 0, "the session waits for the store");
     let token = lookup_token(&out.actions);
     assert_eq!(f.store.tokens().len(), 1);
+    // The engine and the store share one token table.
+    assert!(Arc::ptr_eq(&f.engine.tokens(), &f.store.tokens()));
     f.store.lookup(token, WALL).unwrap();
     let next = done(&f, out.session, token);
     assert_eq!(sends(&next), 1, "{next:?}");
@@ -239,8 +249,35 @@ fn ffi_lifecycle_store_a_closed_store_sends_lookups_to_the_network() {
     assert_eq!(sends(&out.actions), 1, "{out:?}");
     let log = f.engine.take_log(64).unwrap();
     assert_eq!(log.records[0].kind, FfiLogKind::LookupDropped);
-    let groups = f.engine.on_partition_changed(now(1), vec![7; 32]).unwrap();
-    assert_eq!(groups[0].actions, []);
+}
+
+#[test]
+fn ffi_lifecycle_store_h184_a_closed_store_gives_revoke_lost_after_the_sessions_stop() {
+    let f = Fixture::new("revoke-lost");
+    let out = open(&f.engine);
+    f.store.shutdown().unwrap();
+    assert_eq!(live(&f.engine), 0, "the lookup waits: no stream yet");
+    // The lookup of the closed table fails: the request goes out.
+    let token = lookup_token(&out.actions);
+    let next = done(&f, out.session, token);
+    assert_eq!(sends(&next), 1, "{next:?}");
+    assert_eq!(live(&f.engine), 1);
+    assert_eq!(
+        f.engine.on_partition_changed(now(1), vec![7; 32]),
+        Err(FfiEngineError::RevokeLost {
+            number: 20,
+            op: "on_partition_changed".to_owned()
+        })
+    );
+    // The session of the partition stopped and its stream closed before
+    // the error.
+    assert_eq!(live(&f.engine), 0);
+    assert_eq!(
+        f.engine
+            .handle(now(2), out.session, FfiEvent::WebViewReady)
+            .unwrap(),
+        []
+    );
     let log = f.engine.take_log(64).unwrap();
     assert!(
         log.records
@@ -248,6 +285,16 @@ fn ffi_lifecycle_store_a_closed_store_sends_lookups_to_the_network() {
             .any(|r| r.kind == FfiLogKind::CommitDropped),
         "{log:?}"
     );
+    // The SDK opens the store again and calls the method again: the
+    // revoke now gets its token.
+    let store = FfiStore::open(f.dir.to_str().unwrap().into(), Box::new(Keys), WALL).unwrap();
+    let engine = FfiEngine::new(config(), ffi_abi_version(), Some(Arc::clone(&store))).unwrap();
+    let groups = engine.on_partition_changed(now(3), vec![7; 32]).unwrap();
+    let [FfiAction::CommitCache { token }] = groups[0].actions.as_slice() else {
+        panic!("{groups:?}");
+    };
+    assert_eq!(store.commit(*token).unwrap(), FfiCommitOutcome::Applied);
+    store.shutdown().unwrap();
 }
 
 #[test]

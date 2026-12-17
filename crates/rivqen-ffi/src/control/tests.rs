@@ -25,6 +25,7 @@ use rivqen_model::error::ErrorCode;
 use rivqen_model::ids::CacheKey as Hash;
 
 use super::engine::Hooks;
+use super::limits;
 use super::map;
 use super::*;
 use crate::abi::status::error_number;
@@ -331,7 +332,7 @@ fn odd_action() -> Action {
 #[test]
 fn control_unknown_variant_at_open_ends_the_session_fail_closed() {
     let engine = engine();
-    hooks(&engine, |h| h.inject = Some(odd_action()));
+    hooks(&engine, |h| h.inject = vec![odd_action()]);
     let out = open(&engine);
     assert_eq!(
         out.actions,
@@ -367,10 +368,10 @@ fn control_unknown_variant_in_a_later_call_keeps_the_streams_of_earlier_calls_ou
     let out = open(&engine);
     assert_eq!(live_streams(&engine), 1, "{out:?}");
     hooks(&engine, |h| {
-        h.inject = Some(Action::InvalidateCache(CacheKey::new(
+        h.inject = vec![Action::InvalidateCache(CacheKey::new(
             Partition::Public,
             Hash::from_bytes([3; 32]),
-        )));
+        ))];
     });
     let actions = engine
         .handle(now(1), out.session, FfiEvent::Tick { deadline_ms: 1 })
@@ -382,6 +383,200 @@ fn control_unknown_variant_in_a_later_call_keeps_the_streams_of_earlier_calls_ou
     // The fail-closed end also ends the input stream of the earlier call.
     assert_eq!(live_streams(&engine), 0);
     assert_eq!(engine.tokens().len(), 0);
+}
+
+#[test]
+fn control_defect_in_a_later_call_frees_the_waiting_lookup_of_an_earlier_call() {
+    let tokens = Arc::new(crate::store::TokenTable::default());
+    let engine = FfiEngine::with_tokens_for_test(config(), Arc::clone(&tokens)).unwrap();
+    let out = open(&engine);
+    assert!(
+        out.actions
+            .iter()
+            .any(|a| matches!(a, FfiAction::CacheLookup { .. })),
+        "{out:?}"
+    );
+    assert_eq!(tokens.len(), 1);
+    hooks(&engine, |h| h.inject = vec![odd_action()]);
+    let actions = engine
+        .handle(now(1), out.session, FfiEvent::WebViewReady)
+        .unwrap();
+    assert_eq!(
+        actions,
+        map::fail_closed(URL.to_owned(), FfiErrorCode::InternalError)
+    );
+    // The fail-closed end discards the token of the earlier call too.
+    assert_eq!(tokens.len(), 0);
+}
+
+// ------------------------------------------------ one terminal event
+
+/// The id and the input stream of the one request in `actions`.
+fn request_of(actions: &[FfiAction]) -> (u64, crate::handle::Handle) {
+    actions
+        .iter()
+        .find_map(|a| match a {
+            FfiAction::SendHttpRequest {
+                request,
+                body_stream,
+                ..
+            } => Some((*request, crate::handle::Handle::from_raw(*body_stream))),
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[test]
+fn control_dl274_the_terminal_event_after_a_failed_drain_does_not_reach_the_core() {
+    for event in [
+        FfiEvent::HttpCompleted { request: 0 },
+        FfiEvent::HttpFailed {
+            request: 0,
+            kind: FfiHttpFailureKind::Read,
+        },
+    ] {
+        let engine = engine();
+        let out = open(&engine);
+        let (request, stream) = request_of(&out.actions);
+        assert_eq!(request, 0);
+        // The input stream is gone before the drain: the drain cannot read
+        // the advertised bytes and gives the core `HttpFailed`.
+        engine
+            .registry()
+            .with_table(|table| table.remove(stream))
+            .unwrap()
+            .unwrap();
+        let failed = engine
+            .handle(now(1), out.session, FfiEvent::HttpBodyAvailable { request })
+            .unwrap();
+        assert!(
+            failed.iter().any(|a| matches!(
+                a,
+                FfiAction::Result {
+                    error: Some(FfiErrorCode::TransportDisconnected),
+                    ..
+                }
+            )),
+            "{failed:?}"
+        );
+        // The terminal event of the SDK for the same request stays in the
+        // FFI: the core gets one terminal event for the request.
+        assert_eq!(
+            engine.handle(now(2), out.session, event.clone()).unwrap(),
+            []
+        );
+        assert_eq!(engine.with_hooks(|h| h.terminals.clone()), [request]);
+    }
+}
+
+#[test]
+fn control_dl274_each_request_gives_the_core_its_own_terminal_event() {
+    let engine = engine();
+    let out = open(&engine);
+    let (request, _) = request_of(&out.actions);
+    drop(
+        engine
+            .handle(now(1), out.session, FfiEvent::HttpCompleted { request })
+            .unwrap(),
+    );
+    // A second terminal event of the SDK reaches the core, which ignores
+    // it (the FFI did not end this request itself).
+    drop(
+        engine
+            .handle(now(2), out.session, FfiEvent::HttpCompleted { request })
+            .unwrap(),
+    );
+    assert_eq!(
+        engine.with_hooks(|h| h.terminals.clone()),
+        [request, request]
+    );
+}
+
+// ------------------------------------------- legacy intercept answers
+
+#[cfg(feature = "legacy")]
+fn head(intercept: u64) -> Action {
+    Action::Intercept(rivqen_core::action::InterceptAnswer::Head {
+        intercept: rivqen_core::event::InterceptId(intercept),
+        status: 200,
+        fields: Vec::new(),
+    })
+}
+
+#[cfg(feature = "legacy")]
+fn end(intercept: u64) -> Action {
+    Action::Intercept(rivqen_core::action::InterceptAnswer::End {
+        intercept: rivqen_core::event::InterceptId(intercept),
+        complete: true,
+    })
+}
+
+#[cfg(feature = "legacy")]
+fn stream_of(actions: &[FfiAction]) -> crate::handle::Handle {
+    actions
+        .iter()
+        .find_map(|a| match a {
+            FfiAction::InterceptHead { stream, .. } => {
+                Some(crate::handle::Handle::from_raw(*stream))
+            }
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[test]
+#[cfg(feature = "legacy")]
+fn control_output_bound_counts_only_the_streams_that_the_reader_keeps() {
+    let engine = engine();
+    let out = open(&engine);
+    // More answers than the bound, each closed by the reader before the
+    // next one: the bound never refuses.
+    for intercept in 0..u64::try_from(limits::OUTPUT_STREAMS).unwrap() + 2 {
+        hooks(&engine, |h| {
+            h.inject = vec![head(intercept), end(intercept)];
+        });
+        let actions = engine
+            .handle(now(1), out.session, FfiEvent::WebViewReady)
+            .unwrap();
+        let stream = stream_of(&actions);
+        engine
+            .registry()
+            .with_table(|table| table.remove(stream))
+            .unwrap()
+            .unwrap();
+    }
+    assert_eq!(engine.take_log(64).unwrap().records, []);
+}
+
+#[test]
+#[cfg(feature = "legacy")]
+fn control_defect_fails_the_open_answer_of_an_earlier_call_and_shutdown_ends_it() {
+    let engine = engine();
+    let out = open(&engine);
+    hooks(&engine, |h| h.inject = vec![head(4)]);
+    let answer = engine
+        .handle(now(1), out.session, FfiEvent::WebViewReady)
+        .unwrap();
+    let stream = stream_of(&answer);
+    hooks(&engine, |h| h.inject = vec![odd_action()]);
+    let actions = engine
+        .handle(now(2), out.session, FfiEvent::WebViewReady)
+        .unwrap();
+    assert_eq!(
+        actions,
+        map::fail_closed(URL.to_owned(), FfiErrorCode::InternalError)
+    );
+    // The open answer of the earlier call fails; the reader still owns it.
+    assert_eq!(
+        engine.registry().with_stream(stream, |s| s.state()),
+        Ok(rivqen_stream::StreamState::Failed(
+            ErrorCode::TransportDisconnected
+        ))
+    );
+    assert_eq!(live_streams(&engine), 1);
+    // The entry still knows the stream: `shutdown` ends it.
+    engine.shutdown().unwrap();
+    assert_eq!(live_streams(&engine), 0);
 }
 
 // ---------------------------------------------------------- panics

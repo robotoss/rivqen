@@ -667,6 +667,18 @@ pub enum FfiEngineError {
         /// The method that failed.
         op: String,
     },
+    /// `on_partition_changed` could not keep the revoke of the old account
+    /// (H-184): the store table is closed or the engine has no store, so no
+    /// token carries the revoke (`STORAGE_UNAVAILABLE`). The sessions of
+    /// the partition stopped and their streams closed before this error.
+    /// Load the navigations of the partition normally, open the store
+    /// again, and call `on_partition_changed` again.
+    RevokeLost {
+        /// The catalog number of `STORAGE_UNAVAILABLE` (20).
+        number: u32,
+        /// The operation.
+        op: String,
+    },
 }
 
 impl fmt::Display for FfiEngineError {
@@ -675,7 +687,9 @@ impl fmt::Display for FfiEngineError {
             Self::ConfigInvalid {
                 number, op, detail, ..
             } => write!(f, "engine error {number} in {op}: {detail}"),
-            Self::InvalidArgument { number, op } | Self::EngineFailed { number, op, .. } => {
+            Self::InvalidArgument { number, op }
+            | Self::RevokeLost { number, op }
+            | Self::EngineFailed { number, op, .. } => {
                 write!(f, "engine error {number} in {op}")
             }
         }

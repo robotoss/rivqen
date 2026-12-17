@@ -418,24 +418,28 @@ swiftc -swift-version 6 -typecheck -import-objc-header crates/rivqen-ffi/include
 | `handle_cookie(now, session, cookie)` | The actions (legacy; an empty list without the feature `legacy`) |
 | `cancel(now, session)` | The actions; frees the entry of the session |
 | `reload(now, session, nonce, network_valid)` | `FfiSessionActions` with the next generation (H-177) |
-| `on_partition_changed(now, partition)` | Groups: first the id 0 with the revoke token, then one group per stopped session |
+| `on_partition_changed(now, partition)` | Groups: first the id 0 with the revoke token, then one group per stopped session; `RevokeLost` when no token carries the revoke (H-184) |
 | `on_memory_pressure(now, level)` | One group per stopped session |
-| `shutdown()` | Drops the core engine and closes every stream of the engine (H-176: not `close`) |
+| `shutdown()` | Drops the core engine and closes every stream of the engine (H-176: not `close`); later `on_partition_changed` calls give `RevokeLost` |
 | `stream_registry()` | The address of the registry as `u64` (`expose_provenance`) |
 | `take_log(max)` | At most 64 records and the count of dropped records |
 | `ffi_abi_version()`, `ffi_default_engine_config()` | Free functions |
 
-<Badge type="tip" text="FACT" /> Every exported method returns `Result` (probe fact of S2 §1). `FfiNow` is `{ mono_ms, wall_s }`. `FfiSession` is `{ id, generation }`; the id 0 names no session. Secrets go only as method arguments (H-181): `partition` and `vary_key` (32 bytes each), `nonce` (16 bytes), the cookie of `handle_cookie`. The engine wipes its copies of the key and the nonce.
+<Badge type="tip" text="FACT" /> Every exported method returns `Result` (probe fact of S2 §1). `FfiNow` is `{ mono_ms, wall_s }`. `FfiSession` is `{ id, generation }`; the id 0 names no session. Secrets go only as method arguments (H-181): `partition` and `vary_key` (32 bytes each), `nonce` (16 bytes), the cookie of `handle_cookie`. The engine wipes the argument buffers of the key and the nonce that it receives. The wipe is best effort (security review I-1): the buffers of UniFFI (the lowered `RustBuffer` and the copies of the generated code), the copies on the stack and the copies that the core keeps are not wiped.
+
+<Badge type="tip" text="FACT" /> `reload` (DL-274 (1), (2)): for an RQP session the old generation is a navigation that reads no more. Its input streams, its core timer and its waiting lookups go. A legacy refresh (CL-35) is the same session: it keeps its input streams, its open intercept answers, its core timer and a running lookup, and asks no new lookup. A `CacheLookupDone` of that lookup goes to the new generation. The engine reads the protocol of a session at `open` (DL-234 (f): RQP when the origin is in the RQP allowlist).
 
 ### 10.2 Rules for the SDK
 
 1. Pass `ffi_abi_version()` of your bindings to `new`. Another value gives `ConfigInvalid` with the number 19 and both versions (`library_abi`, `sdk_abi`).
 2. Call `cancel` for every navigation when it ends (R-9). The core `SessionHandle` has no public constructor, so the engine keeps its own table of at most 2048 entries, and only `cancel` frees an entry. A full table gives a normal load with no session and a `SessionLimit` record.
 3. Give the nonce from the system CSPRNG. A nonce that is not 16 bytes or is all zeros becomes no nonce: no delta, a full load, and a `BadNonce` record (DL-265). A partition or a `Vary` key that is not 32 bytes gives a normal load with no session and a `BadKey` record. A partition of `on_partition_changed` that is not 32 bytes gives `InvalidArgument`.
-4. For `SendHttpRequest`, write the body into `body_stream` with `rq_stream_write`, then send `HttpBodyAvailable`. On `PENDING`, stop the network read and send `HttpBodyAvailable`; the engine drains the stream. After the last write send `HttpCompleted`, or `HttpFailed`.
-5. For `CacheLookup`, call `FfiStore::lookup(token)`, then send `CacheLookupDone { token }`, also after a failed read. For `CommitCache`, call `FfiStore::commit(token)`.
-6. For `LoadDocument` and `InterceptHead`, read `stream` with `rq_stream_read` until `END` or `FAILED`, then close it with `rq_stream_close`. These streams stay after `cancel` until the reader closes them.
-7. After `EngineFailed`, load each open navigation normally and drop the engine. `take_log` still works and gives the `Panic` record.
+4. For `SendHttpRequest`, write the body into `body_stream` with `rq_stream_write`, then send `HttpBodyAvailable`. On `PENDING`, stop the network read and send `HttpBodyAvailable`; the engine drains the stream. After the last write send `HttpCompleted`, or `HttpFailed`: one terminal event per request. When the engine already gave the core `HttpFailed` for the request (the stream could not give its bytes), your terminal event stops in the engine (DL-274 (6)).
+5. Keep one timer per session. Arm it with the last `ScheduleTimer` and send `Tick` when it fires. The engine puts no head or progress deadline of its own on a request: the core deadlines decide (DL-234 (d), DL-274 (3)). The deadline of the engine only ends a discarding drain (DL-262).
+6. For `CacheLookup`, call `FfiStore::lookup(token)`, then send `CacheLookupDone { token }`, also after a failed read. For `CommitCache`, call `FfiStore::commit(token)`.
+7. For `LoadDocument` and `InterceptHead`, read `stream` with `rq_stream_read` until `END` or `FAILED`, then close it with `rq_stream_close`. These streams stay after `cancel` until the reader closes them. After `on_partition_changed`, the streams of the navigations of that partition give `FAILED` with `AUTH_PARTITION_CHANGED`; a stream that already gave `END` does not change (DL-273). Show nothing more of a failed stream.
+8. When `on_partition_changed` gives `RevokeLost` (H-184), the store table is closed or the engine has no store, so the revoke of the old account has no token. The sessions of the partition stopped and their streams closed before the error, but the groups are lost. Load the navigations of the partition normally. Open the store again. Call `on_partition_changed` again with the same partition, and commit the revoke token of its first group.
+9. After `EngineFailed`, load each open navigation normally and drop the engine. `take_log` still works and gives the `Panic` record.
 
 ### 10.3 The map
 
@@ -465,6 +469,12 @@ swiftc -swift-version 6 -typecheck -import-objc-header crates/rivqen-ffi/include
 | Log | 64 records and a dropped counter |
 | Tokens | 64; lookups and navigation commits use at most 60 (DL-269) |
 
+<Badge type="tip" text="FACT" /> A live legacy intercept stream holds `maxDocumentBytes` + `maxChunkBytes`, as a complete answer does (DL-274 (4)): a page that arrived before the intercept goes into the stream in one chunk.
+
+<Badge type="tip" text="FACT" /> The engine keeps the partition of each entry (DL-273). `on_partition_changed` first stops the sessions of the partition (the groups of the core), then fails every output stream of the entries of that partition with `AUTH_PARTITION_CHANGED`. An entry stays until `cancel`, so this covers a session that closed before the change. A stream of a cancelled navigation has no entry and does not change.
+
+<Badge type="tip" text="FACT" /> `RevokeLost { number: 20, op }` (`STORAGE_UNAVAILABLE`, H-184): no token carries the revoke of `on_partition_changed`. Causes: the store table is closed (`FfiStore::shutdown`), the engine has no store, or the engine is shut down (no core engine gives the revoke). The `CommitDropped` record stays. A full table is not a cause: the revoke takes a reserved entry (DL-269).
+
 <Badge type="tip" text="FACT" /> A refused stream (a full registry or a bound of the session) ends the session fail-closed with `MEMORY_BUDGET_EXCEEDED` and a `StreamRefused` record. A full token table sends the lookup to the network at once with a `LookupDropped` record. The 4 reserved token entries keep the revoke of `on_partition_changed` possible when 60 entries are in use.
 
 <Badge type="tip" text="FACT" /> One broken flag: the flag of the registry. A panic in a method or in a C export sets it. The method gives `EngineFailed { code: INTERNAL_ERROR, number: 18, op }`, and every later method except `take_log` gives the same; every export gives `PANIC`.
@@ -487,7 +497,7 @@ swiftc -swift-version 6 -typecheck -import-objc-header crates/rivqen-ffi/include
 
 <Badge type="tip" text="FACT" /> The redacted text forms hold no marker: Kotlin `toString`, templates and collections; Swift `description`, `debugDescription`, `String(reflecting:)` and interpolation. Swift `dump()` and `Mirror` show the stored fields: the SDK never dumps an FFI value (H-181).
 
-<Badge type="info" text="DESIGN" /> No host input makes the engine panic, and the library has no test hook (DL-272). The host suites match `FfiEngineError` exhaustively, so a renamed or removed variant breaks their build. The Rust layer covers the panic.
+<Badge type="info" text="DESIGN" /> No host input makes the engine panic, and the library has no test hook (DL-272). The host suites match `FfiEngineError` exhaustively, so a renamed or removed variant breaks their build. The variant `RevokeLost` (H-184, FX-07) needs its case in the host suites. The Rust layer covers the panic.
 
 <Badge type="warning" text="RESEARCH" /> Apple Foundation text forms, the `NSError` bridge of the errors, the XCFramework link and the key port thread on iOS move to S3 (H-182, DL-261).
 

@@ -2,13 +2,23 @@
 // SPDX-FileCopyrightText: The Rivqen Authors
 
 //! Request deadlines and the discard phase through the SDK interface.
-#![allow(unsafe_code, clippy::unwrap_used, clippy::arithmetic_side_effects)]
+//!
+//! The FFI puts no head or progress deadline on a request: the core
+//! deadlines (`ScheduleTimer`, `Tick`) decide (DL-234 (d), DL-274 (3)). The
+//! FFI deadline only ends a discarding drain (DL-262).
+#![allow(
+    unsafe_code,
+    clippy::unwrap_used,
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
 use rivqen_ffi::abi::{
     rq_stream_write,
     status::{CLOSED, OK},
 };
 use rivqen_ffi::control::{
-    FfiAction, FfiCredentials, FfiEngine, FfiEvent, FfiField, FfiNow, FfiOpenRequest,
+    FfiAction, FfiCredentials, FfiEngine, FfiErrorCode, FfiEvent, FfiField, FfiNow, FfiOpenRequest,
     FfiResponseHead, FfiSession, ffi_abi_version, ffi_default_engine_config,
 };
 #[cfg(not(miri))]
@@ -48,12 +58,11 @@ impl Request {
         let timeout = config.limits.timeout_first_byte_ms;
         config.rqp_allowlist = vec![ORIGIN.into()];
         let engine = FfiEngine::new(config, ffi_abi_version(), None).unwrap();
-        let url = format!("{ORIGIN}/catalog");
         let out = engine
             .open(
                 now(0),
                 FfiOpenRequest {
-                    url: url.clone(),
+                    url: format!("{ORIGIN}/catalog"),
                     anonymous: false,
                     network_valid: true,
                     platform_fields: vec![],
@@ -64,30 +73,52 @@ impl Request {
             )
             .unwrap();
         let (id, stream) = out.actions.iter().find_map(request_stream).unwrap();
-        let r = Self {
+        // The head deadline of the core (DL-234 (d)): the smaller of
+        // `timeoutConnect` + `timeoutFirstByte` and `timeoutTotal`; no FFI
+        // deadline before it.
+        let limits = ffi_default_engine_config().limits;
+        let head_deadline =
+            (limits.timeout_connect_ms + limits.timeout_first_byte_ms).min(limits.timeout_total_ms);
+        assert!(
+            out.actions
+                .iter()
+                .filter(|a| matches!(a, FfiAction::ScheduleTimer { .. }))
+                .all(|a| *a
+                    == FfiAction::ScheduleTimer {
+                        deadline_ms: head_deadline
+                    }),
+            "{out:?}"
+        );
+        Self {
             engine,
             session: out.session,
             id,
             stream,
             timeout,
-        };
+        }
+    }
+
+    /// A started request with its head at `ms`.
+    fn with_head(ms: u64) -> Self {
+        let r = Self::new();
+        drop(r.head(ms));
+        r
+    }
+
+    fn head(&self, ms: u64) -> Vec<FfiAction> {
         let head = FfiResponseHead {
-            request: id,
+            request: self.id,
             status: 200,
             fields: vec![FfiField {
                 name: "content-type".into(),
                 value: "text/html".into(),
             }],
-            final_url: url,
+            final_url: format!("{ORIGIN}/catalog"),
             redirected: false,
             fields_visible: true,
             credentials: FfiCredentials::Absent,
         };
-        let actions = r.send(0, FfiEvent::HttpResponseHead { head });
-        assert!(actions.contains(&FfiAction::ScheduleTimer {
-            deadline_ms: timeout
-        }));
-        r
+        self.send(ms, FfiEvent::HttpResponseHead { head })
     }
 
     fn send(&self, ms: u64, event: FfiEvent) -> Vec<FfiAction> {
@@ -113,34 +144,115 @@ impl Request {
     fn body(&self, ms: u64) -> Vec<FfiAction> {
         self.send(ms, FfiEvent::HttpBodyAvailable { request: self.id })
     }
+    fn completed(&self, ms: u64) -> Vec<FfiAction> {
+        self.send(ms, FfiEvent::HttpCompleted { request: self.id })
+    }
+}
+
+const PAGE: &[u8] = b"<html><head><title>t</title></head><body>hello</body></html>";
+
+/// The end of a plain HTML answer (no RQP manifest): a normal load of the
+/// page with no error, as for a fast answer.
+fn plain_end(actions: &[FfiAction]) -> bool {
+    matches!(
+        actions,
+        [
+            FfiAction::LoadNormally { .. },
+            FfiAction::Result {
+                outcome: rivqen_ffi::control::FfiOutcome::Fallback { code: None },
+                error: None,
+                ..
+            },
+            FfiAction::SessionClosed
+        ]
+    )
+}
+
+fn error_of(actions: &[FfiAction]) -> Option<FfiErrorCode> {
+    actions.iter().find_map(|a| match a {
+        FfiAction::Result { error, .. } => *error,
+        _ => None,
+    })
 }
 
 #[test]
-fn ffi_stream_progress_requires_a_byte_and_rearms_after_early_tick() {
+fn ffi_stream_rqp_answer_at_12_s_with_defaults_succeeds() {
+    // `timeoutFirstByte` is 10 s, the core head deadline is 15 s.
     let r = Request::new();
-    assert_eq!(r.write(b"x"), (OK, 1));
-    assert_eq!(r.body(10), []);
-    assert_eq!(r.body(20), []);
+    assert!(r.timeout < 12_000);
+    let head = r.head(12_000);
+    assert_eq!(error_of(&head), None, "{head:?}");
+    assert_eq!(r.write(PAGE), (OK, PAGE.len()));
+    assert_eq!(r.body(12_100), []);
+    let end = r.completed(12_200);
+    assert!(plain_end(&end), "{end:?}");
+}
+
+#[test]
+fn ffi_stream_stall_between_chunks_below_timeout_total_is_no_failure() {
+    let r = Request::with_head(1_000);
+    assert_eq!(r.write(&PAGE[..10]), (OK, 10));
+    assert_eq!(r.body(1_000), []);
+    // A stall of 19 s (longer than `timeoutFirstByte`), inside the 30 s of
+    // `timeoutTotal`: the SDK timer of the FFI never fires a failure.
+    let total = ffi_default_engine_config().limits.timeout_total_ms;
     assert_eq!(
-        r.tick(r.timeout),
-        [FfiAction::ScheduleTimer {
-            deadline_ms: r.timeout + 10
-        }]
+        r.tick(r.timeout + 1_000),
+        [FfiAction::ScheduleTimer { deadline_ms: total }]
     );
-    let actions = r.tick(r.timeout + 10);
-    assert!(
-        actions
-            .iter()
-            .any(|a| matches!(a, FfiAction::LoadNormally { .. }))
+    assert_eq!(r.write(&PAGE[10..]), (OK, PAGE.len() - 10));
+    assert_eq!(r.body(20_000), []);
+    let end = r.completed(20_000);
+    assert!(plain_end(&end), "{end:?}");
+}
+
+#[test]
+fn ffi_stream_core_head_deadline_gives_timeout_first_byte() {
+    let r = Request::new();
+    let limits = ffi_default_engine_config().limits;
+    let at =
+        (limits.timeout_connect_ms + limits.timeout_first_byte_ms).min(limits.timeout_total_ms);
+    assert_eq!(
+        r.tick(at - 1),
+        [FfiAction::ScheduleTimer { deadline_ms: at }]
     );
+    let actions = r.tick(at);
+    assert_eq!(
+        error_of(&actions),
+        Some(FfiErrorCode::TimeoutFirstByte),
+        "{actions:?}"
+    );
+    assert!(actions.contains(&FfiAction::SessionClosed));
+    // The input stream of the failed request drains, then ends.
+    assert_eq!(r.write(b"x"), (OK, 1));
+    assert_eq!(r.tick(at + r.timeout), []);
     assert_eq!(r.write(b"x"), (CLOSED, 0));
-    assert_eq!(r.tick(r.timeout + 11), []);
+}
+
+#[test]
+fn ffi_stream_core_total_deadline_gives_timeout_total() {
+    let r = Request::with_head(1_000);
+    let total = ffi_default_engine_config().limits.timeout_total_ms;
+    assert_eq!(r.write(&PAGE[..10]), (OK, 10));
+    assert_eq!(r.body(2_000), []);
+    // An early wakeup of the SDK timer arms the core deadline again.
+    assert_eq!(
+        r.tick(15_000),
+        [FfiAction::ScheduleTimer { deadline_ms: total }]
+    );
+    let actions = r.tick(total);
+    assert_eq!(
+        error_of(&actions),
+        Some(FfiErrorCode::TimeoutTotal),
+        "{actions:?}"
+    );
+    assert!(actions.contains(&FfiAction::SessionClosed));
 }
 
 #[test]
 #[cfg(not(miri))] // The default body limit exceeds five MiB.
 fn ffi_stream_core_refusal_drains_without_storage_until_deadline() {
-    let r = Request::new();
+    let r = Request::with_head(0);
     let limits = ffi_default_engine_config().limits;
     let bound = usize::try_from(limits.prefix_buffer_bytes + limits.max_chunk_bytes).unwrap();
     let bytes = vec![b'a'; bound];
@@ -172,6 +284,7 @@ fn ffi_stream_core_refusal_drains_without_storage_until_deadline() {
 #[cfg(all(feature = "legacy", not(miri)))]
 fn legacy_request(
     name: &str,
+    max_document_bytes: Option<u64>,
 ) -> (
     Request,
     Arc<rivqen_ffi::store::FfiStore>,
@@ -199,6 +312,9 @@ fn legacy_request(
     let mut config = ffi_default_engine_config();
     config.legacy_origins = vec![ORIGIN.into()];
     config.legacy_presentation = FfiPresentation::Standard;
+    if let Some(max) = max_document_bytes {
+        config.limits.max_document_bytes = max;
+    }
     let timeout = config.limits.timeout_first_byte_ms;
     let engine = FfiEngine::new(config, ffi_abi_version(), Some(store.clone())).unwrap();
     let url = format!("{ORIGIN}/catalog");
@@ -273,9 +389,9 @@ fn legacy_request(
 
 #[test]
 #[cfg(all(feature = "legacy", not(miri)))]
-fn ffi_stream_stalled_legacy_intercept_fails_and_loads_normally() {
+fn ffi_stream_stalled_legacy_intercept_fails_at_the_core_deadline() {
     use rivqen_ffi::abi::{rq_stream_available, status::FAILED};
-    let (r, store, dir, url) = legacy_request("stall");
+    let (r, store, dir, url) = legacy_request("stall", None);
     assert_eq!(r.write(b"<html>"), (OK, 6));
     drop(r.body(2));
     drop(r.send(2, FfiEvent::WebViewReady));
@@ -287,13 +403,24 @@ fn ffi_stream_stalled_legacy_intercept_fails_and_loads_normally() {
             _ => None,
         })
         .unwrap();
-    let actions = r.tick(r.timeout + 2);
+    // The legacy core arms its own deadline; the FFI adds none.
+    let at = answer
+        .iter()
+        .find_map(|a| match a {
+            FfiAction::ScheduleTimer { deadline_ms } => Some(*deadline_ms),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        r.tick(at - 1),
+        [FfiAction::ScheduleTimer { deadline_ms: at }]
+    );
+    let actions = r.tick(at);
     assert!(actions.contains(&FfiAction::InterceptEnd {
         intercept: 9,
         complete: false
     }));
     assert!(actions.contains(&FfiAction::LoadNormally { url }));
-    assert_eq!(r.write(b"x"), (CLOSED, 0));
     let mut n = 0;
     // SAFETY: the registry is live and n is a disjoint local.
     let status = unsafe { rq_stream_available(r.engine.registry(), output, &raw mut n) };
@@ -306,7 +433,7 @@ fn ffi_stream_stalled_legacy_intercept_fails_and_loads_normally() {
 #[test]
 #[cfg(all(feature = "legacy", not(miri)))]
 fn ffi_stream_complete_intercept_transfers_the_allocation() {
-    let (r, store, dir, _) = legacy_request("complete");
+    let (r, store, dir, _) = legacy_request("complete", None);
     let body = b"<html><head><title>t</title></head><body>hello</body></html>";
     assert_eq!(r.write(body), (OK, body.len()));
     drop(r.send(2, FfiEvent::HttpCompleted { request: r.id }));
@@ -340,29 +467,171 @@ fn ffi_stream_complete_intercept_transfers_the_allocation() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Reads `stream` to its end with `rq_stream_read`: the bytes and the last
+/// status.
+#[cfg(all(feature = "legacy", not(miri)))]
+fn read_all(engine: &FfiEngine, stream: u64) -> (Vec<u8>, i32) {
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let mut n = 0;
+        // SAFETY: the registry is live; buf and n are disjoint locals.
+        let status = unsafe {
+            rivqen_ffi::abi::rq_stream_read(
+                engine.registry(),
+                stream,
+                buf.as_mut_ptr(),
+                buf.len(),
+                &raw mut n,
+            )
+        };
+        if status != OK {
+            return (out, status);
+        }
+        out.extend_from_slice(buf.get(..n).unwrap());
+    }
+}
+
+/// Writes `bytes` into the input stream of `r` in pieces that fit it, with
+/// `HttpBodyAvailable` after each piece, as the SDK does on `PENDING`.
+#[cfg(all(feature = "legacy", not(miri)))]
+fn write_all(r: &Request, ms: u64, bytes: &[u8]) {
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let (status, n) = r.write(rest);
+        assert!(
+            status == OK || status == rivqen_ffi::abi::status::PENDING,
+            "{status}"
+        );
+        rest = rest.get(n..).unwrap();
+        let actions = r.body(ms);
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, FfiAction::LoadNormally { .. })),
+            "{actions:?}"
+        );
+    }
+}
+
 #[test]
 #[cfg(all(feature = "legacy", not(miri)))]
-fn ffi_stream_slow_intercept_never_exceeds_prefix_plus_chunk() {
-    let (r, store, dir, url) = legacy_request("slow");
+fn ffi_stream_live_intercept_holds_a_1_mib_page_that_arrived_before_it() {
+    use rivqen_ffi::abi::status::END;
+    let (r, store, dir, _) = legacy_request("mib", None);
+    // 1 MiB is above `prefixBufferBytes` + `maxChunkBytes` (576 KiB) and
+    // below `maxDocumentBytes` (5 MiB): the live stream holds it (DL-274 (4)).
     let limits = ffi_default_engine_config().limits;
-    let bound = usize::try_from(limits.prefix_buffer_bytes + limits.max_chunk_bytes).unwrap();
-    let prefix = vec![b'a'; bound];
-    assert_eq!(r.write(&prefix), (OK, bound));
-    drop(r.body(2));
+    let page = vec![b'a'; 1024 * 1024];
+    assert!(page.len() as u64 > limits.prefix_buffer_bytes + limits.max_chunk_bytes);
+    write_all(&r, 2, &page);
     drop(r.send(2, FfiEvent::WebViewReady));
     let answer = r.send(2, FfiEvent::Intercept { intercept: 9 });
-    let handle = answer
+    let stream = answer
         .iter()
         .find_map(|a| match a {
-            FfiAction::InterceptHead { stream, .. } => Some(Handle::from_raw(*stream)),
+            FfiAction::InterceptHead { stream, .. } => Some(*stream),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{answer:?}"));
+    assert!(
+        !answer.iter().any(|a| matches!(
+            a,
+            FfiAction::LoadNormally { .. } | FfiAction::InterceptEnd { .. }
+        )),
+        "{answer:?}"
+    );
+    let end = r.completed(3);
+    assert!(
+        end.contains(&FfiAction::InterceptEnd {
+            intercept: 9,
+            complete: true
+        }),
+        "{end:?}"
+    );
+    let (bytes, status) = read_all(&r.engine, stream);
+    assert_eq!(status, END);
+    assert_eq!(bytes, page);
+    r.engine.shutdown().unwrap();
+    store.shutdown().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[cfg(all(feature = "legacy", not(miri)))]
+fn ffi_stream_complete_intercept_of_exactly_max_document_bytes_is_delivered() {
+    use rivqen_ffi::abi::status::END;
+    const MIB: u64 = 1024 * 1024;
+    let (r, store, dir, _) = legacy_request("exact", Some(MIB));
+    let page = vec![b'a'; usize::try_from(MIB).unwrap()];
+    write_all(&r, 2, &page);
+    drop(r.completed(2));
+    drop(r.send(2, FfiEvent::WebViewReady));
+    let answer = r.send(2, FfiEvent::Intercept { intercept: 9 });
+    let [
+        FfiAction::InterceptHead { stream, .. },
+        FfiAction::InterceptEnd {
+            intercept: 9,
+            complete: true,
+        },
+    ] = answer.as_slice()
+    else {
+        panic!("{answer:?}");
+    };
+    assert_eq!(read_all(&r.engine, *stream), (page, END));
+    r.engine.shutdown().unwrap();
+    store.shutdown().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[cfg(all(feature = "legacy", not(miri)))]
+fn ffi_stream_cut_legacy_intercept_drains_the_rest_until_the_deadline() {
+    use rivqen_ffi::abi::status::FAILED;
+    const MIB: u64 = 1024 * 1024;
+    let (r, store, dir, url) = legacy_request("cut", Some(MIB));
+    drop(r.send(2, FfiEvent::WebViewReady));
+    assert_eq!(r.write(b"<html>"), (OK, 6));
+    drop(r.body(2));
+    let answer = r.send(2, FfiEvent::Intercept { intercept: 9 });
+    let output = answer
+        .iter()
+        .find_map(|a| match a {
+            FfiAction::InterceptHead { stream, .. } => Some(*stream),
             _ => None,
         })
         .unwrap();
-    assert_eq!(r.engine.registry().copied_bytes(handle), Ok(bound as u64));
-    assert_eq!(r.write(b"x"), (OK, 1));
-    let actions = r.body(3);
-    assert!(actions.contains(&FfiAction::LoadNormally { url }));
-    assert_eq!(r.engine.registry().copied_bytes(handle), Ok(bound as u64));
+    // The body passes `maxDocumentBytes`: the core cuts the answer and
+    // loads the page normally, with no close of the session.
+    let chunk = vec![b'a'; 64 * 1024];
+    let cut = (0..32)
+        .find_map(|_| {
+            assert_eq!(r.write(&chunk), (OK, chunk.len()));
+            let actions = r.body(3);
+            actions
+                .contains(&FfiAction::InterceptEnd {
+                    intercept: 9,
+                    complete: false,
+                })
+                .then_some(actions)
+        })
+        .unwrap();
+    assert!(cut.contains(&FfiAction::LoadNormally { url }), "{cut:?}");
+    assert!(!cut.contains(&FfiAction::SessionClosed), "{cut:?}");
+    let mut n = 0;
+    // SAFETY: the registry is live and n is a disjoint local.
+    let status =
+        unsafe { rivqen_ffi::abi::rq_stream_available(r.engine.registry(), output, &raw mut n) };
+    assert_eq!(status, FAILED);
+    // The core reads no more: the rest of the body is discarded, and the
+    // drain ends at its deadline.
+    let input = Handle::from_raw(r.stream);
+    let copied = r.engine.registry().copied_bytes(input).unwrap();
+    assert_eq!(r.write(&chunk), (OK, chunk.len()));
+    assert_eq!(r.body(4), []);
+    assert_eq!(r.engine.registry().copied_bytes(input).unwrap(), copied);
+    drop(r.tick(3 + r.timeout));
+    assert_eq!(r.write(b"x"), (CLOSED, 0));
     r.engine.shutdown().unwrap();
     store.shutdown().unwrap();
     std::fs::remove_dir_all(dir).unwrap();

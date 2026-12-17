@@ -1672,3 +1672,70 @@ impl std::fmt::Debug for FfiEngine {
         out.finish_non_exhaustive()
     }
 }
+
+/// The bound of the requests that the FFI ended itself (DL-274 (6)): it
+/// needs more ended requests in one entry than a core flow gives, so it
+/// sets them on the entry and checks the events of the SDK.
+#[cfg(test)]
+mod ended_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use crate::control::types::FfiHttpFailureKind;
+
+    #[test]
+    fn control_ended_bound_keeps_the_16_newest_requests() {
+        let mut config = map::default_config();
+        config.rqp_allowlist = vec!["https://shop.example.com".to_owned()];
+        let engine = FfiEngine::new(config, RQ_ABI_VERSION, None).unwrap();
+        let out = engine
+            .open(
+                FfiNow {
+                    mono_ms: 0,
+                    wall_s: 1_800_000_000,
+                },
+                FfiOpenRequest {
+                    url: "https://shop.example.com/catalog".to_owned(),
+                    anonymous: false,
+                    network_valid: true,
+                    platform_fields: Vec::new(),
+                },
+                vec![7; 32],
+                vec![1; 32],
+                Some(vec![9; 16]),
+            )
+            .unwrap();
+        // The FFI failed 17 requests (100 is the oldest) and the SDK sent
+        // none of their terminal events yet.
+        let first = 100;
+        let count = u64::try_from(ENDED).unwrap() + 1;
+        {
+            let mut state = engine.lock();
+            let entry = state
+                .inner
+                .as_mut()
+                .and_then(|inner| inner.sessions.get_mut(&out.session.id))
+                .unwrap();
+            for request in first..first + count {
+                entry.end(request);
+            }
+            assert_eq!(entry.ended.len(), ENDED);
+        }
+        let failed = |request| FfiEvent::HttpFailed {
+            request,
+            kind: FfiHttpFailureKind::Read,
+        };
+        let now = FfiNow {
+            mono_ms: 1,
+            wall_s: 1_800_000_000,
+        };
+        // The 16th newest request is kept: its terminal event stops in the
+        // FFI.
+        drop(engine.handle(now, out.session, failed(first + 1)).unwrap());
+        assert_eq!(engine.with_hooks(|h| h.terminals.clone()), []);
+        // The oldest of the 17 was dropped: its terminal event reaches the
+        // core.
+        drop(engine.handle(now, out.session, failed(first)).unwrap());
+        assert_eq!(engine.with_hooks(|h| h.terminals.clone()), [first]);
+    }
+}

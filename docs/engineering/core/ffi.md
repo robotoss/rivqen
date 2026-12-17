@@ -254,7 +254,7 @@ Run these commands from the repository root:
 
 ### 8.1 The registry
 
-<Badge type="tip" text="FACT" /> Module `rivqen_ffi::abi`. `StreamRegistry` holds one `HandleTable<DocumentStream>` behind one `Mutex`. Rust code makes it and owns it; in S2 the engine object holds it (DL-243). The producer side of the core calls `finish` and `fail` in Rust: the core decides when a document is complete (DL-249).
+<Badge type="tip" text="FACT" /> Module `rivqen_ffi::abi`. `StreamRegistry` holds one `HandleTable<DocumentStream>` behind one `Mutex`. The engine and each `FfiStreamChannel` share ownership through `Arc` (H-183). The producer side of the core calls `finish` and `fail` in Rust: the core decides when a document is complete (DL-249).
 
 | Name in the code | What it does |
 |---|---|
@@ -286,7 +286,7 @@ Run these commands from the repository root:
 Pointer contracts. They are the `# Safety` sections of the Rust exports and the `Safety:` lines of the header (review L-5). A call that breaks one is undefined behavior:
 
 - `registry` is NULL or points to a live registry that Rust code made, for the whole call.
-- `buf` is NULL or valid for writes (`read`) of `cap` bytes or reads (`write`) of `len` bytes of input data. A read accepts fresh storage (H-174). Use only the first `out_len` bytes after `OK`.
+- `buf` is NULL or valid for writes (`read`) of `cap` bytes or reads (`write`) of `len` initialized bytes. A read accepts fresh storage (H-174). Use only the first `out_len` bytes after `OK`.
 - `buf` does not point into memory that the library owns.
 - `out_len` and `out_taken` are NULL or valid for one aligned `size_t` write. They do not overlap `buf`.
 - No other thread uses `buf`, `out_len` or `out_taken` during the call (`write` lets other threads read `buf`).
@@ -321,7 +321,7 @@ Pointer contracts. They are the `# Safety` sections of the Rust exports and the 
 5. **The lock.** One `Mutex` of the registry serializes every call. Under the lock the code calls only this crate, `rivqen-stream` and the standard library. The copy between the stream and the foreign buffer runs under the lock: it is a plain memory copy in this process, not a call out of the crate, so DL-243 allows it.
 6. **Fail closed.** A panic in an export sets the broken flag of the registry. A panic under the lock also poisons the lock. Both make every later call give `PANIC`; the lock is never taken over (DL-243, DL-244). A payload whose own `Drop` panics is leaked, so no panic leaves the export.
 7. **`available` never gives `END`.** At the end it gives `OK` with 0. So a failure before the read that sees the end still reaches the reader (DL-249).
-8. **Handles.** A handle of another registry names a stream of this registry when the values are equal (DL-250). The S2 binding keeps an engine and its handles in one object.
+8. **Handles.** A handle of another registry names a stream of this registry when the values are equal (DL-250). Keep each handle with the channel of the engine that supplied it.
 
 <Badge type="info" text="DESIGN" /> A test hook makes a call panic at two points of each export (before the lock, under the lock). The hook is a field of each registry and exists only under `cfg(test)`, so no release build has it and the parallel tests of one binary do not touch each other's registry.
 
@@ -335,10 +335,10 @@ Pointer contracts. They are the `# Safety` sections of the Rust exports and the 
 
 #### Platform calls
 
-<Badge type="tip" text="FACT" /> The header defines `RQ_ABI_VERSION_BASE` (1) and `RQ_ABI_LEGACY_BIT` (0x80000000). Keep the engine alive through each call. Use only its own registry address and handles.
+<Badge type="tip" text="FACT" /> The header defines `RQ_ABI_VERSION_BASE` (1) and `RQ_ABI_LEGACY_BIT` (0x80000000). Call `FfiEngine::stream_channel()` to get an `abi::FfiStreamChannel` (H-183). Its `address()` gives the registry address as a `u64`. Keep the channel alive through every call that uses the address. Do not explicitly destroy it during a call. Shutdown or release of the engine closes all handles, including detached documents. A reader that still holds the channel gets `CLOSED` on its next call.
 
-- With feature `jni`, the static methods of `dev.rivqen.NativeStream` map to `Java_dev_rivqen_NativeStream_*`. Pass two Java longs (registry and handle) to `available` and `close`. For `readDirect`, `writeDirect`, `readArray` and `writeArray`, append a direct `ByteBuffer` or a `byte[]`, then two ints (absolute offset and length). Give exclusive access for the call. Offsets start at the buffer base. Use a writable destination. The JVM can copy array elements. The result is a long with the signed C status in the high word and the out value in the low word. Only `close` gives the status as an int.
-- The Swift type `RivqenStream(engine:registryAddress:handle:)` holds the engine. Its `read(into:)`, `write(_:)` and `available()` give a `Reply` with the status and out value. Its `close()` gives the status. Import `rivqen_stream.h` in the bridging header.
+- With feature `jni`, the static methods of `dev.rivqen.NativeStream` map to `Java_dev_rivqen_NativeStream_*`. Pass two Java longs (registry and handle) to `available` and `close`. For `readDirect`, `writeDirect`, `readArray` and `writeArray`, append a direct `ByteBuffer` or a `byte[]`, then two ints (absolute offset and length). Give exclusive access for the call. Offsets start at the buffer base. Use a writable destination. The Kotlin wrapper holds the channel and calls `Reference.reachabilityFence` after each native call. For arrays, JNI validates the entire range and uses `GetByteArrayRegion` or `SetByteArrayRegion` for at most one chunk inside that range. Retry the unwritten suffix of a partial write. Direct buffers avoid the temporary copy. The result is a long with the signed C status in the high word and the out value in the low word. Only `close` gives the status as an int.
+- The Swift initializer `RivqenStream(engine:channel:handle:)` rejects a channel from another engine. The stream retains the channel and uses `withExtendedLifetime` during each call. Its `read(into:)`, `write(_:)` and `available()` give a `Reply` with the status and out value. Its `close()` gives the status. Import `rivqen_stream.h` in the bridging header.
 
 ### 8.5 Tests
 
@@ -385,8 +385,7 @@ rustc --edition 2024 --cfg 'feature="jni"' --crate-type cdylib \
   -o target/debug/libffi_jni_host.so
 RQ_JNI_FIXTURE="$PWD/target/debug/libffi_jni_host.so" \
   cargo test -p rivqen-ffi --features jni --test ffi_jni_host -- --ignored
-swiftc -swift-version 6 -typecheck -import-objc-header crates/rivqen-ffi/include/rivqen_stream.h \
-  crates/rivqen-ffi/bindings/swift/RivqenStream.swift
+FFI_HOST_ONLY=swift sh tools/ffi-host/run.sh
 ```
 
 ## 9. The store
@@ -398,7 +397,7 @@ swiftc -swift-version 6 -typecheck -import-objc-header crates/rivqen-ffi/include
 3. Call `commit(token)`. Both `FfiCommitOutcome.Applied` and `Refused` consume the token.
 4. Call `shutdown()` to invalidate all tokens and close the driver.
 
-<Badge type="tip" text="FACT" /> `FfiStoreError.Busy` consumes nothing. Retry after the active call. `Failed` gives the catalog `number`, operation `op` and `token_kept`. Retry a failed revoke or all-site clear with the same token if `token_kept` is true. The driver controls the order of key deletion and metadata changes (ADR-011 §4).
+<Badge type="tip" text="FACT" /> `FfiStoreError.Busy` consumes nothing. Retry after the active call. `Failed` gives the catalog `number`, operation `op` and `token_kept`. Every driver failure on a revoke or all-site clear keeps the token, including errors before or after key deletion (DL-274). Retry with the same token when `token_kept` is true. Dropping the store invalidates all tokens, even if the engine still holds the table. The driver controls the order of key deletion and metadata changes (ADR-011 §4).
 
 <Badge type="tip" text="FACT" /> Implement `FfiKeyProvider` without calls to Rivqen. For `data_key(name)`, get or create a persistent 32-byte key. Names are `public` and `p-` with 64 lowercase hex digits. For `random(len)`, give exactly the requested number of system random bytes (maximum 256). All-zero keys and all-zero random buffers of at least eight bytes fail. For `delete_key(name)`, confirm absence with true. Return `FfiKeyError.Unavailable` on failure. A JVM `Error` can give false for deletion or cause a Rust decode panic for bytes (T-01 probe). A caught panic gives `INTERNAL_ERROR` and closes both the driver and the table.
 
@@ -421,7 +420,7 @@ swiftc -swift-version 6 -typecheck -import-objc-header crates/rivqen-ffi/include
 | `on_partition_changed(now, partition)` | Groups: first the id 0 with the revoke token, then one group per stopped session; `RevokeLost` when no token carries the revoke (H-184) |
 | `on_memory_pressure(now, level)` | One group per stopped session |
 | `shutdown()` | Drops the core engine and closes every stream of the engine (H-176: not `close`); later `on_partition_changed` calls give `RevokeLost` |
-| `stream_registry()` | The address of the registry as `u64` (`expose_provenance`) |
+| `stream_channel()` | A shared `FfiStreamChannel` whose `address()` supplies the registry pointer (§8.4, H-183) |
 | `take_log(max)` | At most 64 records and the count of dropped records |
 | `ffi_abi_version()`, `ffi_default_engine_config()` | Free functions |
 
@@ -493,7 +492,7 @@ swiftc -swift-version 6 -typecheck -import-objc-header crates/rivqen-ffi/include
 
 ### 10.6 The bindings and the host suites
 
-<Badge type="tip" text="FACT" /> `tools/ffi-bindgen` (own workspace) builds `librivqen_ffi` as a `cdylib` for the host (`cargo rustc --crate-type cdylib`, no change of the crate manifest) and writes the Kotlin and Swift bindings with `uniffi_bindgen` 0.32.2 in library mode. The bindings are build output (DL-247, H-178). `tools/ffi-host` has the lifecycle suites in Kotlin (host JVM, JNA 5.19.1) and Swift (Swift 6 for Linux). They have the cases of the Rust layer (§10.5), the H-181 marker scan, and the byte channel through `dev.rivqen.NativeStream` and `RivqenStream.swift` (§8.4). Measured on 2026-12-16 on Linux aarch64: 58 cases pass on the `default` (`jni`) and `legacy` (`legacy,jni`) builds.
+<Badge type="tip" text="FACT" /> `tools/ffi-bindgen` (own workspace) builds `librivqen_ffi` as a `cdylib` for the host (`cargo rustc --crate-type cdylib`, no change of the crate manifest) and writes the Kotlin and Swift bindings with `uniffi_bindgen` 0.32.2 in library mode. The bindings are build output (DL-247, H-178). `tools/ffi-host` has the lifecycle suites in Kotlin (host JVM, JNA 5.19.1) and Swift (Swift 6 for Linux). They have the cases of the Rust layer (§10.5), the H-181 marker scan, and the byte channel through `dev.rivqen.NativeStream` and `RivqenStream.swift` (§8.4). Both suites release the engine between two reads of one stream. They check that a partition change gives `RevokeLost` after store shutdown and succeeds without a store (H-184). Measured on 2026-12-17 on Linux aarch64, 62 cases pass on the `default` (`jni`) and `legacy` (`legacy,jni`) builds.
 
 <Badge type="tip" text="FACT" /> The redacted text forms hold no marker: Kotlin `toString`, templates and collections; Swift `description`, `debugDescription`, `String(reflecting:)` and interpolation. Swift `dump()` and `Mirror` show the stored fields: the SDK never dumps an FFI value (H-181).
 

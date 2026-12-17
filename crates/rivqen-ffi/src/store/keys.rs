@@ -67,9 +67,6 @@ fn name(partition: Partition) -> String {
 
 pub(super) struct Keys {
     pub provider: Box<dyn FfiKeyProvider>,
-    // FileStore can report a later metadata error in place of a deletion
-    // error. Keep this fact independently until the commit returns.
-    pub delete_failed: bool,
 }
 
 fn unavailable(op: &'static str) -> StoreError {
@@ -93,7 +90,6 @@ impl KeyProvider for Keys {
         if let Ok(true) = self.provider.delete_key(name(p)) {
             Ok(())
         } else {
-            self.delete_failed = true;
             Err(unavailable("delete_key"))
         }
     }
@@ -134,7 +130,6 @@ mod tests {
     fn keys(bytes: Vec<u8>) -> Keys {
         Keys {
             provider: Box::new(Bytes(bytes)),
-            delete_failed: false,
         }
     }
 

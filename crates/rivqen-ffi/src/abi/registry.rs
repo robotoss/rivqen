@@ -151,6 +151,15 @@ impl StreamRegistry {
         self.broken.load(Ordering::Acquire) || self.table.is_poisoned()
     }
 
+    /// Permanently retire all handles, including detached documents.
+    pub(crate) fn close_all(&self) {
+        // A poisoned table already rejects every call with PANIC. Never
+        // take over its lock. Otherwise zero capacity prevents handle reuse.
+        if let Ok(mut table) = self.table.lock() {
+            *table = HandleTable::new(0);
+        }
+    }
+
     /// Closes the registry for ever (the panic guard of the exports).
     pub(crate) fn mark_broken(&self) {
         self.broken.store(true, Ordering::Release);

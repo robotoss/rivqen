@@ -448,14 +448,14 @@ fn ffi_control_shutdown_closes_every_stream_and_later_calls_load_normally() {
             .unwrap(),
         []
     );
-    assert!(engine.stream_registry().is_ok());
+    assert!(engine.stream_channel().is_ok());
     assert!(!engine.registry().is_broken());
 }
 
 #[test]
-fn ffi_control_stream_registry_is_the_address_of_the_registry() {
+fn ffi_control_stream_channel_is_the_address_of_the_registry() {
     let engine = engine();
-    let address = engine.stream_registry().unwrap();
+    let address = engine.stream_channel().unwrap().address().unwrap();
     assert_eq!(
         address,
         u64::try_from(ptr::from_ref(engine.registry()).addr()).unwrap()
@@ -472,7 +472,10 @@ fn ffi_control_two_engines_keep_their_own_sessions() {
     // detected (ADR-019 §2 (a)); each engine still keeps its own state.
     let in_b = open(&b);
     assert_eq!(in_a.session, in_b.session);
-    assert_ne!(a.stream_registry().unwrap(), b.stream_registry().unwrap());
+    assert_ne!(
+        a.stream_channel().unwrap().address().unwrap(),
+        b.stream_channel().unwrap().address().unwrap()
+    );
     let cancelled = a.cancel(now(1), in_a.session).unwrap();
     assert_eq!(cancelled.last(), Some(&FfiAction::SessionClosed));
     assert_eq!(a.session_count(), 0);

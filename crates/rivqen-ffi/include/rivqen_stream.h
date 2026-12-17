@@ -98,7 +98,7 @@ int32_t rq_stream_read(const RqStreamRegistry *registry, uint64_t handle, uint8_
  * RQ_STREAM_INVALID_ARGUMENT for a NULL buf or out_taken, len == 0 or len > PTRDIFF_MAX; the
  * stream then does not change.
  * Safety: registry is NULL or points to a live registry that Rust code made, for the whole call.
- * Safety: buf is NULL or valid for reads of len bytes that contain input data.
+ * Safety: buf is NULL or valid for reads of len initialized bytes.
  * Safety: buf does not point into memory that the library owns.
  * Safety: out_taken is NULL or valid for one aligned size_t write.
  * Safety: buf and out_taken do not overlap.

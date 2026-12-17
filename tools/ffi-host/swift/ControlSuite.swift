@@ -15,6 +15,7 @@ func describe(_ e: FfiEngineError) -> String {
     switch e {
     case let .ConfigInvalid(number, op, _, libraryAbi, sdkAbi): "config \(number) \(op) \(libraryAbi) \(sdkAbi)"
     case let .InvalidArgument(number, op): "argument \(number) \(op)"
+    case let .RevokeLost(number, op): "revoke lost \(number) \(op)"
     case let .EngineFailed(code, number, op): "failed \(code) \(number) \(op)"
     }
 }
@@ -102,6 +103,20 @@ func controlCases() -> [Case] { [
                FfiSessionActions(session: out.session, actions: []), "reload")
         try eq(try e.onMemoryPressure(now: now(1), level: .critical), [], "pressure")
         try eq(try e.takeLog(max: 64).records, [], "log")
+    },
+    Case(name: "partition_change_after_store_shutdown", build: .default) {
+        try withStore { f in
+            try f.store.shutdown()
+            do {
+                _ = try f.engine.onPartitionChanged(now: now(1), partition: bytes(32, 7))
+                throw CheckFailed(description: "missing revoke was not reported")
+            } catch let err as FfiEngineError {
+                try eq(describe(err), "revoke lost 20 on_partition_changed", "RevokeLost")
+            }
+        }
+        let e = try engine()
+        let groups = try e.onPartitionChanged(now: now(1), partition: bytes(32, 7))
+        try eq(groups, [FfiSessionActions(session: FfiSession(id: 0, generation: 0), actions: [])], "no store")
     },
     Case(name: "engine_errors_are_typed", build: .default) {
         let sdk = ffiAbiVersion() ^ 0x4000

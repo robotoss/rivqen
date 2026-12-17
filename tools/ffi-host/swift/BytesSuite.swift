@@ -25,7 +25,7 @@ private let legacyFields = [
 ]
 
 func stream(_ e: FfiEngine, _ handle: UInt64) throws -> RivqenStream {
-    guard let s = RivqenStream(engine: e, registryAddress: try e.streamRegistry(), handle: handle) else {
+    guard let s = try RivqenStream(engine: e, channel: e.streamChannel(), handle: handle) else {
         throw CheckFailed(description: "no stream for \(handle)")
     }
     return s
@@ -105,6 +105,24 @@ func bytesCases() -> [Case] { [
         let new = try requestOf(reloaded.actions)
         try eq(pair(try write(e, old.stream, [1])), [-1, 0], "old stream")
         try eq(pair(try write(e, new.stream, [1])), [0, 1], "new stream")
+    },
+    Case(name: "bytes_engine_freed_during_read", build: .default) {
+        let buf = UnsafeMutableRawBufferPointer.allocate(byteCount: 1, alignment: 1)
+        defer { buf.deallocate() }
+        func startRead() throws -> RivqenStream {
+            let e = try engine()
+            let input = try requestOf(try open(e).actions).stream
+            let wrong = try engine()
+            try check(try RivqenStream(engine: e, channel: wrong.streamChannel(), handle: input) == nil,
+                      "foreign channel accepted")
+            let s = try stream(e, input)
+            try eq(pair(try write(e, input, [1, 2])), [0, 2], "seed")
+            try eq(pair(s.read(into: buf)), [0, 1], "first byte")
+            return s
+        }
+        let s = try startRead()
+        try eq(pair(s.read(into: buf)), [-1, 0], "read after release")
+        try eq(s.close(), statusClosed, "close")
     },
     Case(name: "bytes_shutdown_closes_every_stream", build: .default) {
         let e = try engine()

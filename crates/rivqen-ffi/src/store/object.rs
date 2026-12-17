@@ -35,7 +35,7 @@ pub enum FfiStoreError {
         number: u32,
         /// Operation name, without arguments.
         op: String,
-        /// Retry the same maintenance commit when the key port works.
+        /// Retry the same maintenance commit after a driver failure.
         token_kept: bool,
     },
 }
@@ -170,7 +170,6 @@ impl FfiStore {
                 Path::new(&root),
                 Keys {
                     provider: key_provider,
-                    delete_failed: false,
                 },
             )?;
             driver.recover(UnixTime(now_wall_s))?;
@@ -221,21 +220,8 @@ impl FfiStore {
             let driver = state
                 .as_mut()
                 .ok_or_else(|| failure(ErrorCode::StorageUnavailable, "closed", false))?;
-            let txn = self
-                .tokens
-                .begin_commit(token)
-                .ok_or_else(|| failure(ErrorCode::ConfigInvalid, "commit", false))?;
-            driver.keys_mut().delete_failed = false;
-            let result = driver.apply(txn.into_transaction());
-            if let Err(e) = result
-                && driver.keys_mut().delete_failed
-            {
-                return Err(failure(e.code(), e.op(), self.tokens.retained(token)));
-            }
-            self.tokens.discard(token);
-            Ok(match result? {
-                TxnOutcome::Applied { .. } => FfiCommitOutcome::Applied,
-                TxnOutcome::Refused(_) => FfiCommitOutcome::Refused,
+            apply_commit(&self.tokens, token, |txn| {
+                driver.apply(txn.into_transaction())
             })
         })
     }
@@ -250,4 +236,21 @@ impl FfiStore {
             Ok(())
         })
     }
+}
+
+pub(super) fn apply_commit(
+    tokens: &TokenTable,
+    token: u64,
+    apply: impl FnOnce(rivqen_core::action::CacheTxn) -> Result<TxnOutcome, StoreError>,
+) -> Result<FfiCommitOutcome, FfiStoreError> {
+    let txn = tokens
+        .begin_commit(token)
+        .ok_or_else(|| failure(ErrorCode::ConfigInvalid, "commit", false))?;
+    // DL-274: maintenance stays reserved through every driver error.
+    let outcome = apply(txn).map_err(|e| failure(e.code(), e.op(), tokens.retained(token)))?;
+    tokens.discard(token);
+    Ok(match outcome {
+        TxnOutcome::Applied { .. } => FfiCommitOutcome::Applied,
+        TxnOutcome::Refused(_) => FfiCommitOutcome::Refused,
+    })
 }

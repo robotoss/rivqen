@@ -26,6 +26,7 @@ import java.util.concurrent.CyclicBarrier
 fun describe(e: FfiEngineException): String = when (e) {
     is FfiEngineException.ConfigInvalid -> "config ${e.number} ${e.op} ${e.libraryAbi} ${e.sdkAbi}"
     is FfiEngineException.InvalidArgument -> "argument ${e.number} ${e.op}"
+    is FfiEngineException.RevokeLost -> "revoke lost ${e.number} ${e.op}"
     is FfiEngineException.EngineFailed -> "failed ${e.code} ${e.number} ${e.op}"
 }
 
@@ -96,6 +97,21 @@ val controlCases = listOf(
         eq(e.onMemoryPressure(now(1), FfiPressureLevel.CRITICAL), emptyList(), "pressure")
         eq(e.takeLog(64u).records, emptyList(), "log")
         e.destroy()
+    },
+    Case("partition_change_after_store_shutdown", Build.DEFAULT) {
+        StoreFixture().use { f ->
+            f.store.shutdown()
+            try {
+                f.engine.onPartitionChanged(now(1), bytes(32, 7))
+                error("missing revoke was not reported")
+            } catch (e: FfiEngineException.RevokeLost) {
+                eq(describe(e), "revoke lost 20 on_partition_changed", "RevokeLost")
+            }
+        }
+        engine().use { e ->
+            val groups = e.onPartitionChanged(now(1), bytes(32, 7))
+            eq(groups, listOf(FfiSessionActions(FfiSession(0uL, 0u), emptyList())), "no store")
+        }
     },
     Case("engine_errors_are_typed", Build.DEFAULT) {
         // ConfigInvalid with both ABI numbers.

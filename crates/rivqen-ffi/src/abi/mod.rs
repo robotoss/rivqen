@@ -28,12 +28,14 @@
 //! when a document is complete (DL-249).
 
 mod c;
+mod channel;
 #[cfg(feature = "jni")]
 mod jni;
 mod registry;
 pub mod status;
 
 pub use c::{rq_stream_available, rq_stream_close, rq_stream_read, rq_stream_write};
+pub use channel::FfiStreamChannel;
 pub use registry::{RegistryError, StreamRegistry};
 
 #[cfg(test)]

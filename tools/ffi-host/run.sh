@@ -9,7 +9,7 @@
 #
 # Environment:
 #   JNA_JAR        the JNA 5.19.1 jar; default: download it into build/
-#                  from Maven Central and check its SHA-1
+#                  from Maven Central and check its SHA-256
 #   KOTLIN_STDLIB  the Kotlin standard library jar; default: lib/kotlin-stdlib.jar
 #                  of the kotlinc distribution on PATH
 #   FFI_HOST_ONLY  kotlin or swift: run one language only
@@ -19,7 +19,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 build="$here/build"
 jna_version=5.19.1
-jna_sha1=ca303052cd617c1af2e2c8d344c98a706fb63143
+jna_sha256=4fb141dd8ef6b0585ffceea4bc49602fbc6312fa977e2c488794ea3e6aafecae
 jna_url="https://repo1.maven.org/maven2/net/java/dev/jna/jna/$jna_version/jna-$jna_version.jar"
 
 fail() {
@@ -50,11 +50,11 @@ done
 
 mkdir -p "$build"
 
-sha1() {
-    if command -v sha1sum >/dev/null 2>&1; then
-        sha1sum "$1" | cut -d ' ' -f 1
+sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | cut -d ' ' -f 1
     else
-        shasum -a 1 "$1" | cut -d ' ' -f 1
+        shasum -a 256 "$1" | cut -d ' ' -f 1
     fi
 }
 
@@ -68,7 +68,7 @@ if [ "$only" != swift ]; then
         fi
     fi
     [ -f "$JNA_JAR" ] || fail "JNA_JAR is not a file: $JNA_JAR"
-    [ "$(sha1 "$JNA_JAR")" = "$jna_sha1" ] || fail "the SHA-1 of $JNA_JAR is not $jna_sha1 (JNA $jna_version)."
+    [ "$(sha256 "$JNA_JAR")" = "$jna_sha256" ] || fail "the SHA-256 of $JNA_JAR is not $jna_sha256 (JNA $jna_version)."
     if [ -z "${KOTLIN_STDLIB:-}" ]; then
         # The layout of the kotlinc distribution: bin/kotlinc and lib/kotlin-stdlib.jar.
         kotlinc_bin=$(command -v kotlinc)

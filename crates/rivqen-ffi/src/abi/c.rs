@@ -75,7 +75,7 @@ unsafe fn put(out: *mut usize, value: usize) {
 }
 
 /// The status of a registry error.
-fn registry_status(error: RegistryError) -> i32 {
+pub(super) fn registry_status(error: RegistryError) -> i32 {
     match error {
         RegistryError::UnknownHandle => CLOSED,
         RegistryError::Broken => PANIC,
@@ -203,7 +203,7 @@ pub unsafe extern "C" fn rq_stream_read(
 /// # Safety
 ///
 /// - `registry` is NULL or points to a live registry that Rust code made, for the whole call.
-/// - `buf` is NULL or valid for reads of `len` bytes that contain input data.
+/// - `buf` is NULL or valid for reads of `len` initialized bytes.
 /// - `buf` does not point into memory that the library owns.
 /// - `out_taken` is NULL or valid for one aligned `size_t` write.
 /// - `buf` and `out_taken` do not overlap.

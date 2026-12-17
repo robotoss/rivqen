@@ -1471,16 +1471,17 @@ impl FfiEngine {
         result
     }
 
-    /// The address of the stream registry for the C exports, valid while
-    /// this object lives (ADR-019 §3, Q-A/5).
+    /// Shares the byte channel. Keep it alive across each native call.
     ///
     /// # Errors
     ///
     /// `EngineFailed`.
-    pub fn stream_registry(&self) -> Result<u64, FfiEngineError> {
-        let address = Arc::as_ptr(&self.registry).expose_provenance();
-        let address = u64::try_from(address).map_err(|_| engine_failed("stream_registry"))?;
-        self.call("stream_registry", move |_, _| Ok(address))
+    pub fn stream_channel(&self) -> Result<Arc<crate::abi::FfiStreamChannel>, FfiEngineError> {
+        self.call("stream_channel", |_, _| {
+            Ok(Arc::new(crate::abi::FfiStreamChannel(Arc::clone(
+                &self.registry,
+            ))))
+        })
     }
 
     /// Takes at most `max` log records (at most 64) and the count of the

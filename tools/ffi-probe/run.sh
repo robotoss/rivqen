@@ -5,6 +5,14 @@ set -eu
 unset CARGO_TARGET_DIR
 cd "$(dirname "$0")"
 
+sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | cut -d ' ' -f 1
+    else
+        shasum -a 256 "$1" | cut -d ' ' -f 1
+    fi
+}
+
 case ${1:-host} in
     host)
         missing=""
@@ -16,6 +24,8 @@ case ${1:-host} in
             exit 1
         fi
         test -f "${JNA_JAR:-}" || { echo "Set JNA_JAR to the JNA 5.19.1 jar." >&2; exit 1; }
+        [ "$(sha256 "$JNA_JAR")" = "4fb141dd8ef6b0585ffceea4bc49602fbc6312fa977e2c488794ea3e6aafecae" ] ||
+            { echo "JNA 5.19.1 SHA-256 mismatch." >&2; exit 1; }
         if [ -n "${KOTLIN_STDLIB:-}" ] && [ ! -f "$KOTLIN_STDLIB" ]; then
             echo "KOTLIN_STDLIB must point to the Kotlin standard library jar." >&2
             exit 1

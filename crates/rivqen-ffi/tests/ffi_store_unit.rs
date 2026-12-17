@@ -340,7 +340,10 @@ fn lookup_over_budget_completes_as_failed() {
             assert_eq!(store.commit(write).unwrap(), FfiCommitOutcome::Applied);
             let full = t
                 .insert_commit(txn(TxnOp::ClearSite {
-                    domain: Some("x".repeat(32 * 1024 * 1024)),
+                    // Leave one byte less than the host and page require.
+                    domain: Some(
+                        "x".repeat(32 * 1024 * 1024 - "example.org".len() - "private".len() + 1),
+                    ),
                 }))
                 .unwrap();
             let read = t.insert_lookup(public(), None).unwrap();
@@ -376,4 +379,60 @@ fn panic_payload_cannot_unwind_out_of_store() {
             assert!(store.tokens().insert_commit(revoke()).is_none());
         },
     );
+}
+
+#[test]
+fn dropping_store_invalidates_shared_tokens() {
+    let path = std::env::temp_dir().join(format!("rivqen-drop-{}", std::process::id()));
+    std::fs::create_dir(&path).unwrap();
+    let store = FfiStore::open(
+        path.to_str().unwrap().into(),
+        port(|_| Ok(true), Arc::default()),
+        10,
+    )
+    .unwrap();
+    let tokens = store.tokens();
+    assert!(tokens.insert_commit(revoke()).is_some());
+    drop(store);
+    assert!(tokens.is_empty());
+    assert!(tokens.insert_commit(revoke()).is_none());
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn root_of_exactly_4096_bytes_reaches_the_driver() {
+    // A single oversized component fails at the filesystem, after validation.
+    let result = FfiStore::open("x".repeat(4096), port(|_| Ok(true), Arc::default()), 0);
+    assert!(matches!(
+        result,
+        Err(FfiStoreError::Failed { number: 20, .. })
+    ));
+}
+
+#[test]
+fn field_update_charges_name_and_value_against_the_limit() {
+    let t = TokenTable::default();
+    let now = UnixTime(10);
+    let update = || {
+        txn(TxnOp::UpdateFields {
+            partition: Partition::Public,
+            key: public().key,
+            fields: vec![rivqen_model::http::FieldLine::new("x-a", "bc")],
+            policy: from_response_fields(&[], now, now),
+        })
+    };
+    let _full = t
+        .insert_commit(txn(TxnOp::ClearSite {
+            domain: Some("a".repeat(32 * 1024 * 1024 - 5)),
+        }))
+        .unwrap();
+    let id = t.insert_commit(update()).unwrap();
+    assert!(
+        t.insert_commit(txn(TxnOp::ClearSite {
+            domain: Some("a".into())
+        }))
+        .is_none()
+    );
+    t.discard(id);
+    assert!(t.insert_commit(update()).is_some());
 }

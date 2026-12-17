@@ -636,3 +636,35 @@ fn ffi_stream_cut_legacy_intercept_drains_the_rest_until_the_deadline() {
     store.shutdown().unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+#[cfg(all(feature = "legacy", not(miri)))]
+fn ffi_stream_a_later_stop_keeps_the_deadline_of_a_running_drain() {
+    const MIB: u64 = 1024 * 1024;
+    let (r, store, dir, _) = legacy_request("cut-stop", Some(MIB));
+    drop(r.send(2, FfiEvent::WebViewReady));
+    assert_eq!(r.write(b"<html>"), (OK, 6));
+    drop(r.body(2));
+    drop(r.send(2, FfiEvent::Intercept { intercept: 9 }));
+    // At 3 the core cuts the answer: the drain of the input starts, with
+    // its deadline at 3 + `timeoutFirstByte` (DL-262).
+    let chunk = vec![b'a'; 64 * 1024];
+    let cut = (0..32).any(|_| {
+        assert_eq!(r.write(&chunk), (OK, chunk.len()));
+        r.body(3).contains(&FfiAction::InterceptEnd {
+            intercept: 9,
+            complete: false,
+        })
+    });
+    assert!(cut);
+    // A later stop of the session does not move the deadline of the drain
+    // that runs: the writer never gets more time than one drain deadline.
+    let stopped = r.send(1_000, FfiEvent::PartitionChanged);
+    assert!(stopped.contains(&FfiAction::SessionClosed), "{stopped:?}");
+    assert_eq!(r.write(&chunk), (OK, chunk.len()));
+    drop(r.tick(3 + r.timeout));
+    assert_eq!(r.write(b"x"), (CLOSED, 0));
+    r.engine.shutdown().unwrap();
+    store.shutdown().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}

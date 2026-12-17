@@ -59,7 +59,7 @@ val bytesCases = listOf(
             val limits = ffiDefaultEngineConfig().limits
             val bound = (limits.prefixBufferBytes + limits.maxChunkBytes).toInt()
             val body = ByteArray(bound + 10) { 'a'.code.toByte() }
-            eq(ch.write(stream, body), Status.OK to bound.toLong(), "first write")
+            eq(ch.writeDirect(stream, body), Status.OK to bound.toLong(), "first write")
             eq(ch.write(stream, body.copyOfRange(bound, body.size)), Status.PENDING to 0L, "full")
             val drained = e.handle(now(2), out.session, FfiEvent.HttpBodyAvailable(request))
             check(drained.all { it is FfiAction.ScheduleTimer }) { "$drained" }
@@ -77,6 +77,18 @@ val bytesCases = listOf(
             eq(ch.write(oldStream, byteArrayOf(1)), Status.CLOSED to 0L, "old stream")
             eq(ch.write(newStream, byteArrayOf(1)), Status.OK to 1L, "new stream")
         }
+    },
+    Case("bytes_engine_freed_during_read", Build.DEFAULT) {
+        val e = engine()
+        val native = dev.rivqen.NativeStream(e.streamChannel())
+        val stream = requestOf(open(e).actions).second.toLong()
+        val buf = byteArrayOf(1, 2)
+        eq(unpack(native.writeArray(stream, buf, 0, 2)), Status.OK to 2L, "seed")
+        eq(unpack(native.readArray(stream, buf, 0, 1)), Status.OK to 1L, "first byte")
+        e.destroy()
+        eq(unpack(native.readArray(stream, buf, 1, 1)), Status.CLOSED to 0L, "read after release")
+        eq(unpack(native.available(stream)), Status.CLOSED to 0L, "available")
+        eq(native.close(stream), Status.CLOSED, "close")
     },
     Case("bytes_shutdown_closes_every_stream", Build.DEFAULT) {
         val e = engine()

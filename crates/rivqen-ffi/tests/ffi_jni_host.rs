@@ -50,7 +50,8 @@ final class NativeStream {
         assert r!=0;
         ByteBuffer b=ByteBuffer.allocateDirect(6);
         byte[] a={0,42,-1,7,9};
-        assert writeArray(r,1,a,1,4)==3;
+        assert writeArray(r,1,a,1,4)==2;
+        assert writeArray(r,1,a,3,2)==1;
         assert writeArray(r,1,a,0,1)==(2L<<32);
         assert available(r,1)==2;
         assert readDirect(r,1,b.asReadOnlyBuffer(),0,1)==(-3L<<32);
@@ -64,6 +65,16 @@ final class NativeStream {
         assert readArray(r,1,a,1,3)==2;
         assert a[1]==7 && a[2]==42 && a[3]==7;
         assert available(r,1)==1;
+        byte[] large=new byte[8*1024*1024];
+        int off=large.length-5;
+        large[off]=11; large[off+1]=12; large[off+2]=13;
+        assert writeArray(r,1,large,off,6)==(-3L<<32);
+        assert writeArray(r,1,large,off,5)==2;
+        assert readArray(r,1,large,off,6)==(-3L<<32);
+        java.util.Arrays.fill(large,(byte)99);
+        assert readArray(r,1,large,off,5)==2;
+        assert large[off-1]==99 && large[off]==-1 && large[off+1]==11 && large[off+2]==99;
+        assert readArray(r,1,large,off,1)==1 && large[off]==12;
         assert close(r,1)==0 && close(r,1)==-1;
         assert available(r,1)==(-1L<<32);
     }

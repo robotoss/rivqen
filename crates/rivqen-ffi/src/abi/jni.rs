@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: The Rivqen Authors
 
-//! Static methods of dev.rivqen.NativeStream. The SDK keeps the engine live
+//! Static methods of dev.rivqen.NativeStream. The SDK keeps the channel live
 //! and grants exclusive access to the buffer until the call returns.
 //! The high word is the signed C status and the low word the out value.
 
 use super::StreamRegistry;
 use super::c::{guard, rq_stream_available, rq_stream_close, rq_stream_read, rq_stream_write};
 use super::status::{INVALID_ARGUMENT, PANIC};
-use jni::objects::{JByteArray, JByteBuffer, JClass, ReleaseMode};
+use jni::objects::{JByteArray, JByteBuffer, JClass};
 use jni::sys::{jint, jlong};
 use jni::{EnvUnowned, Outcome, jni_sig, jni_str};
 
@@ -49,20 +49,16 @@ unsafe fn transfer<'a>(
     let registry = registry(address);
     let mut n = 0;
     let status = guard(registry, || {
-        let mut call = |ptr: *mut u8, cap| {
-            let Some((start, size)) = range(offset, len, cap) else {
-                return INVALID_ARGUMENT;
-            };
-            let ptr = ptr.wrapping_add(start);
+        let call = |ptr: *mut u8, size, n: &mut usize| {
             // SAFETY: range fits the exclusive JVM storage, which stays live
             // until the call returns. Direct destinations are writable.
             // The registry is live or null and n is a disjoint local.
             if read {
                 // SAFETY: the checks above cover the writable range.
-                unsafe { rq_stream_read(registry, handle.cast_unsigned(), ptr, size, &raw mut n) }
+                unsafe { rq_stream_read(registry, handle.cast_unsigned(), ptr, size, n) }
             } else {
                 // SAFETY: JVM buffer bytes are readable in the checked range.
-                unsafe { rq_stream_write(registry, handle.cast_unsigned(), ptr, size, &raw mut n) }
+                unsafe { rq_stream_write(registry, handle.cast_unsigned(), ptr, size, n) }
             }
         };
         match env
@@ -77,25 +73,50 @@ unsafe fn transfer<'a>(
                         {
                             return Ok(INVALID_ARGUMENT);
                         }
+                        let Some((start, size)) =
+                            range(offset, len, env.get_direct_buffer_capacity(buf)?)
+                        else {
+                            return Ok(INVALID_ARGUMENT);
+                        };
                         Ok(call(
-                            env.get_direct_buffer_address(buf)?,
-                            env.get_direct_buffer_capacity(buf)?,
+                            env.get_direct_buffer_address(buf)?.wrapping_add(start),
+                            size,
+                            &mut n,
                         ))
                     }
                     Buffer::Array(array) => {
                         if array.is_null() {
                             return Ok(INVALID_ARGUMENT);
                         }
-                        let cap = array.len(env)?;
-                        let mode = if read {
-                            ReleaseMode::CopyBack
-                        } else {
-                            ReleaseMode::NoCopyBack
+                        let Some((_, size)) = range(offset, len, array.len(env)?) else {
+                            return Ok(INVALID_ARGUMENT);
                         };
-                        // SAFETY: the caller grants exclusive access to this byte
-                        // array. The elements guard spans the synchronous call.
-                        let elements = unsafe { array.get_elements(env, mode) }?;
-                        Ok(call(elements.as_ptr().cast(), cap))
+                        // SAFETY: the SDK holds the channel through this call.
+                        let Some(r) = (unsafe { registry.as_ref() }) else {
+                            return Ok(INVALID_ARGUMENT);
+                        };
+                        // Release the lock before JNI. The export validates
+                        // the generation again if another thread closed it.
+                        let chunk = match r.with_stream(
+                            crate::handle::Handle::from_raw(handle.cast_unsigned()),
+                            |s| s.limits().max_chunk_bytes,
+                        ) {
+                            Ok(chunk) => chunk,
+                            Err(e) => return Ok(super::c::registry_status(e)),
+                        };
+                        let mut bytes = vec![0i8; size.min(chunk)];
+                        if !read {
+                            array.get_region(env, offset, &mut bytes)?;
+                        }
+                        let status = call(bytes.as_mut_ptr().cast(), bytes.len(), &mut n);
+                        if read && status == super::status::OK {
+                            // On OK the export reports at most the capacity.
+                            let Some(out) = bytes.get(..n) else {
+                                return Ok(INVALID_ARGUMENT);
+                            };
+                            array.set_region(env, offset, out)?;
+                        }
+                        Ok(status)
                     }
                 }
             })

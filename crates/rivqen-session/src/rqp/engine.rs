@@ -240,7 +240,7 @@ pub enum RqpInput {
     Lookup(Box<RqpLookup>),
     /// The read of [`RqpEffect::Lookup`] failed (H-179): the storage gave
     /// an error, not an answer. A session that waits for its lookup sends
-    /// its request at once as a miss and writes nothing (DL-266).
+    /// its request at once as a miss and blocks data writes (DL-266, H-185).
     LookupFailed,
     /// The status and the field lines of a response.
     ResponseHead(Box<RqpResponseHead>),

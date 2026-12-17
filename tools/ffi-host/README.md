@@ -13,7 +13,8 @@ and `crates/rivqen-ffi/bindings/swift/RivqenStream.swift`.
 1. Install a JDK 21, `kotlinc` 2.4 and Swift 6 on Linux or macOS.
 2. Optional: set `JNA_JAR` to the JNA 5.19.1 jar. If you do not set it, the
    script downloads the jar from Maven Central into `build/`. The script
-   checks the SHA-1 `ca303052cd617c1af2e2c8d344c98a706fb63143` in both cases.
+   checks SHA-256 in both cases. The JNA 5.19.1 digest is
+   `4fb141dd8ef6b0585ffceea4bc49602fbc6312fa977e2c488794ea3e6aafecae`.
 3. If your `kotlinc` is not the standard distribution (`bin/kotlinc` next to
    `lib/kotlin-stdlib.jar`), set `KOTLIN_STDLIB` to the standard library jar.
 4. Run `sh tools/ffi-host/run.sh` from the repository root.
@@ -29,9 +30,9 @@ ignores (DL-247).
 
 ## Cases
 
-<Badge type="tip" text="FACT" /> Measured on 2026-12-16 in the sandbox
+<Badge type="tip" text="FACT" /> Measured on 2026-12-17 in the sandbox
 (Linux aarch64, Rust 1.99.1, OpenJDK 21.0.13, Kotlin 2.4.20, JNA 5.19.1,
-Swift 6.4.4): `sh tools/ffi-host/run.sh` gives exit status 0, 58 `PASS` lines.
+Swift 6.4.4): `sh tools/ffi-host/run.sh` gives exit status 0, 62 `PASS` lines.
 
 | Case | Build | Kotlin (JVM) | Swift (Linux) |
 |---|---|---|---|
@@ -41,6 +42,7 @@ Swift 6.4.4): `sh tools/ffi-host/run.sh` gives exit status 0, 58 `PASS` lines.
 | `reload_gives_the_next_generation` | default | Pass | Pass |
 | `old_generation_reaches_nothing` | default | Pass | Pass |
 | `shutdown_then_use_after_it` | default | Pass | Pass |
+| `partition_change_after_store_shutdown` | default | Pass | Pass |
 | `engine_errors_are_typed` | default | Pass | Pass |
 | `bad_key_is_a_normal_load_and_a_record` | default | Pass | Pass |
 | `memory_pressure_stops_a_buffering_session` | default | Pass | Pass |
@@ -62,6 +64,7 @@ Swift 6.4.4): `sh tools/ffi-host/run.sh` gives exit status 0, 58 `PASS` lines.
 | `bytes_body_through_the_input_stream` | default | Pass | Pass |
 | `bytes_full_input_stream_drains_on_body_available` | default | Pass | Pass |
 | `bytes_reload_closes_the_old_input_stream` | default | Pass | Pass |
+| `bytes_engine_freed_during_read` | default | Pass | Pass |
 | `bytes_shutdown_closes_every_stream` | default | Pass | Pass |
 | `legacy_quick_document_and_cookie_markers` | legacy | Pass | Pass |
 | `legacy_cancel_fails_an_open_intercept_answer` | legacy | Pass | Pass |

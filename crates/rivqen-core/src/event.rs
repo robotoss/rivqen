@@ -265,7 +265,7 @@ pub enum Event {
     /// the lookup deadline: RQP sends its request at once as a miss
     /// (DL-266); a legacy session at its opening does not open, as for a
     /// disabled key (CL-08), and at a refresh goes on as a miss (DL-267).
-    /// The session writes nothing to the cache until it ends.
+    /// Until the session ends, only removal and disable can pass (H-185).
     CacheFailed,
     /// Status and headers arrived.
     HttpResponseHead(ResponseMeta),

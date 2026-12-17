@@ -590,7 +590,7 @@ const METHODS: [&str; 10] = [
     "on_partition_changed",
     "on_memory_pressure",
     "shutdown",
-    "stream_registry",
+    "stream_channel",
     "take_log",
 ];
 
@@ -611,7 +611,7 @@ fn call(engine: &FfiEngine, op: &str, session: FfiSession) -> Result<(), FfiEngi
             .on_memory_pressure(now(1), FfiPressureLevel::Critical)
             .map(drop),
         "shutdown" => engine.shutdown(),
-        "stream_registry" => engine.stream_registry().map(drop),
+        "stream_channel" => engine.stream_channel().map(drop),
         "take_log" => engine.take_log(1).map(drop),
         other => panic!("{other}"),
     }
@@ -671,7 +671,10 @@ fn ffi_lifecycle_panic_in_the_byte_channel_closes_the_engine() {
         Err(failed("handle"))
     );
     assert_eq!(engine.session_count(), 0);
-    assert_eq!(engine.stream_registry(), Err(failed("stream_registry")));
+    assert_eq!(
+        engine.stream_channel().err(),
+        Some(failed("stream_channel"))
+    );
     let log = engine.take_log(64).unwrap();
     assert_eq!(log.records.len(), 1);
     assert_eq!(log.records[0].kind, FfiLogKind::Panic);

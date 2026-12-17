@@ -269,6 +269,32 @@ mod tests {
             key: Hash::from_bytes([4; 32]),
         })
     }
+    #[test]
+    fn driver_io_failure_before_delete_keeps_only_maintenance_tokens() {
+        use crate::store::{FfiStoreError, object::apply_commit};
+        use rivqen_cache::driver::{StoreError, StoreErrorKind};
+
+        // The file driver does no maintenance I/O before key deletion.
+        // Inject its unavailable result at the apply boundary, before any key call.
+        for (change, keep) in [
+            (revoke(), true),
+            (txn(TxnOp::ClearSite { domain: None }), true),
+            (remove(), false),
+        ] {
+            let table = TokenTable::default();
+            let Some(id) = table.insert_commit(change) else {
+                unreachable!("empty table")
+            };
+            let result = apply_commit(&table, id, |_| {
+                Err(StoreError::new(StoreErrorKind::Unavailable, "io"))
+            });
+            assert!(
+                matches!(result, Err(FfiStoreError::Failed { number: 20, token_kept, .. }) if token_kept == keep)
+            );
+            assert_eq!(table.begin_commit(id).is_some(), keep);
+        }
+    }
+
     fn fill_routine(table: &TokenTable) {
         for n in 1..=TokenTable::MAX_ROUTINE_ENTRIES {
             assert_eq!(table.insert_lookup(key(), None), Some(n as u64));

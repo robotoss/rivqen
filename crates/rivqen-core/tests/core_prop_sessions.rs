@@ -38,7 +38,7 @@
 //!   `Intercept(Null)` answers, then `SessionClosed`; at most one normal
 //!   load, never together with a `null` answer. A legacy refresh that
 //!   fails gives no request, no write and no close at once. After it the
-//!   session gives no `CommitCache` (RQP: until a reload).
+//!   session can only remove or disable (H-185, RQP until a reload).
 //! - `SessionClosed` is the last action of its list. A session that closes
 //!   for another reason than `cancel` has a delivery to the web view (a
 //!   document, a normal load of the URL of the navigation, an intercept
@@ -233,6 +233,8 @@ fn menu() -> &'static Menu {
             legacy_response("FX-LEG-CL-CS04-Q", 1),
             legacy_response("FX-LEG-CL-CS06-Q", 1),
             legacy_response("FX-LEG-CL-CS08-Q", 1),
+            // A single http directive after a failed refresh lookup.
+            legacy_response("FX-LEG-CL-KEY-DISABLED-Q", 0),
         ];
         Menu {
             rqp,
@@ -451,7 +453,7 @@ struct Track {
     opening: Option<Epoch>,
     /// The number of reloads of a legacy session (one request each).
     reloads: usize,
-    /// A cache read of the session failed (H-179): no write from now on.
+    /// A cache read of the session failed (H-179): only removal or disable can pass.
     write_off: bool,
 }
 
@@ -663,6 +665,8 @@ impl Run {
                 [Action::SendHttpRequest(spec), Action::ScheduleTimer(_)] if !spec.fallback
             );
             prop_assert!(miss, "an RQP failed lookup: {:?}", actions);
+            // RQP has no lookup epochs. A removal uses the zero epoch.
+            self.tracks[index].opening = Some(Epoch(0));
             self.tracks[index].write_off = true;
         }
         if open && proto == Proto::Legacy {
@@ -681,7 +685,7 @@ impl Run {
                 prop_assert!(loads <= 1, "one normal load: {:?}", actions);
                 prop_assert!(loads == 0 || nulls == 0, "a load and nulls: {:?}", actions);
             } else {
-                // DL-267: a failed refresh read is a miss with no write.
+                // DL-267: a failed refresh read is a miss with no data write.
                 let bad = actions.iter().any(|a| {
                     matches!(
                         a,
@@ -1172,7 +1176,14 @@ fn check(track: &mut Track, actions: &[Action], cause: Cause) -> TestCaseResult 
                 }
             }
             Action::CommitCache(txn) => {
-                prop_assert!(!track.write_off, "a write after CacheFailed: {actions:?}");
+                prop_assert!(
+                    !track.write_off
+                        || matches!(
+                            txn.transaction().op,
+                            TxnOp::Remove { .. } | TxnOp::DisableKey { .. }
+                        ),
+                    "a data write after CacheFailed: {actions:?}"
+                );
                 let opening = track
                     .opening
                     .ok_or_else(|| TestCaseError::fail("a write before the lookup answer"))?;
@@ -1357,12 +1368,13 @@ fn core_prop_checks_see_a_failed_legacy_opening_lookup() {
             Op::Respond {
                 h: 2,
                 req: 0,
-                kind: 0,
+                kind: 5, // CL-19: cache-offline http
                 credentials: 0,
                 pieces: 1,
             },
         ];
         let trace = run(settings, &ops).unwrap();
+        assert!(trace.iter().flat_map(|(_, actions)| actions).any(|action| matches!(action, Action::CommitCache(txn) if matches!(txn.transaction().op, TxnOp::DisableKey { .. }))), "{trace:?}");
         let closes = trace
             .iter()
             .filter(|(handle, actions)| {

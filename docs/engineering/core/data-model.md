@@ -212,7 +212,7 @@ New events and changed payloads:
 | Event | Payload |
 |---|---|
 | `CacheResult(LookupResult)` | The request entry and the `public` entry (`Snapshot`, optional), `disabled` (legacy CL-08), the epochs of the request partition, of `public` and of the site clear at the read (DL-220). Replaces `CacheResult(snapshot?)` |
-| `CacheFailed` | No payload (WP-09 S2, H-179). The storage driver could not read the lookup (`LookupOutcome::Failed`). The session does not wait for the lookup deadline and writes nothing to the cache until it ends. RQP: the request goes at once as a miss; a later `CacheResult` gives no action (DL-266). Legacy: a failed opening read works as a disabled key (CL-08); a failed refresh read (CL-35) works as a miss (DL-267). `Debug` text: `CacheFailed` |
+| `CacheFailed` | No payload (WP-09 S2, H-179). The storage driver could not read the lookup (`LookupOutcome::Failed`). The session does not wait for the lookup deadline and allows only `Remove` and `DisableKey` until it ends (H-185). RQP: the request goes at once as a miss; a later `CacheResult` gives no action (DL-266). Legacy: a failed opening read works as a disabled key (CL-08); a failed refresh read (CL-35) works as a miss (DL-267). `Debug` text: `CacheFailed` |
 | `HttpResponseHead(ResponseMeta)` | `request`, `status`, the field lines, the final URL, `redirected` (H-67), `fields_visible` (H-64), `credentials` (H-62). `new` fails closed: no redirect, fields not visible, credentials unknown |
 | `HttpBodyChunk(BodyChunk)` | `request` and the decoded bytes |
 | `HttpCompleted(RequestId)` | The request whose body ended (was a unit variant) |

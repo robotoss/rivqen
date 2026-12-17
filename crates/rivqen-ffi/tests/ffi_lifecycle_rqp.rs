@@ -324,3 +324,32 @@ fn ffi_lifecycle_rqp_memory_pressure_stops_a_buffering_session() {
     assert_eq!(groups[0].actions.last(), Some(&FfiAction::SessionClosed));
     assert_eq!(live(&engine), 0);
 }
+
+#[test]
+fn ffi_lifecycle_rqp_request_carries_the_field_lines_of_the_core() {
+    // A default-build check of `map::fields` (core field lines out).
+    let engine = engine();
+    let out = open(&engine);
+    let fields = out
+        .actions
+        .iter()
+        .find_map(|a| match a {
+            FfiAction::SendHttpRequest { fields, .. } => Some(fields.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let lines: Vec<(&str, &str)> = fields
+        .iter()
+        .map(|f| (f.name.as_str(), f.value.as_str()))
+        .collect();
+    // The field lines of the RQP request (negotiation §6.1), in the order
+    // of the core: the map keeps each name, value and the order.
+    assert_eq!(
+        lines,
+        [
+            ("rq-version", "1"),
+            ("rq-capabilities", "(block-patch)"),
+            ("accept", "text/html")
+        ]
+    );
+}

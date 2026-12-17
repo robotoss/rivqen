@@ -2536,10 +2536,8 @@ fn legacy_engine_open_disabled_key_answers_waiting_intercepts_then_closes() {
     assert_eq!(run.step(id, Input::Intercept(InterceptId(3))), Vec::new());
 }
 
-#[test]
-fn legacy_engine_lookup_failed_refresh_goes_on_without_writes() {
-    // DL-267: a failed read at a refresh (CL-35) is a miss; the session
-    // writes nothing until it ends.
+fn failed_refresh() -> (Run, SessionId, ExchangeId) {
+    // DL-267: a failed read at a refresh (CL-35) is a miss.
     let mut run = Run::new(Presentation::Quick);
     let (id, exchange, _) = run.start(None);
     let text = page();
@@ -2562,15 +2560,51 @@ fn legacy_engine_lookup_failed_refresh_goes_on_without_writes() {
         vec![line("accept-diff", "true")],
         "a miss: no validators"
     );
-    let mut effects = run.respond(id, spec.exchange, 200, legacy_head(&text), text.as_bytes());
-    effects.extend(run.client(id));
-    assert_eq!(
-        writes(&effects),
-        0,
-        "no write after the failed read: {effects:?}"
+    (run, id, spec.exchange)
+}
+
+#[test]
+fn legacy_engine_lookup_failed_refresh_disables_key_on_http() {
+    let (mut run, id, exchange) = failed_refresh();
+    let text = page();
+    let mut fields = legacy_head(&text);
+    fields[4] = line("cache-offline", "http");
+    let effects = run.respond(id, exchange, 200, fields, text.as_bytes());
+    assert_eq!(writes(&effects), 1, "{effects:?}");
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::Cache(txn) if matches!(txn.op, TxnOp::DisableKey { .. })))
     );
+}
+
+#[test]
+fn legacy_engine_lookup_failed_refresh_still_removes_later_damage() {
+    let (mut run, id, exchange) = failed_refresh();
+    let text = page();
+    run.respond(id, exchange, 200, legacy_head(&text), text.as_bytes());
+    run.client(id);
+    run.step(
+        id,
+        Input::Refresh {
+            network_valid: true,
+        },
+    );
+    let mut effects = run.step(id, lookup(Some(stored()), false));
+    effects.extend(run.step(id, Input::Cookie(None)));
+    assert_eq!(writes(&effects), 1, "{effects:?}");
+    assert!(effects.iter().any(|e| matches!(e, Effect::Cache(txn) if matches!(txn.op, TxnOp::Remove { .. }) && txn.pre.entry == rivqen_cache::txn::Expect::Version(EntryVersion(3)))));
+}
+
+#[test]
+fn legacy_engine_lookup_failed_refresh_blocks_data_writes() {
+    let (mut run, id, exchange) = failed_refresh();
+    let text = page();
+    let mut effects = run.respond(id, exchange, 200, legacy_head(&text), text.as_bytes());
+    effects.extend(run.client(id));
+    assert_eq!(writes(&effects), 0, "{effects:?}");
     assert_eq!(results(&effects).len(), 1, "{effects:?}");
-    // Another refresh: the write stays off until the session ends.
+    // Another refresh: data writes stay off until the session ends.
     let next = run.refresh(id);
     let effects = run.respond(id, next, 200, legacy_head(&text), text.as_bytes());
     assert_eq!(writes(&effects), 0, "{effects:?}");

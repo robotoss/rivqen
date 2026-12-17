@@ -27,7 +27,7 @@ use rivqen_ffi::control::{
     FfiOpenRequest, FfiOutcome, FfiPresentation, FfiResponseHead, FfiSession, ffi_abi_version,
     ffi_default_engine_config,
 };
-use rivqen_ffi::store::{FfiKeyError, FfiKeyProvider, FfiStore};
+use rivqen_ffi::store::{FfiCommitOutcome, FfiKeyError, FfiKeyProvider, FfiStore};
 use rivqen_model::error::ErrorCode;
 
 const ORIGIN: &str = "https://shop.example.com";
@@ -78,15 +78,25 @@ impl Fixture {
     /// Opens a session, answers the lookup from the store and the cookie
     /// read; gives the session and its request.
     fn start(&self, cookie: Option<&str>) -> (FfiSession, u64, u64, Vec<FfiField>) {
+        self.start_at(URL, 7, cookie)
+    }
+
+    /// [`Self::start`] for `url` in the partition of 32 bytes `partition`.
+    fn start_at(
+        &self,
+        url: &str,
+        partition: u8,
+        cookie: Option<&str>,
+    ) -> (FfiSession, u64, u64, Vec<FfiField>) {
         let request = FfiOpenRequest {
-            url: URL.to_owned(),
+            url: url.to_owned(),
             anonymous: false,
             network_valid: true,
             platform_fields: Vec::new(),
         };
         let out = self
             .engine
-            .open(now(), request, vec![7; 32], vec![1; 32], None)
+            .open(now(), request, vec![partition; 32], vec![1; 32], None)
             .unwrap();
         let [FfiAction::CacheLookup { token }] = out.actions.as_slice() else {
             panic!("{out:?}");
@@ -111,6 +121,21 @@ impl Fixture {
     }
 
     fn respond(&self, session: FfiSession, request: u64) -> Vec<FfiAction> {
+        self.respond_at(session, request, URL)
+    }
+
+    fn respond_at(&self, session: FfiSession, request: u64, url: &str) -> Vec<FfiAction> {
+        self.respond_with(session, request, url, true)
+    }
+
+    /// The answer head of `respond`, with or without its `set-cookie`.
+    fn respond_with(
+        &self,
+        session: FfiSession,
+        request: u64,
+        url: &str,
+        set_cookie: bool,
+    ) -> Vec<FfiAction> {
         let f = |n: &str, v: &str| FfiField {
             name: n.to_owned(),
             value: v.to_owned(),
@@ -125,8 +150,11 @@ impl Fixture {
                 f("cache-offline", "true"),
                 f("template-change", "true"),
                 f("set-cookie", "sid=2"),
-            ],
-            final_url: URL.to_owned(),
+            ]
+            .into_iter()
+            .filter(|field| set_cookie || field.name != "set-cookie")
+            .collect(),
+            final_url: url.to_owned(),
             redirected: false,
             fields_visible: true,
             credentials: FfiCredentials::Absent,
@@ -376,4 +404,143 @@ fn ffi_lifecycle_legacy_without_a_store_does_not_open() {
         "{out:?}"
     );
     assert_eq!(engine.registry().live_streams().unwrap(), 0);
+}
+
+#[test]
+fn ffi_lifecycle_legacy_reload_during_a_lookup_keeps_the_lookup() {
+    let f = Fixture::new("reload-lookup", FfiPresentation::Quick);
+    let request = FfiOpenRequest {
+        url: URL.to_owned(),
+        anonymous: false,
+        network_valid: true,
+        platform_fields: Vec::new(),
+    };
+    let out = f
+        .engine
+        .open(now(), request, vec![7; 32], vec![1; 32], None)
+        .unwrap();
+    let [FfiAction::CacheLookup { token }] = out.actions.as_slice() else {
+        panic!("{out:?}");
+    };
+    // DL-274 (1): the legacy refresh keeps the running lookup and asks no
+    // new one; the token belongs to the new generation.
+    let reloaded = f.engine.reload(now(), out.session, None, true).unwrap();
+    assert_eq!(reloaded.session.generation, out.session.generation + 1);
+    assert_eq!(reloaded.actions, []);
+    assert_eq!(f.store.tokens().len(), 1);
+    f.store.lookup(*token, WALL).unwrap();
+    // The core got the `CacheResult` (a `CacheFailed` would close the
+    // session, DL-267): the session goes on to the cookie read.
+    let read = f.handle(
+        reloaded.session,
+        FfiEvent::CacheLookupDone { token: *token },
+    );
+    assert_eq!(read, [FfiAction::ReadCookie]);
+    assert_eq!(f.store.tokens().len(), 0);
+    assert_eq!(f.engine.take_log(64).unwrap().records, []);
+    drop(f.engine.cancel(now(), reloaded.session).unwrap());
+}
+
+#[test]
+fn ffi_lifecycle_legacy_reload_keeps_a_streaming_intercept() {
+    let f = Fixture::new("reload-stream", FfiPresentation::Standard);
+    let (session, request, body_stream, _) = f.start(None);
+    drop(f.respond(session, request));
+    let half = BODY.len() / 2;
+    assert_eq!(f.write(body_stream, &BODY[..half]), (OK, half));
+    drop(f.handle(session, FfiEvent::HttpBodyAvailable { request }));
+    drop(f.handle(session, FfiEvent::WebViewReady));
+    let answer = without_timers(f.handle(session, FfiEvent::Intercept { intercept: 9 }));
+    let [FfiAction::InterceptHead { stream, .. }] = answer.as_slice() else {
+        panic!("{answer:?}");
+    };
+    // DL-274 (2): the legacy refresh keeps the input stream, the intercept
+    // stream and the core timer of the session.
+    let reloaded = f.engine.reload(now(), session, None, true).unwrap();
+    assert!(
+        !reloaded.actions.iter().any(|a| matches!(
+            a,
+            FfiAction::InterceptEnd { .. } | FfiAction::LoadNormally { .. }
+        )),
+        "{reloaded:?}"
+    );
+    let next = reloaded.session;
+    assert_eq!(f.write(body_stream, &BODY[half..]), (OK, BODY.len() - half));
+    drop(f.handle(next, FfiEvent::HttpBodyAvailable { request }));
+    let end = without_timers(f.handle(next, FfiEvent::HttpCompleted { request }));
+    assert!(
+        end.contains(&FfiAction::InterceptEnd {
+            intercept: 9,
+            complete: true
+        }),
+        "{end:?}"
+    );
+    assert_eq!(f.read_all(*stream), (BODY.to_vec(), END, 0));
+    assert_eq!(f.close(*stream), OK);
+    drop(f.engine.cancel(now(), next).unwrap());
+    assert_eq!(f.live(), 0);
+}
+
+/// A quick legacy page of `url` in `partition`, complete and given to the
+/// web view: the `LoadDocument` stream.
+fn quick_document(f: &Fixture, url: &str, partition: u8) -> (FfiSession, u64) {
+    let (session, request, body_stream, _) = f.start_at(url, partition, None);
+    drop(f.respond_at(session, request, url));
+    assert_eq!(f.write(body_stream, BODY), (OK, BODY.len()));
+    drop(f.handle(session, FfiEvent::HttpCompleted { request }));
+    let ready = without_timers(f.handle(session, FfiEvent::WebViewReady));
+    let [FfiAction::LoadDocument { stream, .. }] = ready.as_slice() else {
+        panic!("{ready:?}");
+    };
+    (session, *stream)
+}
+
+#[test]
+fn ffi_lifecycle_legacy_dl273_partition_change_fails_the_unread_outputs() {
+    let f = Fixture::new("dl273", FfiPresentation::Quick);
+    let (a, unread) = quick_document(&f, URL, 7);
+    let (b, read) = quick_document(&f, &format!("{URL}/b"), 7);
+    let (c, other) = quick_document(&f, &format!("{URL}/c"), 8);
+    assert_eq!(f.read_all(read), (BODY.to_vec(), END, 0));
+    let groups = f.engine.on_partition_changed(now(), vec![7; 32]).unwrap();
+    assert!(
+        matches!(
+            groups[0].actions.as_slice(),
+            [FfiAction::CommitCache { .. }]
+        ),
+        "{groups:?}"
+    );
+    // The page of the old account is never shown after the change.
+    let (bytes, status, number) = f.read_all(unread);
+    assert_eq!(bytes, []);
+    assert_eq!(status, FAILED);
+    assert_eq!(number, error_number(ErrorCode::AuthPartitionChanged));
+    // A reader that saw END keeps END; another partition keeps its page.
+    assert_eq!(f.read_all(read), (Vec::new(), END, 0));
+    assert_eq!(f.read_all(other), (BODY.to_vec(), END, 0));
+    for (session, stream) in [(a, unread), (b, read), (c, other)] {
+        drop(f.engine.cancel(now(), session).unwrap());
+        assert_eq!(f.close(stream), OK);
+    }
+    assert_eq!(f.live(), 0);
+}
+
+#[test]
+fn ffi_lifecycle_legacy_a_cacheable_page_gives_a_commit_token_that_the_store_applies() {
+    // The page of the legacy fixtures that the `etag` of `respond` names
+    // (a stored page: its `sonicdiff` blocks and its template tag).
+    const PAGE: &[u8] = include_bytes!("../../../fixtures/legacy/pages/a.html");
+    let f = Fixture::new("commit", FfiPresentation::Quick);
+    let (session, request, body_stream, _) = f.start(None);
+    drop(f.respond_with(session, request, URL, false));
+    assert_eq!(f.write(body_stream, PAGE), (OK, PAGE.len()));
+    let end = without_timers(f.handle(session, FfiEvent::HttpCompleted { request }));
+    let Some(FfiAction::CommitCache { token }) = end.first().cloned() else {
+        panic!("{end:?}");
+    };
+    assert_eq!(f.store.tokens().len(), 1);
+    assert_eq!(f.store.commit(token).unwrap(), FfiCommitOutcome::Applied);
+    assert_eq!(f.store.tokens().len(), 0);
+    drop(f.engine.cancel(now(), session).unwrap());
+    assert_eq!(f.engine.take_log(64).unwrap().records, []);
 }

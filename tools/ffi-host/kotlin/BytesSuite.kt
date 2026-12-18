@@ -4,6 +4,10 @@
 // The cases that move document bytes through the byte channel (Bytes.kt,
 // the JNI functions of T-07). Kept apart from the control-plane cases.
 
+import dev.rivqen.NativeStream
+import java.nio.ByteBuffer
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
 import uniffi.rivqen_ffi.FfiAction
 import uniffi.rivqen_ffi.FfiEvent
 import uniffi.rivqen_ffi.FfiField
@@ -37,6 +41,53 @@ private fun StoreFixture.startLegacy(cookie: String?): Started {
 }
 
 val bytesCases = listOf(
+    Case("bytes_invalid_jni_arguments_preserve_input", Build.DEFAULT) {
+        engine().use { e ->
+            val h = requestOf(open(e).actions).second.toLong()
+            NativeStream(e).use { native ->
+                val direct = ByteBuffer.allocateDirect(4)
+                val bytes = byteArrayOf(42)
+                val invalid = Status.INVALID_ARGUMENT to 0L
+                eq(unpack(native.writeArray(h, bytes, 0, 1)), Status.OK to 1L, "seed")
+                eq(unpack(native.readDirect(h, direct.asReadOnlyBuffer(), 0, 1)), invalid, "read-only")
+                eq(unpack(native.readDirect(h, ByteBuffer.allocate(4), 0, 1)), invalid, "heap")
+                eq(unpack(native.readDirect(h, direct, 3, 2)), invalid, "range")
+                eq(unpack(native.readArray(h, bytes, -1, 1)), invalid, "negative offset")
+                eq(unpack(native.readArray(h, null, 0, 1)), invalid, "null array")
+                eq(unpack(native.readDirect(h, null, 0, 1)), invalid, "null buffer")
+                eq(unpack(native.readDirect(h, direct, 0, 1)), Status.OK to 1L, "preserved")
+                eq(direct.get(0).toInt(), 42, "byte")
+            }
+        }
+    },
+    Case("bytes_close_waits_for_running_read", Build.DEFAULT) {
+        engine().use { e ->
+            val h = requestOf(open(e).actions).second.toLong()
+            lateinit var native: NativeStream
+            val close = FutureTask { native.close() }
+            val closer = Thread(close)
+            native = NativeStream(e) {
+                closer.start()
+                val start = System.nanoTime()
+                while (!native.waiting(closer)) {
+                    check(!close.isDone && System.nanoTime() - start < TimeUnit.SECONDS.toNanos(5))
+                    Thread.yield()
+                }
+            }
+            val bytes = byteArrayOf(1)
+            eq(unpack(native.writeArray(h, bytes, 0, 1)), Status.OK to 1L, "seed")
+            eq(unpack(native.readArray(h, bytes, 0, 1)), Status.OK to 1L, "running read")
+            close.get(5, TimeUnit.SECONDS)
+            native.close()
+            val closed = Status.CLOSED to 0L
+            eq(unpack(native.readArray(h, bytes, 0, 1)), closed, "read")
+            eq(unpack(native.writeArray(h, bytes, 0, 1)), closed, "write")
+            eq(unpack(native.readDirect(h, null, 0, 1)), closed, "direct read")
+            eq(unpack(native.writeDirect(h, null, 0, 1)), closed, "direct write")
+            eq(unpack(native.available(h)), closed, "available")
+            eq(native.close(h), Status.CLOSED, "close handle")
+        }
+    },
     Case("bytes_body_through_the_input_stream", Build.DEFAULT) {
         engine().use { e ->
             val ch = Channel(e)
@@ -80,7 +131,7 @@ val bytesCases = listOf(
     },
     Case("bytes_engine_freed_during_read", Build.DEFAULT) {
         val e = engine()
-        val native = dev.rivqen.NativeStream(e.streamChannel())
+        val native = NativeStream(e)
         val stream = requestOf(open(e).actions).second.toLong()
         val buf = byteArrayOf(1, 2)
         eq(unpack(native.writeArray(stream, buf, 0, 2)), Status.OK to 2L, "seed")
@@ -89,6 +140,7 @@ val bytesCases = listOf(
         eq(unpack(native.readArray(stream, buf, 1, 1)), Status.CLOSED to 0L, "read after release")
         eq(unpack(native.available(stream)), Status.CLOSED to 0L, "available")
         eq(native.close(stream), Status.CLOSED, "close")
+        native.close()
     },
     Case("bytes_shutdown_closes_every_stream", Build.DEFAULT) {
         val e = engine()

@@ -21,7 +21,7 @@ and `crates/rivqen-ffi/bindings/swift/RivqenStream.swift`.
 5. Optional: set `FFI_HOST_ONLY=kotlin` or `FFI_HOST_ONLY=swift` to run one
    language.
 6. Check the exit status. Each case prints one `PASS` or `FAIL` line. JNA can
-   print the planted callback error of `callback_jvm_error_is_contained`.
+   print JNI warnings with `-Xcheck:jni`. It can also print the planted callback error of `callback_jvm_error_is_contained`.
 
 The script builds the library two times: `default` (feature `jni`) and
 `legacy` (features `legacy,jni`). The bindings of the two builds must be the
@@ -30,9 +30,9 @@ ignores (DL-247).
 
 ## Cases
 
-<Badge type="tip" text="FACT" /> Measured on 2026-12-17 in the sandbox
+<Badge type="tip" text="FACT" /> Measured on 2026-12-18 in the sandbox
 (Linux aarch64, Rust 1.99.1, OpenJDK 21.0.13, Kotlin 2.4.20, JNA 5.19.1,
-Swift 6.4.4): `sh tools/ffi-host/run.sh` gives exit status 0, 62 `PASS` lines.
+Swift 6.4.4): `sh tools/ffi-host/run.sh` gives exit status 0, 64 `PASS` lines.
 
 | Case | Build | Kotlin (JVM) | Swift (Linux) |
 |---|---|---|---|
@@ -64,6 +64,8 @@ Swift 6.4.4): `sh tools/ffi-host/run.sh` gives exit status 0, 62 `PASS` lines.
 | `bytes_body_through_the_input_stream` | default | Pass | Pass |
 | `bytes_full_input_stream_drains_on_body_available` | default | Pass | Pass |
 | `bytes_reload_closes_the_old_input_stream` | default | Pass | Pass |
+| `bytes_invalid_jni_arguments_preserve_input` | default | Pass | — (JNI only) |
+| `bytes_close_waits_for_running_read` | default | Pass | — (Kotlin channel release) |
 | `bytes_engine_freed_during_read` | default | Pass | Pass |
 | `bytes_shutdown_closes_every_stream` | default | Pass | Pass |
 | `legacy_quick_document_and_cookie_markers` | legacy | Pass | Pass |

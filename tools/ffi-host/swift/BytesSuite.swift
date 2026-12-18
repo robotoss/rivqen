@@ -25,7 +25,7 @@ private let legacyFields = [
 ]
 
 func stream(_ e: FfiEngine, _ handle: UInt64) throws -> RivqenStream {
-    guard let s = try RivqenStream(engine: e, channel: e.streamChannel(), handle: handle) else {
+    guard let s = try RivqenStream(engine: e, handle: handle) else {
         throw CheckFailed(description: "no stream for \(handle)")
     }
     return s
@@ -112,9 +112,6 @@ func bytesCases() -> [Case] { [
         func startRead() throws -> RivqenStream {
             let e = try engine()
             let input = try requestOf(try open(e).actions).stream
-            let wrong = try engine()
-            try check(try RivqenStream(engine: e, channel: wrong.streamChannel(), handle: input) == nil,
-                      "foreign channel accepted")
             let s = try stream(e, input)
             try eq(pair(try write(e, input, [1, 2])), [0, 2], "seed")
             try eq(pair(s.read(into: buf)), [0, 1], "first byte")

@@ -177,7 +177,7 @@ flowchart TD
 | Q-A/1: failure code | The catalog number in the out value | Keep; no fifth export, no extra parameter |
 | Q-A/2: numbers | 1 to 20 in the order of `ErrorCode::ALL` | Keep; the same numbers at every boundary |
 | Q-A/3: FFI-02 says `Cancelled` | `CLOSED` | Change the FFI-02 text |
-| Q-A/4: caller memory | Writable for `read` | H-174 permits fresh storage through `read_uninit` |
+| Q-A/4: caller memory | Writable for `read` | H-174 permits fresh storage through `read_uninit`. For reads and writes, `buf` does not point into the registry or into the buffer of a stream. |
 | Q-A/5: registry form | A pointer that lives as long as the engine object | H-183 shares ownership with the channel. The address crosses as `u64` |
 | Q-A/6: broken registry | Keeps its streams until drop | Keep |
 | Q-A/7: panic location | None until a log sink | Keep; see §5 |

@@ -156,7 +156,9 @@ impl StreamRegistry {
         // A poisoned table already rejects every call with PANIC. Never
         // take over its lock. Otherwise zero capacity prevents handle reuse.
         if let Ok(mut table) = self.table.lock() {
-            *table = HandleTable::new(0);
+            let retired = std::mem::replace(&mut *table, HandleTable::new(0));
+            drop(table);
+            drop(retired);
         }
     }
 

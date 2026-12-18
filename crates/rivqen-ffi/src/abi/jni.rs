@@ -7,10 +7,13 @@
 
 use super::StreamRegistry;
 use super::c::{guard, rq_stream_available, rq_stream_close, rq_stream_read, rq_stream_write};
-use super::status::{INVALID_ARGUMENT, PANIC};
+use super::status::{FAILED, INVALID_ARGUMENT, OK, PANIC};
+use crate::handle::Handle;
 use jni::objects::{JByteArray, JByteBuffer, JClass};
 use jni::sys::{jint, jlong};
 use jni::{EnvUnowned, Outcome, jni_sig, jni_str};
+use rivqen_model::error::ErrorCode;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 fn registry(address: jlong) -> *const StreamRegistry {
     usize::try_from(address.cast_unsigned())
@@ -18,6 +21,7 @@ fn registry(address: jlong) -> *const StreamRegistry {
 }
 
 fn packed(status: i32, n: usize) -> jlong {
+    let n = if matches!(status, OK | FAILED) { n } else { 0 };
     // Invariant: lengths fit jint, available is at most 64 KiB, and
     // every error number fits the low word.
     (i64::from(status) << 32) | i64::from(u32::try_from(n).unwrap_or_default())
@@ -34,9 +38,28 @@ enum Buffer<'a> {
     Array(JByteArray<'a>),
 }
 
+// A read already consumed these bytes. A failed copy must never look like EOF.
+fn copy_back(r: &StreamRegistry, handle: Handle, copy: impl FnOnce() -> bool) -> i32 {
+    let status = match catch_unwind(AssertUnwindSafe(copy)) {
+        Ok(true) => return OK,
+        Ok(false) => INVALID_ARGUMENT,
+        Err(payload) => {
+            super::c::drop_payload(payload);
+            PANIC
+        }
+    };
+    match r.fail(handle, ErrorCode::InternalError) {
+        Ok(()) => status,
+        Err(error) => super::c::registry_status(error),
+    }
+}
+
 /// # Safety
 /// The address is zero or a live registry. The JVM supplies a valid
-/// environment and an exclusive buffer independent of library memory.
+/// environment. The Kotlin declarations match the Rust signatures.
+/// The buffer is outside the registry and all stream buffers. No other
+/// thread touches it during the call. Direct memory stays mapped throughout
+/// the call and the bytes of a direct buffer for a write are initialized.
 unsafe fn transfer<'a>(
     mut env: EnvUnowned<'a>,
     address: jlong,
@@ -48,19 +71,10 @@ unsafe fn transfer<'a>(
 ) -> jlong {
     let registry = registry(address);
     let mut n = 0;
-    let status = guard(registry, || {
-        let call = |ptr: *mut u8, size, n: &mut usize| {
-            // SAFETY: range fits the exclusive JVM storage, which stays live
-            // until the call returns. Direct destinations are writable.
-            // The registry is live or null and n is a disjoint local.
-            if read {
-                // SAFETY: the checks above cover the writable range.
-                unsafe { rq_stream_read(registry, handle.cast_unsigned(), ptr, size, n) }
-            } else {
-                // SAFETY: JVM buffer bytes are readable in the checked range.
-                unsafe { rq_stream_write(registry, handle.cast_unsigned(), ptr, size, n) }
-            }
-        };
+    // SAFETY: the SDK keeps the registry live for the call or passes zero.
+    let live = unsafe { registry.as_ref() };
+    let handle = handle.cast_unsigned();
+    let status = guard(live, || {
         match env
             .with_env(|env| -> jni::errors::Result<i32> {
                 match buffer {
@@ -78,11 +92,16 @@ unsafe fn transfer<'a>(
                         else {
                             return Ok(INVALID_ARGUMENT);
                         };
-                        Ok(call(
-                            env.get_direct_buffer_address(buf)?.wrapping_add(start),
-                            size,
-                            &mut n,
-                        ))
+                        let ptr = env.get_direct_buffer_address(buf)?.wrapping_add(start);
+                        Ok(if read {
+                            // SAFETY: live or null registry, separate local count,
+                            // checked writable range in exclusive mapped storage.
+                            unsafe { rq_stream_read(registry, handle, ptr, size, &raw mut n) }
+                        } else {
+                            // SAFETY: same lifetime and bounds. The SDK supplies
+                            // initialized bytes and exclusive access for this write.
+                            unsafe { rq_stream_write(registry, handle, ptr, size, &raw mut n) }
+                        })
                     }
                     Buffer::Array(array) => {
                         if array.is_null() {
@@ -91,32 +110,53 @@ unsafe fn transfer<'a>(
                         let Some((_, size)) = range(offset, len, array.len(env)?) else {
                             return Ok(INVALID_ARGUMENT);
                         };
-                        // SAFETY: the SDK holds the channel through this call.
-                        let Some(r) = (unsafe { registry.as_ref() }) else {
+                        let Some(r) = live else {
                             return Ok(INVALID_ARGUMENT);
                         };
                         // Release the lock before JNI. The export validates
                         // the generation again if another thread closed it.
-                        let chunk = match r.with_stream(
-                            crate::handle::Handle::from_raw(handle.cast_unsigned()),
-                            |s| s.limits().max_chunk_bytes,
-                        ) {
+                        let chunk = match r
+                            .with_stream(Handle::from_raw(handle), |s| s.limits().max_chunk_bytes)
+                        {
                             Ok(chunk) => chunk,
                             Err(e) => return Ok(super::c::registry_status(e)),
                         };
                         let mut bytes = vec![0i8; size.min(chunk)];
+                        let size = bytes.len();
                         if !read {
                             array.get_region(env, offset, &mut bytes)?;
+                            // SAFETY: live registry, initialized local vector of
+                            // size bytes and a separate exclusive count.
+                            return Ok(unsafe {
+                                rq_stream_write(
+                                    registry,
+                                    handle,
+                                    bytes.as_ptr().cast(),
+                                    size,
+                                    &raw mut n,
+                                )
+                            });
                         }
-                        let status = call(bytes.as_mut_ptr().cast(), bytes.len(), &mut n);
-                        if read && status == super::status::OK {
-                            // On OK the export reports at most the capacity.
-                            let Some(out) = bytes.get(..n) else {
-                                return Ok(INVALID_ARGUMENT);
-                            };
-                            array.set_region(env, offset, out)?;
+                        // SAFETY: live registry, exclusive writable local vector
+                        // of size bytes and a separate exclusive count.
+                        let status = unsafe {
+                            rq_stream_read(
+                                registry,
+                                handle,
+                                bytes.as_mut_ptr().cast(),
+                                size,
+                                &raw mut n,
+                            )
+                        };
+                        if status != OK {
+                            return Ok(status);
                         }
-                        Ok(status)
+                        Ok(copy_back(r, Handle::from_raw(handle), || {
+                            // Invariant: OK reports at most the vector capacity.
+                            bytes
+                                .get(..n)
+                                .is_some_and(|out| array.set_region(env, offset, out).is_ok())
+                        }))
                     }
                 }
             })
@@ -125,8 +165,7 @@ unsafe fn transfer<'a>(
             Outcome::Ok(s) => s,
             Outcome::Err(_) => INVALID_ARGUMENT,
             Outcome::Panic(_) => {
-                // SAFETY: the SDK keeps the registry live for the whole call.
-                if let Some(r) = unsafe { registry.as_ref() } {
+                if let Some(r) = live {
                     r.mark_broken();
                 }
                 PANIC
@@ -202,7 +241,11 @@ unsafe extern "system" fn Java_dev_rivqen_NativeStream_close(
 ) -> jint {
     let r = registry(address);
     // SAFETY: the SDK keeps the registry alive.
-    guard(r, || unsafe { rq_stream_close(r, handle.cast_unsigned()) })
+    let live = unsafe { r.as_ref() };
+    // SAFETY: same live or null registry.
+    guard(live, || unsafe {
+        rq_stream_close(r, handle.cast_unsigned())
+    })
 }
 
 /// # Safety
@@ -217,7 +260,9 @@ unsafe extern "system" fn Java_dev_rivqen_NativeStream_available(
     let r = registry(address);
     let mut n = 0;
     // SAFETY: the SDK keeps the registry alive and n is a disjoint local.
-    let status = guard(r, || unsafe {
+    let live = unsafe { r.as_ref() };
+    // SAFETY: same live or null registry and disjoint local count.
+    let status = guard(live, || unsafe {
         rq_stream_available(r, handle.cast_unsigned(), &raw mut n)
     });
     packed(status, n)
@@ -231,4 +276,34 @@ fn ffi_jni_ranges_and_status_words() {
     }
     assert_eq!(packed(super::status::FAILED, 12), -8_589_934_580);
     assert_eq!(packed(super::status::OK, 65536), 65536);
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn failed_region_copy_invalidates_remaining_document() {
+    for expected in [INVALID_ARGUMENT, PANIC] {
+        let r = StreamRegistry::new(1);
+        let h = r.open_document(vec![1, 2], 1).unwrap();
+        let mut byte = 0;
+        let mut n = 0;
+        let mut read = || {
+            // SAFETY: live registry, exclusive byte and disjoint local count.
+            let status =
+                unsafe { rq_stream_read(&raw const r, h.raw(), &raw mut byte, 1, &raw mut n) };
+            (status, n)
+        };
+        assert_eq!(read(), (OK, 1));
+        let status = copy_back(&r, h, || {
+            assert_ne!(expected, PANIC, "region failure");
+            false
+        });
+        assert_eq!(packed(status, 1), i64::from(expected) << 32);
+        assert_eq!(
+            read(),
+            (
+                FAILED,
+                super::status::error_number(ErrorCode::InternalError)
+            )
+        );
+    }
 }

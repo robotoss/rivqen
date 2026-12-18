@@ -23,7 +23,7 @@ fun unpack(word: Long): Pair<Int, Long> = (word shr 32).toInt() to (word and 0xf
 
 /** The byte channel of one engine. */
 class Channel(engine: FfiEngine) {
-    private val native = NativeStream(engine.streamChannel())
+    private val native = NativeStream(engine)
 
     fun write(stream: ULong, bytes: ByteArray): Pair<Int, Long> =
         unpack(native.writeArray(stream.toLong(), bytes, 0, bytes.size))

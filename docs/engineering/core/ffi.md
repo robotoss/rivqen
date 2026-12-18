@@ -505,6 +505,28 @@ Run these commands from the repository root:
 1. Set `KOTLIN_STDLIB` when `kotlinc` is not the standard distribution.
 2. Run `sh tools/fulltest.sh ffi-host`.
 
+## 11. The mobile library builds
+
+<Badge type="info" text="DESIGN" /> The build scripts make the mobile library with `cargo rustc --crate-type cdylib` (Android) or `staticlib` (iOS). The crate keeps the crate type `lib`, so the host tests still link the `rlib` (DL-276). Android: ABIs `arm64-v8a` and `x86_64`, API 26, no 32-bit ABI. Two variants: `legacy` (features `legacy,jni`) and `default` (feature `jni`; Android always needs JNI, DL-271).
+
+<Badge type="info" text="DESIGN" /> `tools/ffi-android/build.sh` builds each ABI and variant out of the source tree, links with 16 KiB pages (`-z max-page-size=16384`), strips the file and checks it. The export list must be the `rq_` functions of `rivqen_stream.h`, the `Java_` functions of `abi/jni.rs` and the UniFFI scaffolding, and nothing else. Every `LOAD` segment must be aligned to 16 KiB. `NEEDED` can name only `libc`, `libm`, `libdl` and `liblog`. The script writes the sizes (unstripped, stripped, gzip of stripped) to `sizes.json`. See `tools/ffi-android/README.md`.
+
+<Badge type="tip" text="FACT" /> Measured on 2026-12-18 in the sandbox (Rust 1.99.1, Swift `clang` 21 with the sysroot of NDK r31 beta1, API 26): the four builds pass. Each exports 4 C ABI, 6 JNI and 117 UniFFI functions and 68 UniFFI metadata symbols, and needs only `libdl`, `libm` and `libc`.
+
+| ABI | Variant | Stripped (bytes) | gzip (bytes) |
+|---|---|---|---|
+| `arm64-v8a` | `legacy` | 3 721 048 | 1 772 072 |
+| `arm64-v8a` | `default` | 3 509 592 | 1 671 487 |
+| `x86_64` | `legacy` | 3 946 144 | 1 879 029 |
+| `x86_64` | `default` | 3 686 432 | 1 767 868 |
+
+<Badge type="warning" text="RESEARCH" /> The sandbox compiler is not the NDK compiler, and the NDK is a beta (R-17). The release build and its sizes come from NDK r30 on the Mac (M-01). The size budget is Q-D. The 68 `UNIFFI_META_*` symbols are metadata for the binding generator; removing them from a release file is a size option for Q-D.
+
+Run these commands from the repository root:
+
+1. Set `RQ_ANDROID_CLANG_DIR`, or set `ANDROID_NDK_HOME` on a host where the NDK `clang` runs.
+2. Run `sh tools/fulltest.sh ffi-android`.
+
 ## Related
 
 - [Streaming](/engineering/core/streaming)

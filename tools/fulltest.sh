@@ -6,9 +6,10 @@
 # CI (.github/workflows/checks.yml) runs the same groups.
 #
 # Usage: sh tools/fulltest.sh [group ...]
-#   Groups: node python core rust java php diff lab docs miri ffi-host. No group: all
-#   groups except miri (WP-09, H-166: run it on the development host at a sprint close)
-#   and ffi-host (WP-09 S2 T-08, H-182: the host toolchains are not in CI).
+#   Groups: node python core rust java php diff lab docs miri ffi-host ffi-android. No
+#   group: all groups except miri (WP-09, H-166: run it on the development host at a
+#   sprint close), ffi-host (WP-09 S2 T-08, H-182: the host toolchains are not in CI)
+#   and ffi-android (WP-09 S3 T-01: the Android compiler is not in CI).
 #
 # Requirements per group (install the dependencies first, see each package README):
 #   node    Node.js 22 or later; `npm ci --ignore-scripts` in tools/rqp-protocol,
@@ -30,6 +31,10 @@
 #   ffi-host Linux or macOS with JDK 21, kotlinc 2.4 and Swift 6; JNA 5.19.1 (JNA_JAR, or
 #           the download of tools/ffi-host/run.sh); KOTLIN_STDLIB for a compiler without
 #           a bundled runtime (tools/ffi-host/README.md)
+#   ffi-android the Rust targets aarch64-linux-android and x86_64-linux-android, the
+#           crates fetched (`cargo fetch --locked`), and ANDROID_NDK_HOME or
+#           RQ_ANDROID_CLANG_DIR (tools/ffi-android/README.md); without a compiler the
+#           build step is skipped with a "skip" line
 #
 # Exit code: 0 when every step passes, 1 otherwise. The log of a failed step is printed.
 
@@ -167,6 +172,16 @@ group_ffi_host() {
   step ffi-host 'sh tools/ffi-host/run.sh'
 }
 
+group_ffi_android() {
+  # The Android library of rivqen-ffi: checker tests, then the builds and checks (DL-276).
+  step ffi-android-lib 'sh tools/ffi-android/lib/test.sh'
+  if reason=$(cd "$ROOT" && sh tools/ffi-android/build.sh --probe 2>&1); then
+    step ffi-android 'sh tools/ffi-android/build.sh'
+  else
+    echo "skip  ffi-android (${reason#ffi-android: })"
+  fi
+}
+
 group_docs() {
   step docs 'npm run docs:build'
 }
@@ -176,6 +191,7 @@ for g in "$@"; do
   case $g in
     node | python | core | rust | java | php | diff | lab | docs | miri) "group_$g" ;;
     ffi-host) group_ffi_host ;;
+    ffi-android) group_ffi_android ;;
     *)
       echo "fulltest: unknown group '$g'" >&2
       exit 2

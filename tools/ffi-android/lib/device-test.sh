@@ -24,8 +24,9 @@ mkdir -p "$kit/lib/arm64-v8a" "$kit/tests/arm64-v8a"
 echo '{"schema": "rivqen-ffi-android-kit/1", "commit": "test"}' >"$kit/kit.json"
 : >"$kit/.rivqen-kit"
 : >"$kit/lib/arm64-v8a/librivqen_ffi.so"
-printf 'ffi-legacy-lib\nstream-stream_rules\n' >"$kit/tests/arm64-v8a/list.txt"
+printf 'ffi-legacy-lib\nffi-default-lib\nstream-stream_rules\n' >"$kit/tests/arm64-v8a/list.txt"
 : >"$kit/tests/arm64-v8a/ffi-legacy-lib"
+: >"$kit/tests/arm64-v8a/ffi-default-lib"
 : >"$kit/tests/arm64-v8a/stream-stream_rules"
 : >"$kit/smoke.dex"
 : >"$kit/bench.dex"
@@ -62,7 +63,12 @@ case "$1" in
         fi
         exit 0
         ;;
-    shell) shift ;;
+    shell)
+        shift
+        # A real `adb shell` without -n forwards its standard input to the
+        # device and so reads it to the end; the fake does the same and logs it.
+        if [ "${1:-}" = -n ]; then shift; elif [ ! -t 0 ]; then cat >>"$FAKE_LOG.stdin"; fi
+        ;;
     *) echo "fake adb: unknown $*" >&2; exit 1 ;;
 esac
 cmd="$*"
@@ -225,11 +231,11 @@ run device_abi_not_in_the_kit_fails FAKE_ABIS=x86_64 -- check
 expect 1 "the kit has no ABI of the device" && ok
 
 run full_run_passes_and_writes_the_report RQ_BENCH_QUICK=1 -- all
-if expect 0 "PASS tests 2/2 binaries (6 passed, 0 failed, 2 ignored), smoke pass (2 passed, 0 failed), bench pass"; then
+if expect 0 "PASS tests 3/3 binaries (9 passed, 0 failed, 3 ignored), smoke pass (2 passed, 0 failed), bench pass"; then
     r=$(report)
     if [ -z "$r" ] || ! valid_json "$r"; then
         bad "report.json missing or not JSON"
-    elif [ "$(field "$r" 'r["result"], r["device"]["model"], r["device"]["kit_abi"], r["tests"]["binaries_passed"], r["smoke"]["passed"], len(r["bench"]["cases"]), r["bench"]["load"]["start"], r["kit"]["commit"]')" != "('pass', 'Fake Phone 9', 'arm64-v8a', 2, 2, 12, '0.25 0.50 0.75', 'test')" ]; then
+    elif [ "$(field "$r" 'r["result"], r["device"]["model"], r["device"]["kit_abi"], r["tests"]["binaries_passed"], r["tests"]["binaries_listed"], r["smoke"]["passed"], len(r["bench"]["cases"]), r["bench"]["load"]["start"], r["kit"]["commit"]')" != "('pass', 'Fake Phone 9', 'arm64-v8a', 3, 3, 2, 12, '0.25 0.50 0.75', 'test')" ]; then
         bad "report fields: $(field "$r" 'r')"
     elif ! removed; then
         bad "the run directory was not removed"
@@ -246,12 +252,29 @@ if expect 0 "PASS tests 2/2 binaries (6 passed, 0 failed, 2 ignored), smoke pass
     fi
 fi
 
+# Review of S3: `adb shell` reads standard input, so it must never get the
+# list that the test loop reads. Each of the 3 listed binaries must run.
+run every_listed_test_binary_runs -- test
+if expect 0 "PASS tests 3/3 binaries"; then
+    r=$(report)
+    ran=$(grep -c 'shell cd .*/work.*/tests/' "$log")
+    if [ "$ran" != 3 ]; then
+        bad "$ran test binaries ran, the kit lists 3"
+    elif [ -s "$log.stdin" ]; then
+        bad "adb got standard input: $(cat "$log.stdin")"
+    elif [ "$(field "$r" 'r["tests"]["binaries_listed"], r["tests"]["binaries"], [t["binary"] for t in r["tests"]["runs"]]')" != "(3, 3, ['ffi-legacy-lib', 'ffi-default-lib', 'stream-stream_rules'])" ]; then
+        bad "report fields: $(field "$r" 'r["tests"]')"
+    else
+        ok
+    fi
+fi
+
 run failing_test_binary_fails_and_cleans_up FAKE_FAIL_TEST=stream-stream_rules -- test
 if expect 1 "FAIL stream-stream_rules (exit 101, 1 failed)"; then
     r=$(report)
     if ! removed; then
         bad "the run directory was not removed"
-    elif [ "$(field "$r" '[t["result"] for t in r["tests"]["runs"]], r["result"], r["smoke"]["result"]')" != "(['pass', 'fail'], 'fail', 'skipped')" ]; then
+    elif [ "$(field "$r" '[t["result"] for t in r["tests"]["runs"]], r["result"], r["smoke"]["result"]')" != "(['pass', 'pass', 'fail'], 'fail', 'skipped')" ]; then
         bad "report fields: $(field "$r" 'r["tests"]')"
     else
         ok

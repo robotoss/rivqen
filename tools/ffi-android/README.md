@@ -244,6 +244,11 @@ short benchmark (5 warm-up and 20 measured documents). In the sandbox, set
 7. It removes the run directory at the end, also after a failure, a lost
    connection or a signal (Ctrl-C).
 
+Each `adb` call reads `/dev/null`: `adb shell` forwards its standard input to
+the device, so it must never get the list that the test loop reads. The loop
+reads the list on descriptor 3, and the run fails when fewer binaries ran than
+the kit lists (`binaries_listed` in `report.json`).
+
 Each shell command on the device ends with its exit status. If that line is
 missing, the connection is lost: the script writes the report so far, tries to
 remove the run directory, and stops with exit status 1. It reads no logcat.
@@ -255,7 +260,7 @@ The report directory is `out/ffi-android-report-<model>-<YYYYMMDD-HHMM>/`
 
 | Path | Content |
 |---|---|
-| `report.json` | Result, device, the `kit.json` content, each test binary (result, exit, passed, failed, ignored), the smoke checks, the benchmark result and load, start and end times |
+| `report.json` | Result, device, the `kit.json` content, the count of listed and run test binaries, each test binary (result, exit, passed, failed, ignored), the smoke checks, the benchmark result and load, start and end times |
 | `tests/<name>.log` | The output of each test binary |
 | `smoke.log`, `smoke.jsonl` | The smoke output and its JSON lines |
 | `bench/<direction>-<path>-<chunk>.json`, `.log` | Each benchmark case |
@@ -287,7 +292,7 @@ arm64, Rust 1.99.1, Swift `clang` 21 with the sysroot of NDK r31 beta1, d8
   `smoke.dex` 2 752 904 bytes, `bench.dex` 2 561 048 bytes.
 - `host-smoke.sh`: the 10 smoke checks pass on the JVM. The bench self-check
   and the six cases with chunks of 16 KiB pass.
-- `device-test.sh`: 17 cases pass.
+- `device-test.sh`: 18 cases pass.
 
 <Badge type="warning" text="RESEARCH" /> Not yet run on a device (the sandbox
 has none). Open points for the first device run:

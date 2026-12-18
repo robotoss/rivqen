@@ -17,13 +17,14 @@
 use std::ptr;
 use std::sync::Arc;
 
-use rivqen_ffi::abi::rq_stream_write;
-use rivqen_ffi::abi::status::{OK, PENDING};
+use rivqen_ffi::abi::status::{END, FAILED, OK, PENDING, error_number};
+use rivqen_ffi::abi::{rq_stream_close, rq_stream_read, rq_stream_write};
 use rivqen_ffi::control::{
     FfiAction, FfiCredentials, FfiEngine, FfiErrorCode, FfiEvent, FfiField, FfiHttpFailureKind,
     FfiNow, FfiOpenRequest, FfiOutcome, FfiPressureLevel, FfiResponseHead, FfiSession,
     FfiSessionActions, ffi_abi_version, ffi_default_engine_config,
 };
+use rivqen_model::error::ErrorCode;
 
 const ORIGIN: &str = "https://shop.example.com";
 const URL: &str = "https://shop.example.com/catalog";
@@ -352,4 +353,167 @@ fn ffi_lifecycle_rqp_request_carries_the_field_lines_of_the_core() {
             ("accept", "text/html")
         ]
     );
+}
+
+// ------------------------------------------- DL-273, DL-277 (RQP)
+
+/// The full page of `FX-RQ-C05-TYPE-UPPERCASE` (an RQP first visit).
+const PAGE: &[u8] =
+    include_bytes!("../../../fixtures/rqp/protocol/FX-RQ-C05-TYPE-UPPERCASE/response.body");
+
+fn page_head(request: u64) -> FfiEvent {
+    let field = |name: &str, value: &str| FfiField {
+        name: name.to_owned(),
+        value: value.to_owned(),
+    };
+    FfiEvent::HttpResponseHead {
+        head: FfiResponseHead {
+            request,
+            status: 200,
+            fields: vec![
+                field("content-type", "text/html; charset=utf-8"),
+                field("rq-version", "1"),
+                field("etag", "\"r1.RdZd06nCaPfKHlfMbqXINPA1sGSJ58jvWVRWF94FDz8\""),
+                field("cache-control", "no-cache"),
+            ],
+            final_url: URL.to_owned(),
+            redirected: false,
+            fields_visible: true,
+            credentials: FfiCredentials::Absent,
+        },
+    }
+}
+
+/// An RQP first visit of `URL` (the manifest of the page binds it) in the partition of 32 bytes `partition`,
+/// with no store: the engine shows the full page. The session and the
+/// `LoadDocument` stream.
+fn document(engine: &FfiEngine, partition: u8) -> (FfiSession, u64) {
+    let request = FfiOpenRequest {
+        url: URL.to_owned(),
+        anonymous: false,
+        network_valid: true,
+        platform_fields: Vec::new(),
+    };
+    let out = engine
+        .open(
+            now(0),
+            request,
+            vec![partition; 32],
+            vec![1; 32],
+            Some(vec![9; 16]),
+        )
+        .unwrap();
+    let (request, stream) = request_of(&out.actions);
+    drop(
+        engine
+            .handle(now(1), out.session, page_head(request))
+            .unwrap(),
+    );
+    assert_eq!(write(engine, stream, PAGE), (OK, PAGE.len()));
+    let end = engine
+        .handle(now(2), out.session, FfiEvent::HttpCompleted { request })
+        .unwrap();
+    let docs: Vec<_> = end
+        .iter()
+        .filter_map(|a| match a {
+            FfiAction::LoadDocument { stream, .. } => Some(*stream),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(docs.len(), 1, "{end:?}");
+    (out.session, docs[0])
+}
+
+/// Reads `stream` until a status other than `OK`: the bytes, the status
+/// and the count or error number of the last call.
+fn read_all(engine: &FfiEngine, stream: u64) -> (Vec<u8>, i32, usize) {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 256];
+    loop {
+        let mut n = 0;
+        // SAFETY: as in `write`, with `buf` valid for `len` writes.
+        let status = unsafe {
+            rq_stream_read(
+                ptr::from_ref(engine.registry()),
+                stream,
+                buf.as_mut_ptr(),
+                buf.len(),
+                &raw mut n,
+            )
+        };
+        if status != OK {
+            return (out, status, n);
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+}
+
+fn close(engine: &FfiEngine, stream: u64) -> i32 {
+    // SAFETY: as in `write`.
+    unsafe { rq_stream_close(ptr::from_ref(engine.registry()), stream) }
+}
+
+/// The result of a read of a stream that failed with
+/// `AUTH_PARTITION_CHANGED` before its first byte.
+fn auth_failed() -> (Vec<u8>, i32, usize) {
+    (
+        Vec::new(),
+        FAILED,
+        error_number(ErrorCode::AuthPartitionChanged),
+    )
+}
+
+#[test]
+fn ffi_lifecycle_rqp_partition_change_fails_the_unread_outputs_of_the_partition() {
+    let engine = engine();
+    // Partition 7: an open navigation with an unread page, one with a page
+    // read to END, a cancelled one with an unread page. Partition 8: an
+    // open and a cancelled navigation with unread pages.
+    let (_, unread) = document(&engine, 7);
+    let (_, read) = document(&engine, 7);
+    let (gone, cancelled) = document(&engine, 7);
+    let (_, other) = document(&engine, 8);
+    let (gone_other, cancelled_other) = document(&engine, 8);
+    assert_eq!(read_all(&engine, read), (PAGE.to_vec(), END, 0));
+    drop(engine.cancel(now(3), gone).unwrap());
+    drop(engine.cancel(now(3), gone_other).unwrap());
+    drop(engine.on_partition_changed(now(4), vec![7; 32]).unwrap());
+    // DL-273 and DL-277: no page of the old account shows after the change.
+    assert_eq!(read_all(&engine, unread), auth_failed());
+    assert_eq!(read_all(&engine, cancelled), auth_failed());
+    // A reader that saw END keeps END; partition 8 keeps its pages.
+    assert_eq!(read_all(&engine, read), (Vec::new(), END, 0));
+    assert_eq!(read_all(&engine, other), (PAGE.to_vec(), END, 0));
+    assert_eq!(read_all(&engine, cancelled_other), (PAGE.to_vec(), END, 0));
+    for stream in [unread, read, cancelled, other, cancelled_other] {
+        assert_eq!(close(&engine, stream), OK);
+    }
+    assert_eq!(live(&engine), 0);
+}
+
+#[test]
+fn ffi_lifecycle_rqp_partition_changed_event_fails_the_unread_outputs_of_its_session() {
+    let engine = engine();
+    let (a, unread) = document(&engine, 7);
+    let (b, read) = document(&engine, 7);
+    let (_, other) = document(&engine, 7);
+    assert_eq!(read_all(&engine, read), (PAGE.to_vec(), END, 0));
+    // DL-277: the event names one session; it also reaches a session that
+    // closed after its page.
+    drop(
+        engine
+            .handle(now(3), a, FfiEvent::PartitionChanged)
+            .unwrap(),
+    );
+    drop(
+        engine
+            .handle(now(3), b, FfiEvent::PartitionChanged)
+            .unwrap(),
+    );
+    assert_eq!(read_all(&engine, unread), auth_failed());
+    assert_eq!(read_all(&engine, read), (Vec::new(), END, 0));
+    assert_eq!(read_all(&engine, other), (PAGE.to_vec(), END, 0));
+    for stream in [unread, read, other] {
+        assert_eq!(close(&engine, stream), OK);
+    }
 }

@@ -276,6 +276,7 @@ const engineeringSidebar: DefaultTheme.SidebarItem[] = [
       { text: 'WP-08 S4', link: '/engineering/plan/sprints/WP-08-S4' },
       { text: 'WP-09 S1', link: '/engineering/plan/sprints/WP-09-S1' },
       { text: 'WP-09 S2', link: '/engineering/plan/sprints/WP-09-S2' },
+      { text: 'WP-09 S3', link: '/engineering/plan/sprints/WP-09-S3' },
       { text: 'Sprint record template', link: '/engineering/plan/sprints/template' }
     ]
   }

@@ -1028,9 +1028,8 @@ impl FfiEngine {
     }
 
     /// Test access: the number of output streams of cancelled navigations
-    /// that the engine keeps for `on_partition_changed` (DL-277). Only
-    /// the legacy unit tests open an output stream without a store.
-    #[cfg(all(test, feature = "legacy"))]
+    /// that the engine keeps for `on_partition_changed` (DL-277).
+    #[cfg(test)]
     pub(super) fn cancelled_for_test(&self) -> usize {
         self.lock()
             .inner

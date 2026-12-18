@@ -548,38 +548,99 @@ fn control_output_bound_counts_only_the_streams_that_the_reader_keeps() {
     assert_eq!(engine.take_log(64).unwrap().records, []);
 }
 
+/// The URL that the manifest of `FX-RQ-C05-TYPE-UPPERCASE` binds.
+const PAGE_URL: &str = "https://shop.example.com/catalog";
+
+/// An RQP first visit of `PAGE_URL` with no store: the session and the
+/// `LoadDocument` stream of the full page.
+fn rqp_document(engine: &FfiEngine) -> (FfiSession, crate::handle::Handle) {
+    const PAGE: &[u8] =
+        include_bytes!("../../../../fixtures/rqp/protocol/FX-RQ-C05-TYPE-UPPERCASE/response.body");
+    let field = |name: &str, value: &str| FfiField {
+        name: name.to_owned(),
+        value: value.to_owned(),
+    };
+    let out = engine
+        .open(
+            now(0),
+            request(PAGE_URL),
+            vec![7; 32],
+            vec![1; 32],
+            Some(vec![9; 16]),
+        )
+        .unwrap();
+    let (request, input) = request_of(&out.actions);
+    let head = FfiResponseHead {
+        request,
+        status: 200,
+        fields: vec![
+            field("content-type", "text/html; charset=utf-8"),
+            field("rq-version", "1"),
+            field("etag", "\"r1.RdZd06nCaPfKHlfMbqXINPA1sGSJ58jvWVRWF94FDz8\""),
+            field("cache-control", "no-cache"),
+        ],
+        final_url: PAGE_URL.to_owned(),
+        redirected: false,
+        fields_visible: true,
+        credentials: FfiCredentials::Absent,
+    };
+    drop(
+        engine
+            .handle(now(1), out.session, FfiEvent::HttpResponseHead { head })
+            .unwrap(),
+    );
+    let written = engine
+        .registry()
+        .with_stream(input, |s| s.write(PAGE))
+        .unwrap();
+    assert_eq!(written, PAGE.len());
+    let end = engine
+        .handle(now(2), out.session, FfiEvent::HttpCompleted { request })
+        .unwrap();
+    let stream = end
+        .iter()
+        .find_map(|a| match a {
+            FfiAction::LoadDocument { stream, .. } => {
+                Some(crate::handle::Handle::from_raw(*stream))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{end:?}"));
+    (out.session, stream)
+}
+
+/// The reader closes `stream`.
+fn reader_closes(engine: &FfiEngine, stream: crate::handle::Handle) {
+    engine
+        .registry()
+        .with_table(|table| table.remove(stream))
+        .unwrap()
+        .unwrap();
+}
+
 #[test]
-#[cfg(feature = "legacy")]
 fn control_dl277_cancel_keeps_only_the_outputs_that_the_reader_keeps() {
     let engine = engine();
-    let answer = |intercept| {
-        let out = open(&engine);
-        hooks(&engine, |h| {
-            h.inject = vec![head(intercept), end(intercept)];
-        });
-        let actions = engine
-            .handle(now(1), out.session, FfiEvent::WebViewReady)
-            .unwrap();
-        drop(engine.cancel(now(2), out.session).unwrap());
-        stream_of(&actions)
-    };
-    let first = answer(0);
-    assert_eq!(engine.cancelled_for_test(), 1);
-    // The reader closes the first answer: the next cancel drops it from
-    // the list, so the list holds only streams of the registry.
-    engine
-        .registry()
-        .with_table(|table| table.remove(first))
-        .unwrap()
-        .unwrap();
-    let second = answer(1);
-    assert_eq!(engine.cancelled_for_test(), 1);
-    assert_eq!(live_streams(&engine), 1);
-    engine
-        .registry()
-        .with_table(|table| table.remove(second))
-        .unwrap()
-        .unwrap();
+    let (a, first) = rqp_document(&engine);
+    let (b, second) = rqp_document(&engine);
+    drop(engine.cancel(now(3), a).unwrap());
+    drop(engine.cancel(now(3), b).unwrap());
+    assert_eq!(engine.cancelled_for_test(), 2);
+    // The reader closes the first page: the next cancel drops it from the
+    // list.
+    reader_closes(&engine, first);
+    let (c, third) = rqp_document(&engine);
+    drop(engine.cancel(now(3), c).unwrap());
+    assert_eq!(engine.cancelled_for_test(), 2);
+    // A page that the reader closed before the cancel never enters it.
+    let (d, fourth) = rqp_document(&engine);
+    reader_closes(&engine, fourth);
+    drop(engine.cancel(now(3), d).unwrap());
+    assert_eq!(engine.cancelled_for_test(), 2);
+    assert_eq!(live_streams(&engine), 2);
+    reader_closes(&engine, second);
+    reader_closes(&engine, third);
+    assert_eq!(live_streams(&engine), 0);
 }
 
 #[test]

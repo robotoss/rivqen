@@ -44,7 +44,7 @@ closed in the sandbox: NOT FOUND here (R-14). The `cargo metadata` layer of
 `uniffi_bindgen` is off (`default-features = false`): `rivqen-ffi` has no
 `uniffi.toml`.
 
-<Badge type="info" text="DESIGN" /> The XCFramework and the Android AAR of S3
-need a `staticlib` and a `cdylib` for each mobile target. Those builds can
-use the same `--crate-type` argument, or a `[lib] crate-type` entry in the
-crate manifest (architect, DL-261).
+<Badge type="tip" text="FACT" /> The mobile builds use the same
+`--crate-type` argument: `cdylib` for Android, `staticlib` for iOS. The crate
+manifest keeps the crate type `lib` (DL-276). The Android build is
+`tools/ffi-android/build.sh` (WP-09 S3); no AAR is built in WP-09.

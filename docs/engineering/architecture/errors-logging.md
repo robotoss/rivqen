@@ -76,7 +76,7 @@ Exceptions use `#[expect(lint, reason = "…")]` with a written reason. A review
 4. A caught panic closes the engine (fail closed). The engine object and its byte channel registry share one broken flag. Every later method gives the same fixed result, and every later byte channel call gives `PANIC`. The SDK loads each open navigation normally and drops the engine object. A panic in a store object closes the store and its token table (WP-09 S2, T-06).
 5. Rivqen installs no panic hook. A hook is global for the process and replaces the hook of the app. A panic location goes only to the log queue (`take_log`), and only if the human allows a hook later (ADR-019 Q-A/7).
 
-<Badge type="tip" text="FACT" /> Built today: `panic = "unwind"` in `[profile.release]` of the root `Cargo.toml`; the four byte channel exports run in `catch_unwind`, set the broken flag of the registry and give `PANIC` (`crates/rivqen-ffi/src/abi/c.rs`, `guard`; [FFI boundary](/engineering/core/ffi) §8). The UniFFI objects and their guards come in WP-09 S2.
+<Badge type="tip" text="FACT" /> Built today: `panic = "unwind"` in `[profile.release]` of the root `Cargo.toml`; the four byte channel exports run in `catch_unwind`, set the broken flag of the registry and give `PANIC` (`crates/rivqen-ffi/src/abi/c.rs`, `guard`; [FFI boundary](/engineering/core/ffi) §8). Since WP-09 S2 every method of `FfiEngine` and `FfiStore` runs in `catch_unwind` too; after a panic an engine method gives `EngineFailed` with `INTERNAL_ERROR` (`crates/rivqen-ffi/src/control/engine.rs`; [FFI boundary](/engineering/core/ffi) §10.4).
 
 ### 2.4 Logging in Rust
 

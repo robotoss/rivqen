@@ -2,7 +2,7 @@
 
 Streaming lets the WebView start to parse and render HTML before the full document arrives. This page defines how the core and the adapters move document bytes with bounded memory.
 
-**Status:** <Badge type="tip" text="FACT" /> for the crate `rivqen-stream` (§3, §6; WP-09 S1). <Badge type="info" text="DESIGN" /> for the bridge stream in the sessions and the platform parts (§2, §4; WP-09 S2 and later). <Badge type="warning" text="RESEARCH" /> The copy cost of the direction into the core is measured in WP-09 S1 (T-04); the device check is H-165.
+**Status:** <Badge type="tip" text="FACT" /> for the crate `rivqen-stream` (§3, §6; WP-09 S1). <Badge type="info" text="DESIGN" /> for the bridge stream and the platform parts (§2, §4; the SDKs, WP-10 and WP-11). Since WP-09 S2 the engine object of the FFI carries every document and request body in a `DocumentStream` ([FFI boundary](/engineering/core/ffi) §8, §10); the RQP full document stays buffered until `decide` (ADR-018, H-170). <Badge type="warning" text="RESEARCH" /> The copy cost of the direction into the core is measured in WP-09 S1 (T-04); the device check is H-165.
 
 [[toc]]
 
@@ -46,7 +46,7 @@ flowchart TD
 | Chunk size | <Badge type="tip" text="FACT" /> One `read` gives at most `min(buf.len(), maxChunkBytes)` bytes. <Badge type="info" text="DESIGN" /> The WebView sets the block size; the default chunk of the adapter is 16 KiB, within 8 to 64 KiB (item 4). |
 | Backpressure | <Badge type="tip" text="FACT" /> `write` takes only the bytes that fit and gives the count; `free()` gives the room. Pending bytes are at most `prefixBufferBytes + maxChunkBytes` (item 6). <Badge type="info" text="DESIGN" /> When `free()` is 0, the adapter stops the network read. |
 | Errors | <Badge type="tip" text="FACT" /> `fail(code)` drops the pending bytes. Every later `read` gives `Failed(code)`, never `End`: a body that ends early never looks like a complete document (item 5). |
-| Order | <Badge type="tip" text="FACT" /> The bytes come out in the order of the `write` calls. The stream has one reader (item 7). The stream has no sequence number. <Badge type="info" text="DESIGN" /> The ABI record (Q-A of WP-09) decides whether the byte channel has one. |
+| Order | <Badge type="tip" text="FACT" /> The bytes come out in the order of the `write` calls. The stream has one reader (item 7). The stream has no sequence number. <Badge type="tip" text="FACT" /> The byte channel has no sequence number either ([ADR-019](/engineering/architecture/adr/ADR-019-ffi-abi) §3 item 7, Accepted, H-171). |
 | Copies | <Badge type="tip" text="FACT" /> `write` copies each byte once into the stream; `read` copies each byte once out of it. `copied_bytes()` counts both, so one document byte that goes in and out counts 2. <Badge type="info" text="DESIGN" /> The FFI reports this count as the metric `ffi_copy_bytes` (one copy per direction across the boundary, [ADR-002](/engineering/architecture/adr/ADR-002-ffi-technology)). Do not claim "zero copy" without a measurement. |
 
 <Badge type="tip" text="FACT" /> The engine uses the prefix bound for live intercepts and network input. A complete document already has a size limit in the core. The stream takes its allocation with `VecDeque::from` and counts only the bytes read out. A discarded input byte adds no copy. See [FFI boundary §8](/engineering/core/ffi#_8-the-byte-channel).

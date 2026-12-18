@@ -341,7 +341,7 @@ The cause (`Error::source`) never crosses (ADR-017). `RivqenError` boxes its con
 
 ## Consequences
 
-<Badge type="info" text="DESIGN" /> If the human takes every recommendation:
+<Badge type="info" text="DESIGN" /> The human took every recommendation (H-171 to H-173):
 
 - Easier: document and cache bytes never use UniFFI; one numbering of errors; one fail-closed path after a panic; the SDK gets one engine object, one store object and four C functions.
 - Harder: S2 grows (mirror types, the store object, the key port, the drain of the input streams). The SDK wrappers of WP-10 and WP-11 must keep the engine object alive during C calls and keep handles inside their engine.
@@ -363,7 +363,7 @@ The cause (`Error::source`) never crosses (ADR-017). `RivqenError` boxes its con
 
 1. **Lifecycle suite** in three layers (Rust `crates/rivqen-ffi/tests/ffi_lifecycle_*.rs`, Kotlin on the host JVM, Swift on the Mac host): open → events → close; cancel; reload and an old generation; a second close; every call on a closed handle and on a closed engine object; a stream read after the end, after an error and after close; an error is never `END`; a panic in each export and each UniFFI method (L-4); two threads (the engine dispatcher and a web view reader); two engine objects in one process; no handle leak (a counter per handle type).
 2. **Miri** with `-Zmiri-strict-provenance` on the handle table, the byte channel, the read handle of a complete document and the Rust-only parts of the engine object (`fulltest` group `miri`).
-3. **Header test** `ffi_header_*`: every status, catalog number, export, pointer contract and `RQ_ABI_VERSION` equal in Rust and in `rivqen_stream.h`.
+3. **Header test** `ffi_header_*`: every status, catalog number, export, pointer contract and the ABI version constants (`RQ_ABI_VERSION_BASE`, `RQ_ABI_LEGACY_BIT`) equal in Rust and in `rivqen_stream.h`.
 4. **Fuzz:** `ffi_byte_channel` with steps for the read handle of a complete document and the drain of an input stream; `session_events` unchanged; 10 minutes per target at the sprint close, 1 hour at the acceptance (H-144).
 5. **Map tests:** every core variant of today maps; an unknown variant fails closed; a marker scan of the generated Kotlin and Swift records and of the log records.
 6. **Memory:** with a reader that does not read, the pending bytes of the input and output streams stay inside the bound (ADR-009 verification 3).

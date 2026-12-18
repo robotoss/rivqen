@@ -51,7 +51,7 @@ Rivqen errors are typed. Each error has a category, a stable code, and a **fallb
 
 <Badge type="tip" text="FACT" /> The column **FFI number** gives the number of the code at the FFI boundary. The source is `rivqen_ffi::abi::status::error_number` (`crates/rivqen-ffi/src/abi/status.rs`). The C header has each number as `RQ_STREAM_ERROR_<code>` (`crates/rivqen-ffi/include/rivqen_stream.h`). The byte channel gives the number in the out value of `FAILED` ([FFI boundary](/engineering/core/ffi) §8.3).
 
-<Badge type="info" text="DESIGN" /> The UniFFI error record has the same number in its field `number` ([ADR-019](/engineering/architecture/adr/ADR-019-ffi-abi) §3 Q-A/2 and §5, H-171). S2 builds the record.
+<Badge type="tip" text="FACT" /> The UniFFI errors have the same number in their field `number` ([ADR-019](/engineering/architecture/adr/ADR-019-ffi-abi) §3 Q-A/2 and §5, H-171): the variants of `FfiEngineError` (`crates/rivqen-ffi/src/control/types.rs`) and `FfiStoreError::Failed` (`crates/rivqen-ffi/src/store/object.rs`), built in WP-09 S2 ([FFI boundary](/engineering/core/ffi) §9, §10).
 
 Rules:
 

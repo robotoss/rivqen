@@ -401,8 +401,51 @@ fn document_and_drain(data: &[u8], chunk: usize) {
     assert_eq!(input.copied_bytes(), taken as u64);
 }
 
+/// What `request_drain` learns from the actions of the engine.
+struct Watch {
+    /// The first request of the session.
+    request: u64,
+    /// The time at which the core stopped reading `request`: the session
+    /// closed, or the core sent another request (the fallback). The engine
+    /// then starts the discarding drain of the input (DL-262).
+    stopped: Option<u64>,
+    /// The last `ScheduleTimer` deadline.
+    timer: Option<u64>,
+}
+
+impl Watch {
+    fn note(&mut self, actions: &[rivqen_ffi::control::FfiAction], mono: u64) {
+        use rivqen_ffi::control::FfiAction;
+        for action in actions {
+            match action {
+                FfiAction::SessionClosed => {
+                    self.stopped.get_or_insert(mono);
+                }
+                FfiAction::SendHttpRequest { request, .. } if *request != self.request => {
+                    self.stopped.get_or_insert(mono);
+                }
+                FfiAction::ScheduleTimer { deadline_ms } => self.timer = Some(*deadline_ms),
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Exercise the engine drain as well as the stream in isolation. Reserve
 /// a selector so the cheap handle model still gets most executions.
+///
+/// The rules (FFI boundary section 8.4, "Request lifetime"; section 10.2,
+/// rules 4 and 5; DL-274 (3), DL-262): the engine puts no deadline of its
+/// own on a request, the core deadlines decide. The drain deadline of the
+/// engine (`timeoutFirstByte` after the core stopped reading) only ends a
+/// discarding input. So:
+///
+/// - while the core reads, the input stays open at `timeoutFirstByte` and
+///   later: it accepts bytes and the core drains them;
+/// - after the core ends the request (its total deadline, or a cut) at
+///   time `t`, the input gives `CLOSED` at the latest at
+///   `t + timeoutFirstByte`;
+/// - the input never gives `END` (no terminal event of the SDK comes).
 fn request_drain(data: &[u8]) {
     use rivqen_ffi::control::{
         FfiAction, FfiCredentials, FfiEngine, FfiEvent, FfiNow, FfiOpenRequest, FfiResponseHead,
@@ -411,11 +454,13 @@ fn request_drain(data: &[u8]) {
     let mut config = ffi_default_engine_config();
     config.rqp_allowlist = vec!["https://example.com".into()];
     let timeout = config.limits.timeout_first_byte_ms;
+    let total = config.limits.timeout_total_ms;
     let engine = FfiEngine::new(config, ffi_abi_version(), None).unwrap();
-    let now = FfiNow {
-        mono_ms: 0,
+    let at = |mono_ms| FfiNow {
+        mono_ms,
         wall_s: 1_800_000_000,
     };
+    let now = at(0);
     let url = String::from("https://example.com/catalog");
     let opened = engine
         .open(
@@ -443,6 +488,12 @@ fn request_drain(data: &[u8]) {
             _ => None,
         })
         .unwrap();
+    let mut w = Watch {
+        request,
+        stopped: None,
+        timer: None,
+    };
+    w.note(&opened.actions, 0);
     let head = FfiResponseHead {
         request,
         status: 200,
@@ -452,38 +503,93 @@ fn request_drain(data: &[u8]) {
         fields_visible: true,
         credentials: FfiCredentials::Absent,
     };
-    drop(
-        engine
-            .handle(now, opened.session, FfiEvent::HttpResponseHead { head })
-            .unwrap(),
-    );
+    let actions = engine
+        .handle(now, opened.session, FfiEvent::HttpResponseHead { head })
+        .unwrap();
+    w.note(&actions, 0);
     for bytes in data.chunks(MAX_LEN).take(16) {
+        // A reading input and a discarding one both take every byte: the
+        // bound is `prefix + chunk`, far above MAX_LEN, and the core drains
+        // the input after each chunk.
         assert_eq!(
             write(engine.registry(), stream, bytes, false),
             (OK, bytes.len())
         );
-        drop(
-            engine
-                .handle(now, opened.session, FfiEvent::HttpBodyAvailable { request })
-                .unwrap(),
-        );
+        let actions = engine
+            .handle(now, opened.session, FfiEvent::HttpBodyAvailable { request })
+            .unwrap();
+        w.note(&actions, 0);
         assert_eq!(available(engine.registry(), stream), (OK, 0));
     }
-    drop(
+    let tick = |mono: u64| {
         engine
             .handle(
-                FfiNow {
-                    mono_ms: timeout,
-                    ..now
-                },
+                at(mono),
                 opened.session,
-                FfiEvent::Tick {
-                    deadline_ms: timeout,
-                },
+                FfiEvent::Tick { deadline_ms: mono },
             )
-            .unwrap(),
-    );
-    assert_eq!(available(engine.registry(), stream), (CLOSED, 0));
+            .unwrap()
+    };
+    // At timeoutFirstByte the engine has no deadline of its own: the input
+    // of a reading core is still open and takes more bytes (DL-274 (3)).
+    let actions = tick(timeout);
+    w.note(&actions, timeout);
+    let state = available(engine.registry(), stream);
+    match w.stopped {
+        // The drain deadline of a discard that started at 0 is at
+        // timeoutFirstByte (DL-262).
+        Some(0) => assert_eq!(state, (CLOSED, 0), "the drain deadline at {timeout}"),
+        Some(_) => assert_eq!(state, (OK, 0), "a drain that just started"),
+        None => {
+            assert_eq!(state, (OK, 0), "no FFI deadline at {timeout} (DL-274 (3))");
+            assert_eq!(write(engine.registry(), stream, &[7], false), (OK, 1));
+            let actions = engine
+                .handle(
+                    at(timeout),
+                    opened.session,
+                    FfiEvent::HttpBodyAvailable { request },
+                )
+                .unwrap();
+            w.note(&actions, timeout);
+            assert_eq!(available(engine.registry(), stream), (OK, 0));
+        }
+    }
+    // Follow the timers of the session until the input closes. The core
+    // ends the request by its total deadline; the input closes by the drain
+    // deadline after that. Each step moves the time forward, so the loop
+    // ends.
+    let mut mono = timeout;
+    loop {
+        let state = available(engine.registry(), stream);
+        assert_ne!(state.0, END, "an input never gives END");
+        if state == (CLOSED, 0) {
+            let t = w
+                .stopped
+                .expect("the input closes only after the core stopped reading");
+            assert!(mono <= t + timeout, "closed at {mono}, stop at {t}");
+            break;
+        }
+        assert_eq!(state, (OK, 0), "an open input at {mono}");
+        if let Some(t) = w.stopped {
+            assert!(mono < t + timeout, "open at {mono} after the stop at {t}");
+        } else {
+            assert!(
+                mono <= total,
+                "the core ends the request by its total deadline"
+            );
+        }
+        // The next time: the session timer, or the drain deadline (an early
+        // tick arms the next deadline).
+        let next = [w.timer, w.stopped.map(|t| t + timeout)]
+            .into_iter()
+            .flatten()
+            .filter(|t| *t > mono)
+            .min()
+            .unwrap_or(total.max(mono) + 1);
+        mono = next;
+        let actions = tick(mono);
+        w.note(&actions, mono);
+    }
 }
 
 fn run(data: &[u8]) {

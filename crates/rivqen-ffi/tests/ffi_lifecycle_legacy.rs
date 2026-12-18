@@ -526,6 +526,59 @@ fn ffi_lifecycle_legacy_dl273_partition_change_fails_the_unread_outputs() {
 }
 
 #[test]
+fn ffi_lifecycle_legacy_dl277_partition_change_fails_the_unread_outputs_of_cancelled_navigations() {
+    let f = Fixture::new("dl277-cancel", FfiPresentation::Quick);
+    let (a, unread) = quick_document(&f, URL, 7);
+    let (b, read) = quick_document(&f, &format!("{URL}/b"), 7);
+    let (c, other) = quick_document(&f, &format!("{URL}/c"), 8);
+    assert_eq!(f.read_all(read), (BODY.to_vec(), END, 0));
+    // The navigations end; their documents stay until the reader closes
+    // them.
+    for session in [a, b, c] {
+        drop(f.engine.cancel(now(), session).unwrap());
+    }
+    assert_eq!(f.engine.session_count(), 0);
+    drop(f.engine.on_partition_changed(now(), vec![7; 32]).unwrap());
+    // The page of the old account is never shown after the change.
+    let (bytes, status, number) = f.read_all(unread);
+    assert_eq!(bytes, []);
+    assert_eq!(status, FAILED);
+    assert_eq!(number, error_number(ErrorCode::AuthPartitionChanged));
+    // A reader that saw END keeps END; another partition keeps its page.
+    assert_eq!(f.read_all(read), (Vec::new(), END, 0));
+    assert_eq!(f.read_all(other), (BODY.to_vec(), END, 0));
+    for stream in [unread, read, other] {
+        assert_eq!(f.close(stream), OK);
+    }
+    assert_eq!(f.live(), 0);
+}
+
+#[test]
+fn ffi_lifecycle_legacy_dl277_partition_changed_event_fails_the_unread_outputs_of_its_session() {
+    let f = Fixture::new("dl277-event", FfiPresentation::Quick);
+    let (a, unread) = quick_document(&f, URL, 7);
+    let (b, read) = quick_document(&f, &format!("{URL}/b"), 7);
+    let (c, other) = quick_document(&f, &format!("{URL}/c"), 7);
+    assert_eq!(f.read_all(read), (BODY.to_vec(), END, 0));
+    drop(f.handle(a, FfiEvent::PartitionChanged));
+    drop(f.handle(b, FfiEvent::PartitionChanged));
+    // The page of the old account is never shown after the event.
+    let (bytes, status, number) = f.read_all(unread);
+    assert_eq!(bytes, []);
+    assert_eq!(status, FAILED);
+    assert_eq!(number, error_number(ErrorCode::AuthPartitionChanged));
+    // A reader that saw END keeps END; the event names one session, so
+    // another session of the partition keeps its page.
+    assert_eq!(f.read_all(read), (Vec::new(), END, 0));
+    assert_eq!(f.read_all(other), (BODY.to_vec(), END, 0));
+    for (session, stream) in [(a, unread), (b, read), (c, other)] {
+        drop(f.engine.cancel(now(), session).unwrap());
+        assert_eq!(f.close(stream), OK);
+    }
+    assert_eq!(f.live(), 0);
+}
+
+#[test]
 fn ffi_lifecycle_legacy_a_cacheable_page_gives_a_commit_token_that_the_store_applies() {
     // The page of the legacy fixtures that the `etag` of `respond` names
     // (a stored page: its `sonicdiff` blocks and its template tag).

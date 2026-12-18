@@ -178,6 +178,11 @@ struct Inner {
     /// a complete answer and for a live stream (DL-274 (4)).
     #[cfg_attr(not(feature = "legacy"), allow(dead_code))]
     intercept: StreamLimits,
+    /// The output streams of the cancelled navigations, with their
+    /// partition: `on_partition_changed` fails them too (DL-277). Each
+    /// `cancel` first drops the streams that the reader closed, so the list
+    /// holds only streams of the registry (at most its capacity).
+    cancelled: Vec<(PartitionId, Handle)>,
 }
 
 /// The test hooks (`cfg(test)`): a method that panics next and the core
@@ -363,13 +368,35 @@ impl Ctx<'_> {
         }
     }
 
+    /// True while the stream of `handle` is in the registry (the reader
+    /// did not close it).
+    fn live(&self, handle: Handle) -> bool {
+        self.registry
+            .with_table(|table| table.get(handle).is_some())
+            .unwrap_or(false)
+    }
+
     /// Drops the output streams that the reader closed.
     fn prune_outputs(&self, entry: &mut Entry) {
-        entry.outputs.retain(|handle| {
-            self.registry
-                .with_table(|table| table.get(*handle).is_some())
-                .unwrap_or(false)
-        });
+        entry.outputs.retain(|handle| self.live(*handle));
+    }
+
+    /// Fails every output stream of `entry` with `AUTH_PARTITION_CHANGED`
+    /// (DL-273, DL-277). A stream whose reader read `END` does not change;
+    /// a stream that the reader closed is gone (`settle`).
+    fn fail_outputs(&self, entry: &Entry) {
+        for handle in &entry.outputs {
+            settle(self.registry.fail(*handle, ErrorCode::AuthPartitionChanged));
+        }
+    }
+
+    /// Moves the output streams of a cancelled navigation to `cancelled`
+    /// (DL-277), after it drops the streams that the reader closed.
+    fn keep_cancelled(&self, cancelled: &mut Vec<(PartitionId, Handle)>, entry: &mut Entry) {
+        cancelled.retain(|(_, handle)| self.live(*handle));
+        self.prune_outputs(entry);
+        let partition = entry.partition;
+        cancelled.extend(entry.outputs.drain(..).map(|handle| (partition, handle)));
     }
 
     /// Opens an output stream, at most [`limits::OUTPUT_STREAMS`] per
@@ -1000,6 +1027,17 @@ impl FfiEngine {
         Ok(Arc::new(engine))
     }
 
+    /// Test access: the number of output streams of cancelled navigations
+    /// that the engine keeps for `on_partition_changed` (DL-277). Only
+    /// the legacy unit tests open an output stream without a store.
+    #[cfg(all(test, feature = "legacy"))]
+    pub(super) fn cancelled_for_test(&self) -> usize {
+        self.lock()
+            .inner
+            .as_ref()
+            .map_or(0, |inner| inner.cancelled.len())
+    }
+
     #[cfg(test)]
     pub(super) fn with_hooks<R>(&self, f: impl FnOnce(&mut Hooks) -> R) -> R {
         f(&mut self.lock().hooks)
@@ -1202,6 +1240,7 @@ impl FfiEngine {
                         drain_ms,
                         input: sizes.input,
                         intercept: sizes.intercept,
+                        cancelled: Vec::new(),
                     }),
                     log: Log::default(),
                     #[cfg(test)]
@@ -1319,6 +1358,7 @@ impl FfiEngine {
             };
             let now = map::now(now);
             let handle = entry.handle;
+            let partition_changed = event == FfiEvent::PartitionChanged;
             if matches!(event, FfiEvent::Tick { .. }) {
                 entry.armed = None;
                 if entry.core_timer.is_some_and(|at| at <= now.mono.0) {
@@ -1389,6 +1429,11 @@ impl FfiEngine {
                     .map_or_else(Vec::new, |event| inner.core.handle(now, handle, event)),
             };
             let actions = ctx.run(inner, now, &mut entry, actions);
+            if partition_changed {
+                // DL-277: the account of this navigation changed; its pages
+                // are never shown after the event.
+                ctx.fail_outputs(&entry);
+            }
             inner.sessions.insert(entry.handle.id(), entry);
             Ok(actions)
         })
@@ -1432,7 +1477,9 @@ impl FfiEngine {
 
     /// The user or the app left the page. Frees the entry of the session
     /// (R-9: call it for every navigation). The output streams stay until
-    /// the reader closes them. A second call gives an empty list.
+    /// the reader closes them; `on_partition_changed` of the partition of
+    /// the navigation fails them (DL-277). A second call gives an empty
+    /// list.
     ///
     /// # Errors
     ///
@@ -1453,6 +1500,7 @@ impl FfiEngine {
             let actions = inner.core.cancel(now, entry.handle);
             let actions = ctx.run(inner, now, &mut entry, actions);
             ctx.release(&mut entry);
+            ctx.keep_cancelled(&mut inner.cancelled, &mut entry);
             Ok(actions)
         })
     }
@@ -1524,8 +1572,8 @@ impl FfiEngine {
     /// the session id 0 and the commit token of the revoke (a maintenance
     /// commit, DL-269); then one group per stopped session. Every output
     /// stream (`LoadDocument`, `InterceptHead`) of the navigations of the
-    /// partition fails with `AUTH_PARTITION_CHANGED`, except a stream whose
-    /// reader already read `END` (DL-273).
+    /// partition, cancelled ones too, fails with `AUTH_PARTITION_CHANGED`,
+    /// except a stream whose reader already read `END` (DL-273, DL-277).
     ///
     /// # Errors
     ///
@@ -1562,12 +1610,17 @@ impl FfiEngine {
             let mut revoked = false;
             let groups = Self::groups(ctx, inner, now, groups, &mut revoked);
             for entry in inner.sessions.values().filter(|e| e.partition == partition) {
-                for handle in &entry.outputs {
-                    // A stream whose reader read `END` does not change; a
-                    // stream that the reader closed is gone (`settle`).
-                    settle(ctx.registry.fail(*handle, ErrorCode::AuthPartitionChanged));
-                }
+                ctx.fail_outputs(entry);
             }
+            // DL-277: the streams of the cancelled navigations of the
+            // partition fail too and leave the list.
+            inner.cancelled.retain(|(of, handle)| {
+                if *of != partition {
+                    return true;
+                }
+                settle(ctx.registry.fail(*handle, ErrorCode::AuthPartitionChanged));
+                false
+            });
             if revoked {
                 Ok(groups)
             } else {

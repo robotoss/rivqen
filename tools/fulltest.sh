@@ -175,6 +175,7 @@ group_ffi_host() {
 group_ffi_android() {
   # The Android library of rivqen-ffi: checker tests, then the builds and checks (DL-276).
   step ffi-android-lib 'sh tools/ffi-android/lib/test.sh'
+  step ffi-android-device-test 'sh tools/ffi-android/lib/device-test.sh'
   if reason=$(cd "$ROOT" && sh tools/ffi-android/build.sh --probe 2>&1); then
     step ffi-android 'sh tools/ffi-android/build.sh'
   else

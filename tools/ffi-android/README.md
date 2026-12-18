@@ -112,3 +112,191 @@ the NDK is a beta. The release build uses NDK r30 on the Mac (M-01).
 UniFFI metadata for `uniffi-bindgen` in library mode. The SDK does not read
 them at run time. Removing them from the release file is a size question for
 Q-D.
+
+## Run on a device
+
+<Badge type="info" text="DESIGN" /> WP-09 S3 T-02 and T-03 (DL-248, DL-275,
+H-165, H-183). Two scripts split the work. `kit.sh` builds a device kit and
+needs no device. `device.sh` pushes the kit to a device, runs it, removes it
+and writes a report. `device.sh` needs only `sh` and `adb`.
+
+### The kit
+
+`sh tools/ffi-android/kit.sh [--out DIR]` writes the kit to
+`out/ffi-android-kit/` (default). Git must ignore the directory. The script
+replaces an older kit, and refuses a directory that has other files.
+
+| Path | Content |
+|---|---|
+| `lib/<abi>/librivqen_ffi.so` | The stripped `legacy` build of `build.sh` (features `legacy,jni`) |
+| `lib/<abi>/libjnidispatch.so` | The native part of JNA 5.19.1 from `jna-5.19.1.aar` (Maven Central) |
+| `lib/<abi>/libffi_bench.so` | The `ffi-bench` library, release, stripped |
+| `tests/<abi>/<name>`, `list.txt` | The `cargo test --no-run` binaries, stripped |
+| `tests.json` | The test manifest: configurations, host files, skipped tests |
+| `smoke.dex`, `page.html`, `page.sha256` | The smoke test and the page that it serves |
+| `bench.dex` | The `ffi-bench` JVM harness for ART |
+| `kit.json` | Commit, build host, tools, versions, and size and SHA-256 of each file |
+
+The ABIs are `arm64-v8a` and `x86_64` (`RQ_KIT_ABIS`). Every `.so` file must
+have `LOAD` segments aligned to 16 KiB.
+
+The test binaries come from three configurations: `ffi-legacy`
+(`-p rivqen-ffi --features legacy,jni`), `ffi-default` (`-p rivqen-ffi
+--features jni`) and `stream` (`-p rivqen-stream`). No test reads a host file
+at run time. `ffi_header`, `ffi_lifecycle_store` and `ffi_lifecycle_legacy`
+compile their fixtures in (`include_bytes!`, `include_str!`). The stores use
+`TMPDIR`. The test `ffi_jni_host` needs a JDK on the host and has `#[ignore]`,
+so it does not run. If a new test reads the environment or starts a process,
+`kit.sh` stops until its manifest names that test.
+
+The JNA AAR has a pinned SHA-256
+(`b57125cb7d16253f0d65a80f7d3a4c3664effa711b8bdbb7f87fb572ce1624ed`, the value
+in the Gradle verification metadata of `ffi-bench`) and a pinned SHA-1
+(`af25a9b1e286a62e2786388671c703b9a1f75a65`). After a download, the script
+also compares the published `.sha1` file with the pin. To use a local copy,
+set `RQ_JNA_AAR`. The script checks the local copy the same way. Cargo
+downloads crates only through the lockfiles (`--locked`).
+
+`smoke.dex` holds the generated bindings, `dev.rivqen.NativeStream`, JNA, the
+Kotlin standard library and `smoke/*.kt`. `kotlinc` compiles the smoke sources
+against `android.jar`, not the JDK, so a call that ART does not have fails in
+the build. `bench.dex` holds the unchanged harness of
+`tools/platform-spikes/ffi-bench/jvm` and its UniFFI bindings. The harness
+compiles against the JDK, as its Gradle build does: with `android.jar`,
+`ByteBuffer.flip()` gives a `Buffer`, and `Main.kt` does not compile.
+
+### The smoke test
+
+`SmokeKt` prints one JSON line per check, then a `summary` line:
+
+| Check | What it does |
+|---|---|
+| `page_sha256` | The served page has the SHA-256 of the kit |
+| `load_library` | `System.load` of `librivqen_ffi.so` (the JNI functions); UniFFI loads the same file through JNA |
+| `abi_version` | `ffiAbiVersion()` is `0x80000001` (the `legacy` build) |
+| `store_open` | `FfiStore.open` in the run directory, with a key port that keeps its keys in the run directory |
+| `first_navigation_stores_the_page` | A legacy quick navigation. The main serves the page through the events and the byte channel. The commit of the page gives `APPLIED` |
+| `stored_navigation` | The second navigation finds the stored page (its request has `if-none-match` and `template-tag`) and gives `LoadDocument` |
+| `document_sha256_jni_direct` | Reads the document with `NativeStream.readDirect` (JNI, direct buffer) and compares the SHA-256 |
+| `document_sha256_uniffi_channel_c_abi` | Reads the next document with `rq_stream_read` through JNA. The registry address comes from the UniFFI object `FfiStreamChannel`. Compares the SHA-256 |
+| `engine_release_during_read_gives_closed` | Reads 8 bytes, releases the engine, then gets `CLOSED` from read, `available` and `close` (H-183) |
+| `store_shutdown` | The store closes |
+
+<Badge type="warning" text="RESEARCH" /> The UniFFI interface has no read
+function for the byte channel: UniFFI gives the channel object and its address,
+and the C ABI moves the bytes (FFI §8.4). The check
+`document_sha256_uniffi_channel_c_abi` is this path.
+
+### Steps on the Mac
+
+Do these steps one time:
+
+1. Get the branch: `git fetch origin && git checkout wp/WP-09 && git pull --ff-only`.
+2. Get the kit. The architect builds it in the sandbox into
+   `out/ffi-android-kit/` on the shared disk. To build it on the Mac, do
+   these steps:
+   1. Install the Rust targets: `rustup target add aarch64-linux-android x86_64-linux-android`.
+   2. Set `ANDROID_NDK_HOME` to NDK r30 (`30.0.16138531`), and set
+      `ANDROID_HOME` to the SDK with `build-tools` and `platforms`.
+   3. Make sure that `java` (JDK 21), `kotlinc` (2.4) and `curl` are on
+      `PATH`. If `kotlinc` is not the standard distribution, set
+      `KOTLIN_STDLIB`.
+   4. Run `sh tools/ffi-android/kit.sh`.
+3. Make sure that git ignores `out/`: `git check-ignore out/ffi-android-kit`
+   must print the path.
+
+Do these steps for each run:
+
+1. Connect a phone with USB debugging on, or start the emulator on port 5600.
+   Do not use `emulator-5554`: the script refuses it.
+2. Run `adb devices`. Make sure that the device shows `device`.
+3. Run `sh tools/ffi-android/device.sh`.
+4. If more than one device is connected, add `--serial <serial>`.
+5. Read the last two lines. They give `PASS` or `FAIL`, the counts and the
+   report directory.
+
+Options: `--kit DIR` (default `out/ffi-android-kit`), `--serial S` (or
+`RQ_ANDROID_SERIAL`), and one step: `check` (device and kit ABI only, no
+push), `test`, `smoke`, `bench` or `all` (default). `RQ_BENCH_QUICK=1` gives a
+short benchmark (5 warm-up and 20 measured documents). In the sandbox, set
+`RQ_ADB="adb -H host.docker.internal -P 5037"`.
+
+### What the runner does
+
+1. It picks the device: `--serial`, else `RQ_ANDROID_SERIAL`, else the only
+   online device. It refuses `emulator-5554`, no device, and two or more
+   devices without a serial.
+2. It reads only the model, the Android version, the API level, the ABI list,
+   the CPU count and the load. It picks the first ABI of the device that the
+   kit has.
+3. It pushes the kit files of that ABI to `/data/local/tmp/rivqen-<run id>`.
+4. It runs each test binary with `TMPDIR` in the run directory, and reads the
+   exit status and the `test result:` line.
+5. It runs the smoke test with `app_process` (`CLASSPATH=smoke.dex`, and
+   `java.library.path`, `jna.boot.library.path` and `jna.library.path` set to
+   the `lib` directory). The smoke test needs API 28 or later
+   (`Reference.reachabilityFence`).
+6. It runs the benchmark: the self-check, then one `app_process` per case
+   (read and write; `uniffi-kotlin`, `jni-direct`, `jni-bytearray`; chunks of
+   16 KiB and 64 KiB; documents of 1 MiB). It reads `/proc/loadavg` at the
+   start and the end, and warns when the 1-minute load is above half of the
+   CPUs.
+7. It removes the run directory at the end, also after a failure, a lost
+   connection or a signal (Ctrl-C).
+
+Each shell command on the device ends with its exit status. If that line is
+missing, the connection is lost: the script writes the report so far, tries to
+remove the run directory, and stops with exit status 1. It reads no logcat.
+
+### The report
+
+The report directory is `out/ffi-android-report-<model>-<YYYYMMDD-HHMM>/`
+(`RQ_REPORT_ROOT` changes `out/`):
+
+| Path | Content |
+|---|---|
+| `report.json` | Result, device, the `kit.json` content, each test binary (result, exit, passed, failed, ignored), the smoke checks, the benchmark result and load, start and end times |
+| `tests/<name>.log` | The output of each test binary |
+| `smoke.log`, `smoke.jsonl` | The smoke output and its JSON lines |
+| `bench/<direction>-<path>-<chunk>.json`, `.log` | Each benchmark case |
+| `bench/android-device.json` | The cases in the form of the other `ffi-bench` targets (`merge.mjs`), when `node` is on `PATH`; else `bench/merge-command.txt` has the command |
+| `push.log` | The output of `adb push` |
+
+The exit status is 0 only when each test binary, each smoke check and each
+benchmark case passed. The report has no serial number. The architect copies
+`bench/android-device.json` to `evidence/spikes/wp-09/ffi/android-device.json`
+and the result to `evidence/wp-09/`.
+
+### Tests of the scripts
+
+1. Run `sh tools/ffi-android/lib/device-test.sh`. It runs `device.sh` with a
+   fake `adb` that records each call and gives fixed output. It needs
+   `python3` to read `report.json`.
+2. After `kit.sh`, run `sh tools/ffi-android/lib/host-smoke.sh`. It runs the
+   smoke sources and the benchmark harness on the host JVM with the host
+   builds of the libraries.
+
+<Badge type="tip" text="FACT" /> Measured on 2026-12-18 in the sandbox (Linux
+arm64, Rust 1.99.1, Swift `clang` 21 with the sysroot of NDK r31 beta1, d8
+9.0.3-dev, `android.jar` 36.1, Kotlin 2.4.20, OpenJDK 21.0.13):
+
+- `kit.sh` finishes with exit status 0: 79 files, 194 148 KiB. Each ABI has
+  32 test binaries (`arm64-v8a` 87 088 KiB, `x86_64` 92 608 KiB). The
+  `arm64-v8a` libraries: `librivqen_ffi.so` 3 725 400 bytes,
+  `libjnidispatch.so` 176 520 bytes, `libffi_bench.so` 696 536 bytes.
+  `smoke.dex` 2 752 904 bytes, `bench.dex` 2 561 048 bytes.
+- `host-smoke.sh`: the 10 smoke checks pass on the JVM. The bench self-check
+  and the six cases with chunks of 16 KiB pass.
+- `device-test.sh`: 17 cases pass.
+
+<Badge type="warning" text="RESEARCH" /> Not yet run on a device (the sandbox
+has none). Open points for the first device run:
+
+- d8 9.0.3 warns that the Kotlin 2.4 metadata is newer than it can read. The
+  warnings do not stop the build. The ffi-bench README reports the same for
+  d8 of build-tools 36 and none for 37.
+- The harness calls `ByteBuffer.flip()` with the return type `ByteBuffer`
+  (Java 9). The lowest API level of ART that has this method: NOT FOUND. The
+  harness ran on API 37 in WP-04.
+- The sandbox kit has a beta NDK and a compiler that is not the NDK compiler
+  (R-17).

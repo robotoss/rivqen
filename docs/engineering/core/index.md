@@ -28,20 +28,20 @@ The Rust core is the single implementation of Rivqen's logic for Android and iOS
 | `rivqen-cache` | Cache keys, partitions, policy (RFC 9111 + legacy), snapshots, transactions, quotas | `integrity`, `model`, `proto` | `SonicCacheInterceptor`, `SonicDataHelper` |
 | `rivqen-store` | <Badge type="tip" text="FACT" /> Reference storage driver (WP-07 S2): sealed entry files and SQLite metadata, atomic commit, recovery, encryption at rest with a key port (H-146, H-147, H-151; ADR-004, ADR-011). Not a core crate: it does I/O and is outside the graph of section 3 (DL-180) | `cache`, `integrity`, `model`, `proto`; external `chacha20poly1305`, `rusqlite`, `zeroize` | `SonicFileUtils`, `SonicDataHelper` |
 | `rivqen-url` | <Badge type="tip" text="FACT" /> URL parser (WP-08, H-156, DL-218): the canonical URL of the cache key and the URL U of the delta binding, on the crate `url` with ASCII hosts only and no host label `xn--` (DL-225). The only crate with that dependency | external `url`, `idna_adapter` only | — |
-| `rivqen-stream` | <Badge type="tip" text="FACT" /> WP-09 S1: the bounded document stream `DocumentStream` (pull into a buffer of the caller, ADR-009 Accepted; [Streaming](/engineering/core/streaming) §6). No session uses it yet (S2) | `model` | `SonicSessionStream` |
+| `rivqen-stream` | <Badge type="tip" text="FACT" /> WP-09 S1: the bounded document stream `DocumentStream` (pull into a buffer of the caller, ADR-009 Accepted; [Streaming](/engineering/core/streaming) §6). Since WP-09 S2 the engine object of `rivqen-ffi` carries the document and request bytes in it; no core crate depends on it | `model` | `SonicSessionStream` |
 | `rivqen-integrity` | SHA-1 (legacy compatibility only), SHA-256 (RQP), revision identifiers | external `base64`, `sha2`; `sha1` (feature `legacy`) | SHA-1 helpers |
 | `rivqen-model` | Identifiers, secret-safe wrappers, the error catalog, safe error context, resource limits, the clock contract (DL-143) | — | — |
-| `rivqen-ffi` | <Badge type="tip" text="FACT" /> WP-09 S1: the handle table `handle::HandleTable` ([FFI boundary](/engineering/core/ffi) §7) and the C ABI byte channel `abi` (four exports `rq_stream_*`, the header `include/rivqen_stream.h`, [FFI boundary](/engineering/core/ffi) §8). The one crate with `unsafe` code, under the rules of DL-242 and DL-259 (`tools/rust-core/check-unsafe.sh`); Miri in the `fulltest` group `miri`. The UniFFI control plane comes in S2 (ADR-019). Outside the graph of section 3 | `model`, `stream` | — (new) |
+| `rivqen-ffi` | <Badge type="tip" text="FACT" /> WP-09 S1: the handle table `handle::HandleTable` ([FFI boundary](/engineering/core/ffi) §7) and the C ABI byte channel `abi` (four exports `rq_stream_*`, the header `include/rivqen_stream.h`, [FFI boundary](/engineering/core/ffi) §8). The one crate with `unsafe` code, under the rules of DL-242 and DL-259 (`tools/rust-core/check-unsafe.sh`); Miri in the `fulltest` group `miri`. WP-09 S2: the UniFFI control plane `control::FfiEngine` and the store object `store::FfiStore` ([FFI boundary](/engineering/core/ffi) §9, §10; ADR-019). Only its edge to `rivqen-core` is in the graph of section 3 | `core` (without default features), `cache`, `model`, `store`, `stream`, `url`; external `uniffi`, `zeroize`, `jni` (feature `jni`) | — (new) |
 | `rivqen-telemetry` | <Badge type="info" text="PLANNED" /> (not in `crates/`) Typed metrics and spans with privacy redaction | planned | Statistics callbacks |
 | `rivqen-testkit` | Fixtures loader, fake clock, fake transport, property-test generators | `cache`, `integrity`, `model`, `proto`, `url`; `session`, `proto-legacy`, `template` (feature `legacy`); external `serde_json` | — |
 
 ## 3. Dependency graph
 
-The graph shows the normal compile-time dependencies from the `Cargo.toml` files (<Badge type="tip" text="FACT" />). `rivqen-store`, `rivqen-testkit` and `rivqen-ffi` are outside it. `rivqen-stream` has no node until a session uses it (WP-09 S2); `rivqen-telemetry` is planned and has no node. Dashed arrows are optional (feature `legacy`) or planned. Arrows point from a crate to the crates it uses. There are no cycles.
+The graph shows the normal compile-time dependencies from the `Cargo.toml` files (<Badge type="tip" text="FACT" />). `rivqen-store` and `rivqen-testkit` are outside it; `rivqen-ffi` shows only its edge to `rivqen-core`. `rivqen-stream` has no node: only `rivqen-ffi` uses it; `rivqen-telemetry` is planned and has no node. Dashed arrows are optional (feature `legacy`) or planned. Arrows point from a crate to the crates it uses. There are no cycles.
 
 ```mermaid
 flowchart TD
-  ffi[rivqen-ffi, planned] -.-> core[rivqen-core]
+  ffi[rivqen-ffi] --> core[rivqen-core]
   core --> session[rivqen-session]
   core --> cache[rivqen-cache]
   core --> tpl[rivqen-template]
@@ -94,7 +94,7 @@ flowchart TD
 
 ## Cargo features
 
-<Badge type="tip" text="FACT" /> Source: the `[features]` table of each `Cargo.toml` in `crates/`. The crates `rivqen-model`, `rivqen-proto`, `rivqen-proto-legacy` and `rivqen-url` have no feature. The feature `legacy` holds the legacy protocol (DL-164, DL-222); WP-23 removes it. A "Turns on" entry is a feature of a dependency.
+<Badge type="tip" text="FACT" /> Source: the `[features]` table of each `Cargo.toml` in `crates/`. The crates `rivqen-model`, `rivqen-proto`, `rivqen-proto-legacy`, `rivqen-stream` and `rivqen-url` have no feature. The feature `legacy` holds the legacy protocol (DL-164, DL-222); WP-23 removes it. A "Turns on" entry is a feature of a dependency.
 
 | Crate | Feature | Default | What it adds | Turns on |
 |---|---|---|---|---|
@@ -105,6 +105,8 @@ flowchart TD
 | `rivqen-session` | `legacy` | on | The legacy session (`rivqen_session::legacy`) | `rivqen-proto-legacy` (optional dependency), `rivqen-cache/legacy`, `rivqen-diff/legacy`, `rivqen-integrity/legacy`, `rivqen-template/legacy` |
 | `rivqen-core` | `legacy` | on | `ProtocolConfig::legacy_origins` and `legacy`, `LegacyOptions`, `Presentation`, the legacy events and actions, `OriginList::LegacyOrigins`, the legacy engine in `Engine` | `rivqen-proto-legacy` (optional dependency), `rivqen-session/legacy`, `rivqen-cache/legacy`, `rivqen-template/legacy` |
 | `rivqen-testkit` | `legacy` | off | The runner of the canonical legacy client fixtures. `tools/fulltest.sh` turns it on for the workspace tests (`--features rivqen-testkit/legacy`) | `rivqen-session` and `rivqen-proto-legacy` and `rivqen-template` (optional dependencies), `rivqen-session/legacy`, `rivqen-template/legacy`, `rivqen-integrity/legacy` |
+| `rivqen-ffi` | `legacy` | off | The legacy session through `FfiEngine` (DL-222); the ABI version gets `RQ_ABI_LEGACY_BIT` | `rivqen-core/legacy` |
+| `rivqen-ffi` | `jni` | off | The JNI functions of the byte channel, `Java_dev_rivqen_NativeStream_*` (DL-271); the Android build and the host JVM tests turn it on | the optional dependency `jni` |
 | `rivqen-store` | `test-support` | off | The fault points of `FileStore` (`stop_after`, `fail_at`, `restart`) and the test key provider `HostKeys` | nothing |
 
 The chain of `rivqen-core/legacy` is `core` → `session` → (`proto-legacy`, `cache`, `diff`, `integrity`, `template`); `diff` → (`integrity`, `template`); `template` → `integrity`. The crate `rivqen-proto-legacy` has no feature of its own: it always depends on `rivqen-integrity` and `rivqen-template` with their `legacy` feature on, so a build of it turns on SHA-1 and the legacy split.

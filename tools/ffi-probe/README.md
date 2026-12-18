@@ -51,8 +51,9 @@ zero bytes and panicked. The enclosing Result export caught the panic.
 Kotlin received an exception. Only the successful control yielded an empty vector.
 
 <Badge type="warning" text="RESEARCH" /> Repeat the Swift description and
-dump checks on macOS in T-08. Linux Foundation and Apple Foundation can
-format values differently.
+dump checks on macOS. Linux Foundation and Apple Foundation can format values
+differently. WP-09 S2 T-08 ran them on Linux only; the macOS run is the Mac
+brief M-01 of WP-09 S3 (H-182, DL-261).
 
 ## Consequences
 

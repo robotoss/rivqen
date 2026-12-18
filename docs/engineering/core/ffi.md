@@ -2,7 +2,7 @@
 
 The FFI boundary connects the Rust core to Kotlin and Swift. It is the most safety-critical code in Rivqen, because the compiler cannot check memory rules across languages.
 
-**Status:** <Badge type="info" text="DESIGN" /> <Badge type="warning" text="RESEARCH" /> ADR-002 and ADR-009 decide the technology after the WP-04 benchmark.
+**Status:** <Badge type="tip" text="FACT" /> for the built parts (§7 to §11; WP-09). <Badge type="info" text="DESIGN" /> for the rules of §2 to §5 that the SDKs implement (WP-10, WP-11). [ADR-002](/engineering/architecture/adr/ADR-002-ffi-technology), [ADR-009](/engineering/architecture/adr/ADR-009-streaming-abi) and [ADR-019](/engineering/architecture/adr/ADR-019-ffi-abi) are Accepted (H-135, H-171 to H-173). Planned API — not released.
 
 [[toc]]
 
@@ -213,7 +213,7 @@ Copies per byte: every write path copies each byte once (the Rust counter; 0 cop
 | No call panics on any raw value | `ffi_handle_prop_no_panic_any_raw` |
 | The internal invariants hold after every call (free queue, counts, memory) | `ffi_handle_prop_invariants` (unit test) |
 
-<Badge type="info" text="DESIGN" /> Two tables give the same handle values: a handle of one engine can name a value in the table of another engine. This is not a memory error. The S2 binding keeps the engine and its handles in one object (open question of T-02 for the ABI record, Q-A).
+<Badge type="info" text="DESIGN" /> Two tables give the same handle values: a handle of one engine can name a value in the table of another engine. This is not a memory error. <Badge type="tip" text="FACT" /> Since WP-09 S2 the engine object `FfiEngine` holds its own stream registry, so the engine and its handles are in one object (ADR-019 §2, H-171; §10). Keep each handle with the engine that gave it (§8.4 rule 8).
 
 ### 7.3 Public items
 
@@ -250,7 +250,7 @@ Run these commands from the repository root:
 
 <Badge type="tip" text="FACT" /> `crates/rivqen-ffi/src/abi/` and `crates/rivqen-ffi/include/rivqen_stream.h` (WP-09 S1, T-06). Four C exports move document bytes between a buffer of the foreign caller and a `DocumentStream` ([Streaming](/engineering/core/streaming) §6) that a handle names. Each byte crosses with one copy, during the call (ADR-002 copy budget, ADR-009 option 1). The first version was the C ABI of the WP-04 benchmark (`tools/platform-spikes/ffi-bench/src/abi/c.rs`, DL-245). The new channel differs: the handle is a `u64` of the handle table (§7), not a pointer value; the registry is an object that Rust code makes, not a process-wide global (INV-11); it has a write direction; and a caught panic closes the registry for ever.
 
-<Badge type="info" text="DESIGN" /> The names, the status values, the catalog numbers and the registry pointer are a proposal for the ABI record (Q-A of [WP-09 S1](/engineering/plan/sprints/WP-09-S1)). They are in one module (`src/abi/status.rs`) and in the header, so a change is one edit in each. The platform wrappers use the same four exports. Planned API — not released.
+<Badge type="tip" text="FACT" /> The names, the status values, the catalog numbers and the registry pointer are the ABI of [ADR-019](/engineering/architecture/adr/ADR-019-ffi-abi) §3 (Accepted, H-171). They are in one module (`src/abi/status.rs`) and in the header, so a change is one edit in each. The platform wrappers use the same four exports. Planned API — not released.
 
 ### 8.1 The registry
 
@@ -488,7 +488,7 @@ sh tools/ffi-host/run.sh
 
 <Badge type="tip" text="FACT" /> Log records hold a URL only as its origin (the strict parser `rivqen_url::parse`; INV-18, DL-152 S-4), never a path or a query. Records that can hold a URL, a field value, a cookie or page text have a redacted `Debug` and `Display`, exported to Kotlin `toString` and Swift `description` (H-181). Whether Swift uses the `debugDescription` of a child in a compound `description` is NOT FOUND (T-08).
 
-<Badge type="info" text="DESIGN" /> ABI version: `RQ_ABI_VERSION_BASE = 1`; a build with the feature `legacy` sets `RQ_ABI_LEGACY_BIT = 0x80000000`. The record types have one form in every build; a build without `legacy` refuses non-empty `legacy_origins` with `CONFIG_INVALID`. T-07 adds the two constants to `rivqen_stream.h`.
+<Badge type="tip" text="FACT" /> ABI version: `RQ_ABI_VERSION_BASE = 1`; a build with the feature `legacy` sets `RQ_ABI_LEGACY_BIT = 0x80000000` (`rivqen_ffi::control`, and the two constants in `rivqen_stream.h`; test `ffi_header_*`). The record types have one form in every build; a build without `legacy` refuses non-empty `legacy_origins` with `CONFIG_INVALID`.
 
 <Badge type="warning" text="RESEARCH" /> R-10 still has the ×4 rule of the registry capacity. Section 8 describes the document transfer, the live intercept bound and the input drain.
 
@@ -500,11 +500,11 @@ sh tools/ffi-host/run.sh
 
 ### 10.6 The bindings and the host suites
 
-<Badge type="tip" text="FACT" /> `tools/ffi-bindgen` (own workspace) builds `librivqen_ffi` as a `cdylib` for the host (`cargo rustc --crate-type cdylib`, no change of the crate manifest) and writes the Kotlin and Swift bindings with `uniffi_bindgen` 0.32.2 in library mode. The bindings are build output (DL-247, H-178). `tools/ffi-host` has the lifecycle suites in Kotlin (host JVM, JNA 5.19.1) and Swift (Swift 6 for Linux). They have the cases of the Rust layer (§10.5), the H-181 marker scan, and the byte channel through `dev.rivqen.NativeStream` and `RivqenStream.swift` (§8.4). Both suites release the engine between two reads of one stream. They check that a partition change gives `RevokeLost` after store shutdown and succeeds without a store (H-184). Measured on 2026-12-17 on Linux aarch64, 62 cases pass on the `default` (`jni`) and `legacy` (`legacy,jni`) builds.
+<Badge type="tip" text="FACT" /> `tools/ffi-bindgen` (own workspace) builds `librivqen_ffi` as a `cdylib` for the host (`cargo rustc --crate-type cdylib`, no change of the crate manifest) and writes the Kotlin and Swift bindings with `uniffi_bindgen` 0.32.2 in library mode. The bindings are build output (DL-247, H-178). `tools/ffi-host` has the lifecycle suites in Kotlin (host JVM, JNA 5.19.1) and Swift (Swift 6 for Linux). They have the cases of the Rust layer (§10.5), the H-181 marker scan, and the byte channel through `dev.rivqen.NativeStream` and `RivqenStream.swift` (§8.4). Both suites release the engine between two reads of one stream. They check that a partition change gives `RevokeLost` after store shutdown and succeeds without a store (H-184). Measured on 2026-12-18 on Linux aarch64 (after FX-10, DL-278): `sh tools/ffi-host/run.sh` gives 64 `PASS` lines on the `default` (`jni`) and `legacy` (`legacy,jni`) builds ([tools/ffi-host/README.md](https://github.com/robotoss/rivqen/blob/main/tools/ffi-host/README.md)).
 
 <Badge type="tip" text="FACT" /> The redacted text forms hold no marker: Kotlin `toString`, templates and collections; Swift `description`, `debugDescription`, `String(reflecting:)` and interpolation. Swift `dump()` and `Mirror` show the stored fields: the SDK never dumps an FFI value (H-181).
 
-<Badge type="info" text="DESIGN" /> No host input makes the engine panic, and the library has no test hook (DL-272). The host suites match `FfiEngineError` exhaustively, so a renamed or removed variant breaks their build. The variant `RevokeLost` (H-184, FX-07) needs its case in the host suites. The Rust layer covers the panic.
+<Badge type="info" text="DESIGN" /> No host input makes the engine panic, and the library has no test hook (DL-272). The host suites match `FfiEngineError` exhaustively, so a renamed or removed variant breaks their build. The Rust layer covers the panic. <Badge type="tip" text="FACT" /> The variant `RevokeLost` (H-184, FX-07) has its case in both suites (`partition_change_after_store_shutdown`).
 
 <Badge type="warning" text="RESEARCH" /> Apple Foundation text forms, the `NSError` bridge of the errors, the XCFramework link and the key port thread on iOS move to S3 (H-182, DL-261).
 

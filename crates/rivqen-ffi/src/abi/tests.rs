@@ -37,7 +37,7 @@ const LIMITS: StreamLimits = StreamLimits {
 };
 
 /// `rq_stream_read` into all of `buf`.
-fn read(registry: &StreamRegistry, handle: Handle, buf: &mut [u8]) -> (i32, usize) {
+pub(super) fn read(registry: &StreamRegistry, handle: Handle, buf: &mut [u8]) -> (i32, usize) {
     let mut n = usize::MAX;
     // SAFETY: the registry is live for the call; `buf` is a live local slice
     // of `buf.len()` initialized bytes; `n` is a live, aligned local.
@@ -85,7 +85,7 @@ fn available(registry: &StreamRegistry, handle: Handle) -> (i32, usize) {
 
 /// The four exports, as one call each on `handle`. Each gives the status
 /// and the out value (`usize::MAX` for `close`, which has none).
-fn every_export(registry: &StreamRegistry, handle: Handle) -> [(i32, usize); 4] {
+pub(super) fn every_export(registry: &StreamRegistry, handle: Handle) -> [(i32, usize); 4] {
     let mut buf = [0u8; 4];
     [
         read(registry, handle, &mut buf),

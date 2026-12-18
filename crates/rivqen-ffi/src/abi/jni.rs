@@ -40,18 +40,19 @@ enum Buffer<'a> {
 
 // A read already consumed these bytes. A failed copy must never look like EOF.
 fn copy_back(r: &StreamRegistry, handle: Handle, copy: impl FnOnce() -> bool) -> i32 {
-    let status = match catch_unwind(AssertUnwindSafe(copy)) {
+    let failure = match catch_unwind(AssertUnwindSafe(copy)) {
         Ok(true) => return OK,
-        Ok(false) => INVALID_ARGUMENT,
-        Err(payload) => {
-            super::c::drop_payload(payload);
-            PANIC
-        }
+        failure => failure,
     };
-    match r.fail(handle, ErrorCode::InternalError) {
-        Ok(()) => status,
-        Err(error) => super::c::registry_status(error),
+    // Fail the stream first. Once broken, the registry rejects even fail().
+    let result = r.fail(handle, ErrorCode::InternalError);
+    if let Err(payload) = failure {
+        // DL-244 takes precedence over any concurrent close or registry error.
+        r.mark_broken();
+        super::c::drop_payload(payload);
+        return PANIC;
     }
+    result.map_or_else(super::c::registry_status, |()| INVALID_ARGUMENT)
 }
 
 /// # Safety
@@ -281,29 +282,36 @@ fn ffi_jni_ranges_and_status_words() {
 #[test]
 #[allow(clippy::unwrap_used)]
 fn failed_region_copy_invalidates_remaining_document() {
-    for expected in [INVALID_ARGUMENT, PANIC] {
-        let r = StreamRegistry::new(1);
-        let h = r.open_document(vec![1, 2], 1).unwrap();
-        let mut byte = 0;
-        let mut n = 0;
-        let mut read = || {
-            // SAFETY: live registry, exclusive byte and disjoint local count.
-            let status =
-                unsafe { rq_stream_read(&raw const r, h.raw(), &raw mut byte, 1, &raw mut n) };
-            (status, n)
-        };
-        assert_eq!(read(), (OK, 1));
-        let status = copy_back(&r, h, || {
-            assert_ne!(expected, PANIC, "region failure");
-            false
-        });
-        assert_eq!(packed(status, 1), i64::from(expected) << 32);
+    let r = StreamRegistry::new(1);
+    let h = r.open_document(vec![1, 2], 1).unwrap();
+    let mut buf = [0];
+    assert_eq!(super::tests::read(&r, h, &mut buf), (OK, 1));
+    let status = copy_back(&r, h, || false);
+    assert_eq!(packed(status, 1), i64::from(INVALID_ARGUMENT) << 32);
+    assert_eq!(
+        super::tests::read(&r, h, &mut buf),
+        (
+            FAILED,
+            super::status::error_number(ErrorCode::InternalError)
+        )
+    );
+}
+
+#[test]
+#[allow(clippy::unwrap_used, clippy::panic)]
+fn region_copy_panic_breaks_registry_for_all_handles() {
+    let r = StreamRegistry::new(2);
+    let h = r.open_document(vec![1, 2], 1).unwrap();
+    let other = r.open_document(vec![3], 1).unwrap();
+    let (status, n) = super::tests::read(&r, h, &mut [0]);
+    assert_eq!((status, n), (OK, 1));
+    let status = copy_back(&r, h, || panic!("region failure"));
+    assert_eq!(packed(status, n), i64::from(PANIC) << 32);
+    for handle in [h, other] {
         assert_eq!(
-            read(),
-            (
-                FAILED,
-                super::status::error_number(ErrorCode::InternalError)
-            )
+            super::tests::every_export(&r, handle),
+            [(PANIC, 0), (PANIC, 0), (PANIC, usize::MAX), (PANIC, 0)]
         );
     }
+    assert_eq!(r.live_streams(), Err(super::RegistryError::Broken));
 }

@@ -550,6 +550,40 @@ fn control_output_bound_counts_only_the_streams_that_the_reader_keeps() {
 
 #[test]
 #[cfg(feature = "legacy")]
+fn control_dl277_cancel_keeps_only_the_outputs_that_the_reader_keeps() {
+    let engine = engine();
+    let answer = |intercept| {
+        let out = open(&engine);
+        hooks(&engine, |h| {
+            h.inject = vec![head(intercept), end(intercept)];
+        });
+        let actions = engine
+            .handle(now(1), out.session, FfiEvent::WebViewReady)
+            .unwrap();
+        drop(engine.cancel(now(2), out.session).unwrap());
+        stream_of(&actions)
+    };
+    let first = answer(0);
+    assert_eq!(engine.cancelled_for_test(), 1);
+    // The reader closes the first answer: the next cancel drops it from
+    // the list, so the list holds only streams of the registry.
+    engine
+        .registry()
+        .with_table(|table| table.remove(first))
+        .unwrap()
+        .unwrap();
+    let second = answer(1);
+    assert_eq!(engine.cancelled_for_test(), 1);
+    assert_eq!(live_streams(&engine), 1);
+    engine
+        .registry()
+        .with_table(|table| table.remove(second))
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+#[cfg(feature = "legacy")]
 fn control_defect_fails_the_open_answer_of_an_earlier_call_and_shutdown_ends_it() {
     let engine = engine();
     let out = open(&engine);

@@ -8,6 +8,7 @@
 // The store runs bundled SQLite (C code): Miri cannot run it.
 #![cfg(not(miri))]
 #![allow(
+    unsafe_code,
     clippy::unwrap_used,
     clippy::panic,
     clippy::indexing_slicing,
@@ -19,9 +20,12 @@ use std::sync::Arc;
 
 use rivqen_cache::key::Partition;
 use rivqen_core::action::CacheKey;
+use rivqen_ffi::abi::status::OK;
+use rivqen_ffi::abi::{rq_stream_close, rq_stream_write};
 use rivqen_ffi::control::{
-    FfiAction, FfiEngine, FfiEngineConfig, FfiEngineError, FfiEvent, FfiLogKind, FfiNow,
-    FfiOpenRequest, FfiSession, FfiSessionActions, ffi_abi_version, ffi_default_engine_config,
+    FfiAction, FfiCredentials, FfiEngine, FfiEngineConfig, FfiEngineError, FfiErrorCode, FfiEvent,
+    FfiField, FfiLogKind, FfiNow, FfiOpenRequest, FfiOutcome, FfiResponseHead, FfiSession,
+    FfiSessionActions, ffi_abi_version, ffi_default_engine_config,
 };
 use rivqen_ffi::store::{
     FfiCommitOutcome, FfiKeyError, FfiKeyProvider, FfiStore, FfiStoreError, TokenTable,
@@ -313,4 +317,167 @@ fn ffi_lifecycle_store_reload_keeps_one_waiting_lookup_per_session() {
         assert_eq!(f.store.tokens().len(), 1);
     }
     assert_eq!(tokens.len(), 6);
+}
+
+/// The nonce of the RQP client fixtures (`AAECAwQFBgcICQoLDA0ODw`).
+const FIXTURE_NONCE: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+
+fn field(name: &str, value: &str) -> FfiField {
+    FfiField {
+        name: name.to_owned(),
+        value: value.to_owned(),
+    }
+}
+
+/// One RQP navigation of `URL` with the fixture nonce: the lookup through
+/// the store, one response of `status`, `fields` and `body` written through
+/// the byte channel, every commit applied by the store and every document
+/// closed by its reader. The actions of the end of the response.
+fn navigate(f: &Fixture, mono: u64, fields: Vec<FfiField>, body: &[u8]) -> Vec<FfiAction> {
+    let request = FfiOpenRequest {
+        url: URL.to_owned(),
+        anonymous: false,
+        network_valid: true,
+        platform_fields: Vec::new(),
+    };
+    let out = f
+        .engine
+        .open(
+            now(mono),
+            request,
+            vec![7; 32],
+            vec![1; 32],
+            Some(FIXTURE_NONCE.to_vec()),
+        )
+        .unwrap();
+    let token = lookup_token(&out.actions);
+    f.store.lookup(token, WALL).unwrap();
+    let sent = f
+        .engine
+        .handle(
+            now(mono + 1),
+            out.session,
+            FfiEvent::CacheLookupDone { token },
+        )
+        .unwrap();
+    let Some(FfiAction::SendHttpRequest {
+        request,
+        body_stream,
+        ..
+    }) = sent.first().cloned()
+    else {
+        panic!("{sent:?}");
+    };
+    let head = FfiEvent::HttpResponseHead {
+        head: FfiResponseHead {
+            request,
+            status: 200,
+            fields,
+            final_url: URL.to_owned(),
+            redirected: false,
+            fields_visible: true,
+            credentials: FfiCredentials::Absent,
+        },
+    };
+    drop(f.engine.handle(now(mono + 2), out.session, head).unwrap());
+    let mut n = 0;
+    // SAFETY: the registry lives as long as `f.engine`, which outlives the
+    // call; `body` is valid for `len` reads; `n` is a live local.
+    let status = unsafe {
+        rq_stream_write(
+            std::ptr::from_ref(f.engine.registry()),
+            body_stream,
+            body.as_ptr(),
+            body.len(),
+            &raw mut n,
+        )
+    };
+    assert_eq!((status, n), (OK, body.len()));
+    let end = f
+        .engine
+        .handle(
+            now(mono + 3),
+            out.session,
+            FfiEvent::HttpCompleted { request },
+        )
+        .unwrap();
+    for action in &end {
+        match action {
+            FfiAction::CommitCache { token } => {
+                assert_eq!(f.store.commit(*token).unwrap(), FfiCommitOutcome::Applied);
+            }
+            FfiAction::LoadDocument { stream, .. } => {
+                // SAFETY: as above; the reader closes the document once.
+                let status =
+                    unsafe { rq_stream_close(std::ptr::from_ref(f.engine.registry()), *stream) };
+                assert_eq!(status, OK);
+            }
+            _ => {}
+        }
+    }
+    drop(f.engine.cancel(now(mono + 4), out.session).unwrap());
+    end
+}
+
+#[test]
+fn ffi_lifecycle_store_rejected_delta_content_emits_the_metric() {
+    // The first visit of `FX-RQ-C05-TYPE-UPPERCASE` stores page A; the
+    // delta of `FX-RQ-C08-SCRIPT` (a script in a block, hashes and binding
+    // correct) is rejected: `PATCH_CONTENT_REJECTED` counts for the kill
+    // switch, so the engine gives `EmitMetric` (the arm of `Ctx::action`).
+    const FULL: &[u8] =
+        include_bytes!("../../../fixtures/rqp/protocol/FX-RQ-C05-TYPE-UPPERCASE/response.body");
+    const DELTA: &[u8] =
+        include_bytes!("../../../fixtures/rqp/protocol/FX-RQ-C08-SCRIPT/response.body");
+    let f = Fixture::new("metric");
+    let first = navigate(
+        &f,
+        0,
+        vec![
+            field("content-type", "text/html; charset=utf-8"),
+            field("rq-version", "1"),
+            field("etag", "\"r1.RdZd06nCaPfKHlfMbqXINPA1sGSJ58jvWVRWF94FDz8\""),
+            field("cache-control", "no-cache"),
+        ],
+        FULL,
+    );
+    assert!(
+        first
+            .iter()
+            .any(|a| matches!(a, FfiAction::CommitCache { .. })),
+        "{first:?}"
+    );
+    let delta = navigate(
+        &f,
+        100,
+        vec![
+            field("content-type", "application/vnd.rivqen.delta+json"),
+            field("rq-version", "1"),
+            field("cache-control", "no-store"),
+        ],
+        DELTA,
+    );
+    let metrics: Vec<_> = delta
+        .iter()
+        .filter_map(|a| match a {
+            FfiAction::EmitMetric { code } => Some(*code),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(metrics, [FfiErrorCode::PatchContentRejected], "{delta:?}");
+    // The rejected delta is no page: the session goes to the fallback load.
+    assert!(
+        delta.iter().any(|a| matches!(
+            a,
+            FfiAction::Result {
+                outcome: FfiOutcome::Fallback {
+                    code: Some(FfiErrorCode::PatchContentRejected)
+                },
+                ..
+            }
+        )),
+        "{delta:?}"
+    );
+    assert_eq!(live(&f.engine), 0);
+    assert_eq!(f.store.tokens().len(), 0);
 }

@@ -26,7 +26,7 @@ rivqen-store = { path = "../crates/rivqen-store" }
 rivqen-template = { path = "../crates/rivqen-template" }
 rivqen-testkit = { path = "../crates/rivqen-testkit" }
 rivqen-url = { path = "../crates/rivqen-url" }
-rivqen-ffi = { path = "../crates/rivqen-ffi" }
+rivqen-ffi = { path = "../crates/rivqen-ffi", features = ["legacy"] }
 rivqen-stream = { path = "../crates/rivqen-stream" }
 
 [workspace]
@@ -146,6 +146,13 @@ bench = false
 [[bin]]
 name = "ffi_byte_channel"
 path = "fuzz_targets/ffi_byte_channel.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ffi_engine_events"
+path = "fuzz_targets/ffi_engine_events.rs"
 test = false
 doc = false
 bench = false

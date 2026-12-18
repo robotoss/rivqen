@@ -223,3 +223,7 @@ put url_canonical kat-binding-with-query 'https://SHOP.Example.com:443/catalog?s
 for f in seeds/session_events/*; do
     [ -f "$f" ] && copy session_events "$f"
 done
+
+for f in seeds/ffi_engine_events/*; do
+    [ -f "$f" ] && copy ffi_engine_events "$f"
+done

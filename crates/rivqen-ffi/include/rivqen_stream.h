@@ -84,7 +84,7 @@ typedef struct RqStreamRegistry RqStreamRegistry;
  * stream then does not change.
  * Safety: registry is NULL or points to a live registry that Rust code made, for the whole call.
  * Safety: buf is NULL or valid for writes of cap bytes.
- * Safety: buf does not point into memory that the library owns.
+ * Safety: buf does not point into the registry or into the buffer of a stream.
  * Safety: out_len is NULL or valid for one aligned size_t write.
  * Safety: buf and out_len do not overlap.
  * Safety: No other thread reads or writes buf or out_len during the call. */
@@ -99,7 +99,7 @@ int32_t rq_stream_read(const RqStreamRegistry *registry, uint64_t handle, uint8_
  * stream then does not change.
  * Safety: registry is NULL or points to a live registry that Rust code made, for the whole call.
  * Safety: buf is NULL or valid for reads of len initialized bytes.
- * Safety: buf does not point into memory that the library owns.
+ * Safety: buf does not point into the registry or into the buffer of a stream.
  * Safety: out_taken is NULL or valid for one aligned size_t write.
  * Safety: buf and out_taken do not overlap.
  * Safety: No other thread writes buf, or reads or writes out_taken, during the call. */

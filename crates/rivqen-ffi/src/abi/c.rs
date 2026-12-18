@@ -31,17 +31,13 @@ use crate::handle::Handle;
 /// process can be larger (`slice::from_raw_parts`).
 const MAX_LEN: usize = isize::MAX.unsigned_abs();
 
-/// Runs `body`; a panic gives [`PANIC`] and closes the registry for ever
+/// Runs a C or JNI export body; a panic gives [`PANIC`] and closes the registry for ever
 /// (fail closed, DL-244).
-pub(super) fn guard(registry: *const StreamRegistry, body: impl FnOnce() -> i32) -> i32 {
+pub(super) fn guard(registry: Option<&StreamRegistry>, body: impl FnOnce() -> i32) -> i32 {
     match panic::catch_unwind(AssertUnwindSafe(body)) {
         Ok(status) => status,
         Err(payload) => {
-            // SAFETY: every export passes its own `registry` argument, and
-            // its caller guarantees that it is null or points to a live
-            // `StreamRegistry` for the whole call. The registry is only
-            // read through a shared reference (an atomic store).
-            if let Some(registry) = unsafe { registry.as_ref() } {
+            if let Some(registry) = registry {
                 registry.mark_broken();
             }
             drop_payload(payload);
@@ -55,7 +51,7 @@ pub(super) fn guard(registry: *const StreamRegistry, body: impl FnOnce() -> i32)
 /// aborts the app. So the drop runs in `catch_unwind` too, and the payload
 /// of that second panic is leaked: one small allocation, only for such a
 /// payload type (this crate has none).
-fn drop_payload(payload: Box<dyn Any + Send>) {
+pub(super) fn drop_payload(payload: Box<dyn Any + Send>) {
     if let Err(second) = panic::catch_unwind(AssertUnwindSafe(move || drop(payload))) {
         mem::forget(second);
     }
@@ -133,7 +129,7 @@ fn state_status(state: StreamState) -> (i32, usize) {
 ///
 /// - `registry` is NULL or points to a live registry that Rust code made, for the whole call.
 /// - `buf` is NULL or valid for writes of `cap` bytes.
-/// - `buf` does not point into memory that the library owns.
+/// - `buf` does not point into the registry or into the buffer of a stream.
 /// - `out_len` is NULL or valid for one aligned `size_t` write.
 /// - `buf` and `out_len` do not overlap.
 /// - No other thread reads or writes `buf` or `out_len` during the call.
@@ -145,13 +141,13 @@ pub unsafe extern "C" fn rq_stream_read(
     cap: usize,
     out_len: *mut usize,
 ) -> i32 {
+    // SAFETY: the caller supplies null or a live registry for this call.
+    let registry = unsafe { registry.as_ref() };
     guard(registry, || {
         // SAFETY: the caller guarantees that `out_len` is null or valid for
         // one aligned write.
         unsafe { put(out_len, 0) };
-        // SAFETY: the caller guarantees that `registry` is null or points to
-        // a live registry for the whole call.
-        let Some(registry) = (unsafe { registry.as_ref() }) else {
+        let Some(registry) = registry else {
             return INVALID_ARGUMENT;
         };
         if registry.is_broken() {
@@ -171,8 +167,8 @@ pub unsafe extern "C" fn rq_stream_read(
                 // guarantees that it is valid for writes of `cap`
                 // bytes; `n <= cap <= isize::MAX`. No other
                 // reference to this memory exists during the call: no other
-                // thread uses it, it is not memory of the library (so not the
-                // buffer of the stream), and it does not overlap `out_len`.
+                // thread uses it, it is outside the registry and all
+                // stream buffers, and it does not overlap `out_len`.
                 // The slice ends with this closure.
                 let dst = unsafe { slice::from_raw_parts_mut(buf.cast(), n) };
                 read_status(stream.read_uninit(dst))
@@ -204,7 +200,7 @@ pub unsafe extern "C" fn rq_stream_read(
 ///
 /// - `registry` is NULL or points to a live registry that Rust code made, for the whole call.
 /// - `buf` is NULL or valid for reads of `len` initialized bytes.
-/// - `buf` does not point into memory that the library owns.
+/// - `buf` does not point into the registry or into the buffer of a stream.
 /// - `out_taken` is NULL or valid for one aligned `size_t` write.
 /// - `buf` and `out_taken` do not overlap.
 /// - No other thread writes `buf`, or reads or writes `out_taken`, during the call.
@@ -216,13 +212,13 @@ pub unsafe extern "C" fn rq_stream_write(
     len: usize,
     out_taken: *mut usize,
 ) -> i32 {
+    // SAFETY: the caller supplies null or a live registry for this call.
+    let registry = unsafe { registry.as_ref() };
     guard(registry, || {
         // SAFETY: the caller guarantees that `out_taken` is null or valid
         // for one aligned write.
         unsafe { put(out_taken, 0) };
-        // SAFETY: the caller guarantees that `registry` is null or points to
-        // a live registry for the whole call.
-        let Some(registry) = (unsafe { registry.as_ref() }) else {
+        let Some(registry) = registry else {
             return INVALID_ARGUMENT;
         };
         if registry.is_broken() {
@@ -240,8 +236,7 @@ pub unsafe extern "C" fn rq_stream_write(
                 // SAFETY: `buf` is not null (checked), and the caller
                 // guarantees that it is valid for reads of `len` initialized
                 // bytes; `n <= len <= isize::MAX`. No thread writes it during
-                // the call, and it is not memory of the library, so it does
-                // not overlap the buffer of the stream that `write` changes.
+                // the call, and it is outside the registry and all stream buffers.
                 // The slice ends with this closure.
                 let src = unsafe { slice::from_raw_parts(buf, n) };
                 match stream.write(src) {
@@ -267,10 +262,10 @@ pub unsafe extern "C" fn rq_stream_write(
 /// - `registry` is NULL or points to a live registry that Rust code made, for the whole call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rq_stream_close(registry: *const StreamRegistry, handle: u64) -> i32 {
+    // SAFETY: the caller supplies null or a live registry for this call.
+    let registry = unsafe { registry.as_ref() };
     guard(registry, || {
-        // SAFETY: the caller guarantees that `registry` is null or points to
-        // a live registry for the whole call.
-        let Some(registry) = (unsafe { registry.as_ref() }) else {
+        let Some(registry) = registry else {
             return INVALID_ARGUMENT;
         };
         if registry.is_broken() {
@@ -306,13 +301,13 @@ pub unsafe extern "C" fn rq_stream_available(
     handle: u64,
     out_len: *mut usize,
 ) -> i32 {
+    // SAFETY: the caller supplies null or a live registry for this call.
+    let registry = unsafe { registry.as_ref() };
     guard(registry, || {
         // SAFETY: the caller guarantees that `out_len` is null or valid for
         // one aligned write.
         unsafe { put(out_len, 0) };
-        // SAFETY: the caller guarantees that `registry` is null or points to
-        // a live registry for the whole call.
-        let Some(registry) = (unsafe { registry.as_ref() }) else {
+        let Some(registry) = registry else {
             return INVALID_ARGUMENT;
         };
         if registry.is_broken() {

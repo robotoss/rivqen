@@ -273,8 +273,8 @@ fn ffi_stream_registry_debug_exact_text() {
 /// A guard with a null registry still gives PANIC (nothing to close).
 #[test]
 fn ffi_stream_panic_guard_null_registry() {
-    assert_eq!(guard(ptr::null(), || panic!("boom")), PANIC);
-    assert_eq!(guard(ptr::null(), || OK), OK);
+    assert_eq!(guard(None, || panic!("boom")), PANIC);
+    assert_eq!(guard(None, || OK), OK);
 }
 
 /// A payload whose `Drop` panics again: the guard still returns PANIC and
@@ -291,7 +291,7 @@ fn ffi_stream_panic_guard_payload_drop_panics() {
         }
     }
     let registry = StreamRegistry::new(1);
-    let status = guard(ptr::from_ref(&registry), || {
+    let status = guard(Some(&registry), || {
         std::panic::panic_any(Bomb);
     });
     assert_eq!(status, PANIC);

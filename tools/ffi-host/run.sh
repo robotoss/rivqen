@@ -99,7 +99,7 @@ if [ "$only" != swift ]; then
         { cat "$build/kotlinc.log" >&2; fail "the Kotlin suite does not compile."; }
     for variant in default legacy; do
         lib="$build/$variant/lib"
-        java -Djna.library.path="$lib" -Drivqen.lib="$lib/$libfile" \
+        java -Xcheck:jni -Djna.library.path="$lib" -Drivqen.lib="$lib/$libfile" \
             -cp "$build/kotlin-suite.jar:$classpath" MainKt "$variant" || status=1
     done
 fi

@@ -287,7 +287,7 @@ Pointer contracts. They are the `# Safety` sections of the Rust exports and the 
 
 - `registry` is NULL or points to a live registry that Rust code made, for the whole call.
 - `buf` is NULL or valid for writes (`read`) of `cap` bytes or reads (`write`) of `len` initialized bytes. A read accepts fresh storage (H-174). Use only the first `out_len` bytes after `OK`.
-- `buf` does not point into memory that the library owns.
+- `buf` does not point into the registry or into the buffer of a stream.
 - `out_len` and `out_taken` are NULL or valid for one aligned `size_t` write. They do not overlap `buf`.
 - No other thread uses `buf`, `out_len` or `out_taken` during the call (`write` lets other threads read `buf`).
 - `handle` can be any value.
@@ -335,10 +335,12 @@ Pointer contracts. They are the `# Safety` sections of the Rust exports and the 
 
 #### Platform calls
 
-<Badge type="tip" text="FACT" /> The header defines `RQ_ABI_VERSION_BASE` (1) and `RQ_ABI_LEGACY_BIT` (0x80000000). Call `FfiEngine::stream_channel()` to get an `abi::FfiStreamChannel` (H-183). Its `address()` gives the registry address as a `u64`. Keep the channel alive through every call that uses the address. Do not explicitly destroy it during a call. Shutdown or release of the engine closes all handles, including detached documents. A reader that still holds the channel gets `CLOSED` on its next call.
+<Badge type="tip" text="FACT" /> The header defines `RQ_ABI_VERSION_BASE` (1) and `RQ_ABI_LEGACY_BIT` (0x80000000). Call `FfiEngine::stream_channel()` to get an `abi::FfiStreamChannel` (H-183). Its `address()` gives the registry address as a `u64`. Keep the channel alive through every call that uses the address. Do not explicitly destroy it during a call. Shutdown or release of the engine closes all handles, including detached documents. The registry replaces the table under the lock with a table of zero capacity. It drops the old streams after it releases the lock. No handle value can be reused. A reader that still holds the channel gets `CLOSED` on its next call.
 
-- With feature `jni`, the static methods of `dev.rivqen.NativeStream` map to `Java_dev_rivqen_NativeStream_*`. Pass two Java longs (registry and handle) to `available` and `close`. For `readDirect`, `writeDirect`, `readArray` and `writeArray`, append a direct `ByteBuffer` or a `byte[]`, then two ints (absolute offset and length). Give exclusive access for the call. Offsets start at the buffer base. Use a writable destination. The Kotlin wrapper holds the channel and calls `Reference.reachabilityFence` after each native call. For arrays, JNI validates the entire range and uses `GetByteArrayRegion` or `SetByteArrayRegion` for at most one chunk inside that range. Retry the unwritten suffix of a partial write. Direct buffers avoid the temporary copy. The result is a long with the signed C status in the high word and the out value in the low word. Only `close` gives the status as an int.
-- The Swift initializer `RivqenStream(engine:channel:handle:)` rejects a channel from another engine. The stream retains the channel and uses `withExtendedLifetime` during each call. Its `read(into:)`, `write(_:)` and `available()` give a `Reply` with the status and out value. Its `close()` gives the status. Import `rivqen_stream.h` in the bridging header.
+- With feature `jni`, the static methods of `dev.rivqen.NativeStream` map to `Java_dev_rivqen_NativeStream_*`. Pass two Java longs (registry and handle) to `available` and `close`. For `readDirect`, `writeDirect`, `readArray` and `writeArray`, append a direct `ByteBuffer` or a `byte[]`, then two ints (absolute offset and length). Give exclusive access for the call. Offsets start at the buffer base. Use a writable destination. The Kotlin wrapper gets its own private channel from the engine. Its no-argument `close()` waits for running calls before it releases the channel. Later operations give `CLOSED`. The wrapper calls `Reference.reachabilityFence` after each native call. For arrays, JNI validates the entire range and uses `GetByteArrayRegion` or `SetByteArrayRegion` for at most one chunk inside that range. Retry the unwritten suffix of a partial write. Direct buffers avoid the temporary copy. Keep direct memory mapped during the call. Initialize the source bytes before a write. The result is a long with the signed C status in the high word and the out value in the low word. The low word is zero unless the status is `OK` or `FAILED`. Only the native `close` gives the status as an int.
+- The Swift initializer `RivqenStream(engine:handle:)` gets its private channel from the engine. Give the call exclusive access to the buffer. For a write, initialize the bytes. For a read, use storage with no initialized values of a non-trivial type. The stream retains the channel and uses `withExtendedLifetime` during each call. Its `read(into:)`, `write(_:)` and `available()` give a `Reply` with the status and out value. Its `close()` gives the status. Import `rivqen_stream.h` in the bridging header.
+
+<Badge type="tip" text="FACT" /> If the JVM array copy fails or panics after a read consumes bytes, the JNI wrapper fails the stream with `INTERNAL_ERROR` (DL-278). The call gives `INVALID_ARGUMENT` or `PANIC` with zero bytes. The next read of the live stream gives `FAILED`. Use one reader per stream.
 
 ### 8.5 Tests
 
@@ -353,6 +355,8 @@ Pointer contracts. They are the `# Safety` sections of the Rust exports and the 
 | `available` is the count of the next read and never `END` | `ffi_stream_available_*` |
 | A panic in each export gives `PANIC` and closes the registry; a poisoned lock; the hook is per registry | `ffi_stream_panic_guard_*` |
 | One copy per byte and direction | `ffi_stream_one_copy` |
+| Engine drop or handle close during reads through the channel | `channel_reader_races_engine_drop_or_handle_close` |
+| JNI array copy failure and panic after a read | `failed_region_copy_invalidates_remaining_document` |
 | One producer thread and one reader thread | `ffi_stream_two_threads` |
 | The catalog numbers and the status values | `ffi_stream_error_numbers_cover_the_catalog`, `ffi_stream_status_values` |
 | A full registry; a chunk of 0 fails closed; `Debug` texts | `ffi_stream_registry_full`, `ffi_stream_zero_chunk_fails_closed`, `ffi_stream_registry_debug_exact_text`, `ffi_stream_registry_error_debug_exact_text` |
@@ -374,7 +378,7 @@ Run these commands from the repository root:
 
 <Badge type="info" text="DESIGN" /> The fuzz target `fuzz/fuzz_targets/ffi_byte_channel.rs` runs steps of write, read, fail, finish, close, available, a forged handle and a new stream against a model of the stream. A forged handle is a random 64-bit value, a handle that the target closed before (also after a new stream took its slot, so with a stale generation), or the live handle with one slot bit or one generation bit flipped. Every such call must give `CLOSED` and change no live stream. The target also reads a complete document into fresh storage and checks the input drain.
 
-<Badge type="tip" text="FACT" /> To run the host smoke test on Linux with JDK 21, build the test fixture separately. The test JVM owns the registry until exit. The SDK does not export the fixture.
+<Badge type="tip" text="FACT" /> The Kotlin host suite runs with `-Xcheck:jni`. It checks invalid buffers and ranges through `NativeStream` and closes the channel during a read. The separate Java fixture also checks partial transfers with a two-byte chunk and large array offsets. To run it on Linux with JDK 21, build the test fixture separately. The test JVM owns the registry until exit. The SDK does not export the fixture.
 
 ```sh
 cargo build -p rivqen-stream -p rivqen-ffi --features jni
@@ -385,7 +389,7 @@ rustc --edition 2024 --cfg 'feature="jni"' --crate-type cdylib \
   -o target/debug/libffi_jni_host.so
 RQ_JNI_FIXTURE="$PWD/target/debug/libffi_jni_host.so" \
   cargo test -p rivqen-ffi --features jni --test ffi_jni_host -- --ignored
-FFI_HOST_ONLY=swift sh tools/ffi-host/run.sh
+sh tools/ffi-host/run.sh
 ```
 
 ## 9. The store

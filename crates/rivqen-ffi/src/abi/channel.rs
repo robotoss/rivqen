@@ -91,4 +91,51 @@ mod tests {
             assert_eq!(channel.0.live_streams().unwrap(), 0);
         }
     }
+
+    #[test]
+    fn channel_reader_races_engine_drop_or_handle_close() {
+        use super::super::status::{END, OK};
+        for close_handle in [false, true] {
+            let engine = FfiEngine::new(ffi_default_engine_config(), RQ_ABI_VERSION, None).unwrap();
+            let channel = engine.stream_channel().unwrap();
+            let handle = channel.0.open_document(vec![7; 8], 1).unwrap().raw();
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                let reader = scope.spawn(|| {
+                    let ptr = Arc::as_ptr(&channel.0);
+                    let mut byte = 0;
+                    let mut n = 0;
+                    for i in 0..=8 {
+                        // SAFETY: channel survives the join and the reader
+                        // exclusively owns both disjoint output locals.
+                        let status =
+                            unsafe { rq_stream_read(ptr, handle, &raw mut byte, 1, &raw mut n) };
+                        if i == 0 {
+                            barrier.wait();
+                            assert_eq!(status, OK);
+                        }
+                        if status != OK {
+                            assert_eq!(n, 0);
+                            return status;
+                        }
+                        assert_eq!((byte, n), (7, 1));
+                    }
+                    OK
+                });
+                barrier.wait();
+                if close_handle {
+                    // SAFETY: channel owns the registry through both calls.
+                    let status = unsafe { rq_stream_close(Arc::as_ptr(&channel.0), handle) };
+                    assert_eq!(status, OK);
+                } else {
+                    drop(engine);
+                    assert!(matches!(
+                        channel.0.open_document(vec![1], 1),
+                        Err(crate::abi::RegistryError::Full)
+                    ));
+                }
+                assert!(matches!(reader.join().unwrap(), CLOSED | END));
+            });
+        }
+    }
 }

@@ -7,10 +7,10 @@ struct RivqenStream {
   private let registry: OpaquePointer
   private let handle: UInt64
 
-  init?(engine: FfiEngine, channel: FfiStreamChannel, handle: UInt64) throws {
+  init?(engine: FfiEngine, handle: UInt64) throws {
+    let channel = try engine.streamChannel()
     let registryAddress = try channel.address()
-    guard try engine.streamChannel().address() == registryAddress,
-      let address = UInt(exactly: registryAddress),
+    guard let address = UInt(exactly: registryAddress),
       let pointer = OpaquePointer(bitPattern: address)
     else { return nil }
     self.channel = channel
@@ -21,6 +21,9 @@ struct RivqenStream {
   /// The value is a count on OK and a catalog number on FAILED.
   typealias Reply = (status: Int32, value: Int)
 
+  /// The writable buffer must contain no initialized values of a non-trivial type.
+  /// Keep it outside the registry and all stream buffers. No other thread
+  /// may use the buffer during the call.
   func read(into buffer: UnsafeMutableRawBufferPointer) -> Reply {
     withExtendedLifetime(channel) {
       var count = 0
@@ -31,6 +34,9 @@ struct RivqenStream {
     }
   }
 
+  /// The readable buffer must contain initialized bytes.
+  /// Keep it outside the registry and all stream buffers. No other thread
+  /// may use the buffer during the call.
   func write(_ buffer: UnsafeRawBufferPointer) -> Reply {
     withExtendedLifetime(channel) {
       var count = 0

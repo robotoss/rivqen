@@ -76,7 +76,7 @@ command -v ${ADB%% *} >/dev/null 2>&1 || fail "missing tool: ${ADB%% *} (set RQ_
 
 # --- device selection ----------------------------------------------------------
 # shellcheck disable=SC2086
-devices=$($ADB devices 2>&1) || fail "adb devices failed: $devices"
+devices=$($ADB devices </dev/null 2>&1) || fail "adb devices failed: $devices"
 online=$(printf '%s\n' "$devices" | awk 'NR > 1 && $2 == "device" { print $1 }')
 if [ -z "$serial" ]; then
     count=$(printf '%s' "$online" | grep -c . || true)
@@ -91,9 +91,11 @@ case "$serial" in
 esac
 printf '%s\n' "$online" | grep -qx -- "$serial" || fail "the device $serial is not online (adb devices)"
 
+# Every adb call reads /dev/null: `adb shell` forwards its standard input to
+# the device and would otherwise take the rest of a list that a loop reads.
 adb_s() {
     # shellcheck disable=SC2086
-    $ADB -s "$serial" "$@"
+    $ADB -s "$serial" "$@" </dev/null
 }
 # One shell command on the device. The last line of the output is the exit
 # status; no such line means the connection was lost.
@@ -207,7 +209,7 @@ write_report() {
         echo "  \"finished\": \"$finished\","
         echo "  \"device\": {\"model\": $(json_str "$model"), \"android\": $(json_str "$release"), \"sdk\": $sdk_level, \"abis\": $(json_str "$abilist"), \"kit_abi\": \"$kit_abi\"},"
         echo "  \"kit\": $(sed '1!s/^/  /' "$kit/kit.json"),"
-        echo "  \"tests\": {\"binaries\": $tests_total, \"binaries_passed\": $tests_ok, \"passed\": $1, \"failed\": $2, \"ignored\": $3, \"runs\": ["
+        echo "  \"tests\": {\"binaries_listed\": $expected, \"binaries\": $tests_total, \"binaries_passed\": $tests_ok, \"passed\": $1, \"failed\": $2, \"ignored\": $3, \"runs\": ["
         [ -z "$tests_json" ] || echo "$tests_json"
         echo "  ]},"
         echo "  \"smoke\": {\"result\": \"$smoke_state\", \"passed\": $smoke_passed, \"failed\": $smoke_failed, \"checks\": ["
@@ -222,6 +224,7 @@ result=pass
 tests_json=""
 tests_ok=0
 tests_total=0
+expected=0
 test_counts="0 0 0"
 smoke_state=skipped
 smoke_passed=0
@@ -237,7 +240,9 @@ if [ "$mode" = all ] || [ "$mode" = test ]; then
     failed_sum=0
     ignored_sum=0
     sep=""
-    while IFS= read -r name; do
+    # The list is read on descriptor 3, so no command in the loop can take it.
+    expected=$(grep -c . "$kit/tests/$kit_abi/list.txt" || true)
+    while IFS= read -r name <&3; do
         [ -n "$name" ] || continue
         tests_total=$((tests_total + 1))
         log=$report/tests/$name.log
@@ -263,9 +268,16 @@ if [ "$mode" = all ] || [ "$mode" = test ]; then
         tests_json="$tests_json$sep    {\"binary\": $(json_str "$name"), \"result\": \"$state\", \"exit\": $code, \"passed\": $1, \"failed\": $2, \"ignored\": $3}"
         sep=",
 "
-    done <"$kit/tests/$kit_abi/list.txt"
+    done 3<"$kit/tests/$kit_abi/list.txt"
     test_counts="$passed_sum $failed_sum $ignored_sum"
     [ "$tests_total" -gt 0 ] || { result=fail; say "FAIL no test binary in the kit"; }
+    # Invariant: the loop reads the list on descriptor 3 and adb reads
+    # /dev/null, so every listed binary runs. A shorter run would be a report
+    # that hides skipped binaries: it fails.
+    if [ "$tests_total" != "$expected" ]; then
+        result=fail
+        say "FAIL $tests_total test binaries ran, the kit lists $expected"
+    fi
 fi
 
 # --- smoke ---------------------------------------------------------------------

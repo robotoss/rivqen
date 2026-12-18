@@ -14,6 +14,7 @@ Fuzz targets for the parsers of `rivqen-proto`, the template engine `rivqen-temp
 
 | Target | Function under test | Invariant beyond "no panic" |
 |---|---|---|
+| `ffi_byte_channel` | The C ABI byte channel exports and `StreamRegistry::fail`/`finish` with arbitrary call sequences against a model of one stream; a complete document; with first byte `0xff` also one RQP request of a store-less `FfiEngine` through its drain. Seeds: `seeds/ffi_byte_channel/` | Bytes read are the bytes written, in order; no write past `cap`; no `END` after a failure; a closed or forged handle gives `CLOSED` and changes no live stream; the request input stays open at `timeoutFirstByte` while the core reads, and gives `CLOSED` at the latest `timeoutFirstByte` after the core ends the request (DL-262, DL-274 (3)) |
 | `ffi_engine_events` | Store-less `FfiEngine` (RQP and legacy) with all event kinds, stale handles, partition changes, memory pressure and byte channel calls; at most 96 steps. Seeds: `seeds/ffi_engine_events/` | No panic and no cache token; no `Debug` or log text holds the URL path or query; session and stream counts stay in the limits; no `END` after a failure; after shutdown no new session, and stream calls give `CLOSED` |
 | `sf_fields` | `sf::parse_item`, `parse_list`, `parse_dictionary` on the same UTF-8 text | A parsed value serializes, and the text parses again to the same value |
 | `json_reader` | `json::Reader::next_event` to the end | After an error the reader returns the same error; events are not more than input bytes |

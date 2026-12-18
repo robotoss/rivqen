@@ -227,3 +227,8 @@ done
 for f in seeds/ffi_engine_events/*; do
     [ -f "$f" ] && copy ffi_engine_events "$f"
 done
+
+# The byte channel (WP-09 S3): regression inputs of seeds/ffi_byte_channel.
+for f in seeds/ffi_byte_channel/*; do
+    [ -f "$f" ] && copy ffi_byte_channel "$f"
+done

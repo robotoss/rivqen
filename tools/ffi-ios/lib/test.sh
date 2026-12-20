@@ -233,7 +233,7 @@ for d in ${FAKE_ADB_DEVICES:-}; do printf '%s\tdevice\n' "$d"; done
 EOF
 fake fake-device <<'EOF'
 #!/bin/sh
-echo "device RQ_ADB=${RQ_ADB:-} RQ_BENCH_QUICK=${RQ_BENCH_QUICK:-}" >>"$FAKE_STATE/calls"
+echo "device RQ_ADB=${RQ_ADB:-} RQ_BENCH_QUICK=${RQ_BENCH_QUICK:-} RQ_ANDROID_SERIAL=${RQ_ANDROID_SERIAL:-}" >>"$FAKE_STATE/calls"
 echo "ffi-android device: ${FAKE_DEVICE:-PASS} tests 2/2 binaries"
 echo "ffi-android device: report: $RQ_REPORT_ROOT/ffi-android-report-fake"
 [ "${FAKE_DEVICE:-PASS}" = PASS ]
@@ -549,7 +549,7 @@ summary_file() {
 setup
 if expect_exit mac_no_device_skips_android 0 mac; then
     f=$(summary_file)
-    grep -q '^android-device  skipped  no Android device: connect a phone on USB or start emulator-5600' "$f" &&
+    grep -q '^android-device  skipped  no Android device: connect a phone on USB, or start the lab emulator' "$f" &&
         grep -q '^ios/toolchain   pass' "$f" && grep -q "^ios-report      -        $st/out/ffi-ios-report-fake\$" "$f" &&
         grep -q '^result pass$' "$f" && ! has_call '^device' && ok mac_no_device_skips_android ||
         bad mac_no_device_skips_android "$(tr '\n' ';' <"$f")"
@@ -562,7 +562,7 @@ setup
 export FAKE_ADB_DEVICES="emulator-5554 R58N123" RQ_BENCH_QUICK=1
 if expect_exit mac_device_runs_both 0 mac; then
     f=$(summary_file)
-    grep -q "^android-device  pass     $st/out/ffi-android-report-fake\$" "$f" && has_call "^device RQ_ADB=adb RQ_BENCH_QUICK=1\$" &&
+    grep -q "^android-device  pass     $st/out/ffi-android-report-fake\$" "$f" && has_call "^device RQ_ADB=adb RQ_BENCH_QUICK=1 RQ_ANDROID_SERIAL=R58N123\$" &&
         has_call '^ios RQ_BENCH_QUICK=1$' && ok mac_device_runs_both || bad mac_device_runs_both "$(tr '\n' ';' <"$f")"
 fi
 unset RQ_BENCH_QUICK
@@ -572,12 +572,92 @@ expect_exit mac_device_failure_fails 1 mac && { grep -q '^android-device  fail' 
     has_call '^ios ' && ok mac_device_failure_fails || bad mac_device_failure_fails "summary"; }
 unset FAKE_DEVICE FAKE_ADB_DEVICES
 setup
+export FAKE_ADB_DEVICES="emulator-5554 emulator-5600"
+expect_exit mac_emulator_5554_beside_5600_passes_the_serial 0 mac &&
+    { has_call '^device RQ_ADB=adb RQ_BENCH_QUICK= RQ_ANDROID_SERIAL=emulator-5600$' &&
+        grep -q '^android-device  pass' "$(summary_file)" && ok mac_emulator_5554_beside_5600_passes_the_serial ||
+        bad mac_emulator_5554_beside_5600_passes_the_serial "$(grep '^device' "$st/calls")"; }
+setup
+export FAKE_ADB_DEVICES="emulator-5554 emulator-5600 R58N123"
+expect_exit mac_two_devices_skip_with_serial_hint 0 mac &&
+    { ! has_call '^device' &&
+        grep -q '^android-device  skipped  several Android devices (emulator-5600 R58N123): set RQ_ANDROID_SERIAL' "$(summary_file)" &&
+        ok mac_two_devices_skip_with_serial_hint || bad mac_two_devices_skip_with_serial_hint "$(grep android "$(summary_file)")"; }
+setup
+export RQ_ANDROID_SERIAL=R58N123
+expect_exit mac_serial_from_environment_wins 0 mac &&
+    { has_call 'RQ_ANDROID_SERIAL=R58N123$' && ok mac_serial_from_environment_wins || bad mac_serial_from_environment_wins "$(grep '^device' "$st/calls")"; }
+unset RQ_ANDROID_SERIAL FAKE_ADB_DEVICES
+setup
 export FAKE_IOS=fail
 expect_exit mac_ios_failure_fails 1 mac && { grep -q '^ios/ios-smoke   fail' "$(summary_file)" && ok mac_ios_failure_fails ||
     bad mac_ios_failure_fails "summary"; }
 unset FAKE_IOS
 setup
 expect_exit mac_argument_is_usage_error 2 mac --all && ok mac_argument_is_usage_error
+
+# --- git refused or answering (dubious ownership, not ignored) ---------------------
+# A fake git in its own directory: only the cases below put it first on PATH.
+gitbin=$work/gitbin
+mkdir -p "$gitbin"
+cat >"$gitbin/git" <<'GIT'
+#!/bin/sh
+case "${FAKE_GIT:-dubious}" in
+    dubious)
+        repo=$2
+        echo "fatal: detected dubious ownership in repository at '$repo'" >&2
+        echo "To add an exception for this directory, call:" >&2
+        echo "" >&2
+        echo "	git config --global --add safe.directory $repo" >&2
+        exit 128
+        ;;
+    notignored) exit 1 ;;
+esac
+GIT
+chmod +x "$gitbin/git"
+# A copy of the scripts in a small tree, so the build directory of run.sh
+# (<tree>/out/ffi-ios-build: LAB_HOME is not mounted) is not in this checkout.
+tree=$work/tree
+mkdir -p "$tree/tools/ffi-ios" "$tree/tools/ffi-android/lib" "$tree/tools/platform-spikes" "$tree/tools/ffi-mobile"
+cp "$repo/tools/ffi-ios/run.sh" "$tree/tools/ffi-ios/"
+cp "$repo/tools/ffi-mobile/mac.sh" "$tree/tools/ffi-mobile/"
+cp "$repo/tools/ffi-android/lib/git.sh" "$tree/tools/ffi-android/lib/"
+cp "$repo/tools/platform-spikes/lab-env.sh" "$tree/tools/platform-spikes/"
+tree_run() { # tree_run <git mode> <script> [args]
+    mode=$1
+    shift
+    env PATH="$gitbin:$bin:$PATH" FAKE_GIT="$mode" FAKE_STATE="$st" LAB_HOME="$st/none/lab" \
+        RQ_REPORT_ROOT="$st/out" RQ_MOBILE_DEVICE="$bin/fake-device" RQ_MOBILE_IOS="$bin/fake-ios" \
+        sh "$tree/$@" >"$st/out.txt" 2>"$st/err.txt"
+}
+setup
+if expect_exit run_git_dubious_ownership_stops 1 tree_run dubious tools/ffi-ios/run.sh --only toolchain; then
+    grep -q "^ffi-ios: git check-ignore failed (exit 128) in $tree:\$" "$st/err.txt" &&
+        grep -q "^    fatal: detected dubious ownership in repository at '$tree'\$" "$st/err.txt" &&
+        grep -q "^    git config --global --add safe.directory $tree\$" "$st/err.txt" &&
+        ! grep -q 'does not ignore' "$st/err.txt" && [ -z "$(ls "$st/out")" ] &&
+        ok run_git_dubious_ownership_stops || bad run_git_dubious_ownership_stops "message"
+fi
+setup
+expect_exit run_build_dir_not_ignored 2 tree_run notignored tools/ffi-ios/run.sh --only toolchain &&
+    { grep -q "the build directory $tree/out/ffi-ios-build is in the repository and git does not ignore it" "$st/err.txt" &&
+        ! grep -q 'safe.directory' "$st/err.txt" && ok run_build_dir_not_ignored || bad run_build_dir_not_ignored "message"; }
+setup
+if expect_exit mac_git_dubious_ownership_stops 1 tree_run dubious tools/ffi-mobile/mac.sh; then
+    grep -q "^ffi-mobile: git rev-parse failed (exit 128) in $tree:\$" "$st/err.txt" &&
+        grep -q "git config --global --add safe.directory $tree\$" "$st/err.txt" &&
+        ! has_call '^device' && ! has_call '^ios' && ! has_call '^adb' && [ -z "$(ls "$st/out" 2>/dev/null)" ] &&
+        ok mac_git_dubious_ownership_stops || bad mac_git_dubious_ownership_stops "message or a step ran"
+fi
+setup
+if expect_exit mac_summary_has_the_commit 0 mac; then
+    head -n 1 "$(summary_file)" | grep -q "commit $(git -C "$repo" rev-parse --short HEAD)\$" &&
+        ok mac_summary_has_the_commit || bad mac_summary_has_the_commit "$(head -n 1 "$(summary_file)")"
+fi
+setup
+expect_exit mac_skip_line_names_the_lab_emulator 0 mac &&
+    { grep -q 'LAB_PORT=5600 sh tools/platform-spikes/lab/emulator.sh start 37' "$(summary_file)" &&
+        ok mac_skip_line_names_the_lab_emulator || bad mac_skip_line_names_the_lab_emulator "$(grep android "$(summary_file)")"; }
 
 echo "ffi-ios tests: $passed passed, $failed failed"
 [ "$failed" -eq 0 ]

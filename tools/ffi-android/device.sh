@@ -131,14 +131,22 @@ devices=$($ADB devices </dev/null 2>&1) || fail "adb devices failed: $devices"
 online=$(printf '%s\n' "$devices" | awk 'NR > 1 && $2 == "device" { print $1 }')
 chosen=explicit
 if [ -z "$serial" ]; then
-    count=$(printf '%s' "$online" | grep -c . || true)
+    # The candidates: every online device except emulator-5554, which is never
+    # used (DL-275) and may belong to another project.
+    candidates=$(printf '%s\n' "$online" | grep -vx 'emulator-5554' || true)
+    count=$(printf '%s' "$candidates" | grep -c . || true)
     case "$count" in
-        0) fail "no device: connect a phone on USB or start emulator-5600, then run again" ;;
+        0)
+            if printf '%s\n' "$online" | grep -qx 'emulator-5554'; then
+                fail "only emulator-5554 is online, and emulator-5554 is never used (DL-275): connect a phone on USB or start emulator-5600"
+            fi
+            fail "no device: connect a phone on USB or start emulator-5600, then run again"
+            ;;
         1)
-            serial=$online
+            serial=$candidates
             chosen=auto
             ;;
-        *) fail "several devices ($(echo $online)): give --serial or RQ_ANDROID_SERIAL" ;;
+        *) fail "several devices ($(echo $candidates)): give --serial or RQ_ANDROID_SERIAL" ;;
     esac
 fi
 case "$serial" in
@@ -190,7 +198,11 @@ for abi in $(echo "$abilist" | tr ',' ' '); do
 done
 say "device $shown: $model, Android $release (API $sdk_level), ABIs $abilist"
 if [ "$chosen" = auto ]; then
-    say "selected $model ($shown): the only online device; give --serial to select a device"
+    if printf '%s\n' "$online" | grep -qx 'emulator-5554'; then
+        say "selected $model ($shown): the only online device other than emulator-5554 (never used); give --serial to select a device"
+    else
+        say "selected $model ($shown): the only online device; give --serial to select a device"
+    fi
 fi
 [ -n "$kit_abi" ] || fail "the kit has no ABI of the device ($abilist); kit ABIs: $(ls "$kit/lib" | tr '\n' ' ')"
 say "kit $kit, ABI $kit_abi"

@@ -33,6 +33,8 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 . "$here/lib/toolchain.sh"
+RQ_GIT_WHO=ffi-android
+. "$here/lib/git.sh"
 
 fail() {
     echo "ffi-android: $*" >&2
@@ -79,6 +81,14 @@ if [ "$probe" = yes ]; then
     exit 0
 fi
 
+# The commit of the build, read before any build: a repository that git
+# refuses (for example "dubious ownership") stops the script here.
+commit=$(rq_git "$repo" rev-parse --short HEAD) || fail "cannot read the commit with git"
+porcelain=$(rq_git "$repo" status --porcelain) || fail "cannot read the commit with git"
+if [ -n "$porcelain" ]; then
+    commit="$commit-dirty"
+fi
+
 # --- tools (fail on any missing tool; nothing is downloaded) ----------------
 command -v cargo >/dev/null 2>&1 || fail "missing tool: cargo"
 command -v rustc >/dev/null 2>&1 || fail "missing tool: rustc"
@@ -98,8 +108,9 @@ mkdir -p "$build"
 build=$(cd "$build" && pwd)
 case "$build/" in
     "$repo"/*)
-        command -v git >/dev/null 2>&1 || fail "missing tool: git (to check that git ignores $build)"
-        git -C "$repo" check-ignore -q "$build" ||
+        # rq_git stops with the message of git when git fails (also when git is
+        # missing); a return of 1 is the answer "not ignored".
+        rq_git "$repo" check-ignore -q "$build" ||
             fail "the build directory $build is in the repository and git does not ignore it"
         ;;
 esac
@@ -193,10 +204,6 @@ $entry"; fi
     done
 done
 
-commit=$(git -C "$repo" rev-parse --short HEAD 2>/dev/null || echo unknown)
-if [ "$commit" != unknown ] && [ -n "$(git -C "$repo" status --porcelain 2>/dev/null)" ]; then
-    commit="$commit-dirty"
-fi
 {
     echo "{"
     echo '  "schema": "rivqen-ffi-android-sizes/1",'

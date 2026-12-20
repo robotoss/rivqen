@@ -34,6 +34,8 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 . "$here/lib/toolchain.sh"
+RQ_GIT_WHO=ffi-android-kit
+. "$here/lib/git.sh"
 
 jna_version=5.19.1
 # The AAR of JNA 5.19.1 on Maven Central. The SHA-256 is the value of
@@ -147,12 +149,21 @@ absolute() { # absolute <path>: the path from /, without making it
 }
 build=$(absolute "$build")
 out=$(absolute "$out")
+# The commit of the build, read before any build: a repository that git
+# refuses (for example "dubious ownership") stops the script here.
+commit=$(rq_git "$repo" rev-parse --short HEAD) || fail "cannot read the commit with git"
+porcelain=$(rq_git "$repo" status --porcelain) || fail "cannot read the commit with git"
+if [ -n "$porcelain" ]; then
+    commit="$commit-dirty"
+fi
+
 inside_repo() {
     case "$1/" in "$repo"/*) return 0 ;; *) return 1 ;; esac
 }
 for dir in "$build" "$out"; do
     if inside_repo "$dir"; then
-        git -C "$repo" check-ignore -q "$dir" ||
+        # rq_git stops with the message of git when git fails; 1 is "not ignored".
+        rq_git "$repo" check-ignore -q "$dir" ||
             fail "$dir is in the repository and git does not ignore it"
     fi
 done
@@ -396,10 +407,6 @@ json_str() {
 size_of() {
     wc -c <"$1" | tr -d ' '
 }
-commit=$(git -C "$repo" rev-parse --short HEAD 2>/dev/null || echo unknown)
-if [ "$commit" != unknown ] && [ -n "$(git -C "$repo" status --porcelain 2>/dev/null)" ]; then
-    commit="$commit-dirty"
-fi
 ndk="NOT FOUND"
 if [ -n "${ANDROID_NDK_HOME:-}" ] && [ -f "$ANDROID_NDK_HOME/source.properties" ]; then
     ndk=$(sed -n 's/^Pkg.Revision *= *//p' "$ANDROID_NDK_HOME/source.properties")

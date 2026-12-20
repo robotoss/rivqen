@@ -14,12 +14,15 @@
 # Usage: sh tools/ffi-mobile/mac.sh
 # Environment: RQ_BENCH_QUICK=1 (a short benchmark on both platforms),
 #   RQ_ADB (default: adb on PATH, else the platform-tools of ANDROID_HOME or of
-#   $HOME/Library/Android/sdk), RQ_ANDROID_SERIAL (when several devices are
-#   attached), RQ_REPORT_ROOT (default <repository>/out).
+#   $HOME/Library/Android/sdk), RQ_ANDROID_SERIAL (when several devices other
+#   than emulator-5554 are attached; with one such device, mac.sh passes it to
+#   device.sh), RQ_REPORT_ROOT (default <repository>/out).
 # Exit code: 0 when every step that ran passed, 1 otherwise, 2 for a usage error.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
+RQ_GIT_WHO=ffi-mobile
+. "$repo/tools/ffi-android/lib/git.sh"
 # Test seams (tools/ffi-ios/lib/test.sh).
 DEVICE=${RQ_MOBILE_DEVICE:-sh $repo/tools/ffi-android/device.sh}
 IOS=${RQ_MOBILE_IOS:-sh $repo/tools/ffi-ios/run.sh}
@@ -31,6 +34,10 @@ case "${1:-}" in
     "") ;;
     *) echo "usage: sh tools/ffi-mobile/mac.sh (no arguments; see the file header for the environment)" >&2; exit 2 ;;
 esac
+
+# Before any step: a repository that git refuses stops the run here, with
+# the message of git (the steps call git too).
+commit=$(rq_git "$repo" rev-parse --short HEAD) || { echo "ffi-mobile: cannot read the commit with git" >&2; exit 1; }
 
 root=${RQ_REPORT_ROOT:-$repo/out}
 mkdir -p "$root" || { echo "ffi-mobile: cannot make $root" >&2; exit 1; }
@@ -73,7 +80,19 @@ if [ -z "$adb_cmd" ]; then
 else
     # shellcheck disable=SC2086 # RQ_ADB is a command with arguments
     online=$($adb_cmd devices </dev/null 2>/dev/null | awk 'NR > 1 && $2 == "device" && $1 != "emulator-5554" { print $1 }')
-    [ -n "$online" ] || android_reason="no Android device: connect a phone on USB or start emulator-5600 (emulator-5554 is never used)"
+    serial=${RQ_ANDROID_SERIAL:-}
+    if [ -z "$online" ]; then
+        android_reason="no Android device: connect a phone on USB, or start the lab emulator with: LAB_PORT=5600 sh tools/platform-spikes/lab/emulator.sh start 37 (emulator-5554 is never used)"
+    elif [ -z "$serial" ]; then
+        count=$(printf '%s\n' "$online" | grep -c .)
+        if [ "$count" = 1 ]; then
+            # The one device other than emulator-5554: device.sh gets it, so a
+            # running emulator-5554 does not make device.sh see two devices.
+            serial=$online
+        else
+            android_reason="several Android devices ($(echo $online)): set RQ_ANDROID_SERIAL to one of them and run again"
+        fi
+    fi
 fi
 if [ -n "$android_reason" ]; then
     add android-device skipped "$android_reason"
@@ -81,7 +100,7 @@ if [ -n "$android_reason" ]; then
 else
     say "android-device: sh tools/ffi-android/device.sh (log $logs/android-device.log)"
     # shellcheck disable=SC2086
-    RQ_ADB=$adb_cmd $DEVICE </dev/null 2>&1 | tee "$logs/android-device.log"
+    RQ_ADB=$adb_cmd RQ_ANDROID_SERIAL=$serial $DEVICE </dev/null 2>&1 | tee "$logs/android-device.log"
     # The status of device.sh, not of tee: device.sh prints PASS or FAIL last.
     if grep -q '^ffi-android device: PASS' "$logs/android-device.log"; then st=pass; else st=fail; fi
     path=$(report_of "$logs/android-device.log")
@@ -110,7 +129,7 @@ else
 fi
 
 {
-    echo "Rivqen FFI mobile checks, $(date -u +%Y-%m-%dT%H:%M:%SZ), commit $(git -C "$repo" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+    echo "Rivqen FFI mobile checks, $(date -u +%Y-%m-%dT%H:%M:%SZ), commit $commit"
     printf '%s' "$lines"
     echo "result $result"
     echo "logs $logs"

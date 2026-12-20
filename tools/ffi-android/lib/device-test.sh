@@ -19,25 +19,56 @@ failed=0
 passed=0
 
 # --- the fake kit -----------------------------------------------------------
+if command -v sha256sum >/dev/null 2>&1; then
+    sha256() { sha256sum "$1" | cut -d ' ' -f 1; }
+else
+    sha256() { shasum -a 256 "$1" | cut -d ' ' -f 1; }
+fi
+# kit_json <kit>: kit.json with the file list in the form of kit.sh.
+kit_json() {
+    {
+        echo '{'
+        echo '  "schema": "rivqen-ffi-android-kit/1",'
+        echo '  "commit": "test",'
+        echo '  "files": ['
+        sep=""
+        for f in $(cd "$1" && find . -type f ! -name kit.json ! -name .rivqen-kit | sed 's|^\./||' | LC_ALL=C sort); do
+            printf '%s    {"path": "%s", "size": %s, "sha256": "%s"}' "$sep" "$f" "$(wc -c <"$1/$f" | tr -d ' ')" "$(sha256 "$1/$f")"
+            sep=",
+"
+        done
+        echo
+        echo '  ]'
+        echo '}'
+    } >"$1/kit.json"
+}
 kit=$tmp/kit
 mkdir -p "$kit/lib/arm64-v8a" "$kit/tests/arm64-v8a"
-echo '{"schema": "rivqen-ffi-android-kit/1", "commit": "test"}' >"$kit/kit.json"
 : >"$kit/.rivqen-kit"
-: >"$kit/lib/arm64-v8a/librivqen_ffi.so"
+echo lib >"$kit/lib/arm64-v8a/librivqen_ffi.so"
 printf 'ffi-legacy-lib\nffi-default-lib\nstream-stream_rules\n' >"$kit/tests/arm64-v8a/list.txt"
-: >"$kit/tests/arm64-v8a/ffi-legacy-lib"
-: >"$kit/tests/arm64-v8a/ffi-default-lib"
-: >"$kit/tests/arm64-v8a/stream-stream_rules"
-: >"$kit/smoke.dex"
-: >"$kit/bench.dex"
-: >"$kit/page.html"
-echo 0123abcd >"$kit/page.sha256"
+echo a >"$kit/tests/arm64-v8a/ffi-legacy-lib"
+echo b >"$kit/tests/arm64-v8a/ffi-default-lib"
+echo c >"$kit/tests/arm64-v8a/stream-stream_rules"
+echo smoke >"$kit/smoke.dex"
+echo bench >"$kit/bench.dex"
+echo '<html></html>' >"$kit/page.html"
+sha256 "$kit/page.html" >"$kit/page.sha256"
+kit_json "$kit"
+# variant <name>: a copy of the kit to change for one case
+variant() {
+    rm -rf "$tmp/$1"
+    cp -R "$kit" "$tmp/$1"
+    echo "$tmp/$1"
+}
 
 # --- the fake adb -------------------------------------------------------------
 # FAKE_DEVICES       serials in "adb devices"
 # FAKE_ABIS          ro.product.cpu.abilist (default arm64-v8a)
 # FAKE_FAIL_TEST     a test binary that fails
 # FAKE_SMOKE_FAIL=1  one smoke check gives ok false
+# FAKE_SDK           ro.build.version.sdk (default 36)
+# FAKE_DIR_EXISTS=1  the run directory exists on the device (mkdir fails)
 # FAKE_LOST=<step>   test, smoke or bench: the device is gone from that step on
 # FAKE_INT_ON_PUSH=1 the first push sends SIGTERM to the pid in FAKE_PIDFILE (a
 #                    background job of a non-interactive shell ignores SIGINT,
@@ -85,11 +116,24 @@ fi
 case "$cmd" in
     "getprop ro.product.model") echo "Fake Phone 9" ;;
     "getprop ro.build.version.release") echo "16" ;;
-    "getprop ro.build.version.sdk") echo "36" ;;
+    "getprop ro.build.version.sdk") echo "${FAKE_SDK:-36}" ;;
     "getprop ro.product.cpu.abilist") echo "${FAKE_ABIS:-arm64-v8a}" ;;
     "getconf _NPROCESSORS_ONLN") echo 8 ;;
     "cat /proc/loadavg") echo "0.25 0.50 0.75 1/300 4242" ;;
-    "mkdir -p "* | "rm -rf "*) ;;
+    "rm -rf "*) ;;
+    "mkdir /data/local/tmp/rivqen-"*)
+        # run_device appends "; echo RQ_EXIT=$?": the command is the part before ';'.
+        first=${cmd%%;*}
+        # One directory (the run directory itself), not the subdirectories.
+        case "${first#mkdir }" in *" "*) single=0 ;; *) single=1 ;; esac
+        if [ "${FAKE_DIR_EXISTS:-0}" = 1 ] && [ "$single" = 1 ]; then
+            echo "mkdir: '${cmd%%;*}': File exists"
+            echo "RQ_EXIT=1"
+        else
+            echo "RQ_EXIT=0"
+        fi
+        ;;
+    "chmod 755 "*) echo "RQ_EXIT=0" ;;
     *"/tests/"*)
         name=${cmd##*/tests/}
         name=${name%%;*}
@@ -172,7 +216,7 @@ expect() { # expect <code> <text in the output>
     return 0
 }
 removed() { # the run directory was pushed and removed again
-    grep -q 'shell mkdir -p /data/local/tmp/rivqen-' "$log" &&
+    grep -q 'shell mkdir /data/local/tmp/rivqen-' "$log" &&
         grep -q 'shell rm -rf /data/local/tmp/rivqen-' "$log"
 }
 report() { # the one report.json of this run
@@ -207,12 +251,12 @@ FAKE_DEVICES="emulator-5600 R5CT12345" run two_devices_need_a_serial -- check
 expect 1 "several devices" && ok
 
 FAKE_DEVICES="emulator-5600 R5CT12345" run serial_option_selects_a_device -- --serial R5CT12345 check
-if expect 0 "device R5CT12345"; then
+if expect 0 "device R5CT…2345"; then
     grep -q -- '-s R5CT12345 shell getprop' "$log" && ok || bad "no call with -s R5CT12345"
 fi
 
 FAKE_DEVICES="emulator-5600 R5CT12345" run serial_environment_selects_a_device RQ_ANDROID_SERIAL=emulator-5600 -- check
-expect 0 "device emulator-5600" && ok
+expect 0 "device emul…5600" && ok
 
 FAKE_DEVICES="emulator-5554 emulator-5600" run emulator_5554_is_refused -- --serial emulator-5554 all
 if expect 1 "emulator-5554 is never used"; then
@@ -287,7 +331,7 @@ if expect 1 "smoke fail (1 passed, 1 failed)"; then
 fi
 
 run lost_connection_fails_clearly FAKE_LOST=smoke -- all
-if expect 1 "the connection to emulator-5600 was lost"; then
+if expect 1 "the connection to emul…5600 was lost"; then
     r=$(report)
     if [ -z "$r" ] || [ "$(field "$r" 'r["connection_lost"], r["result"]')" != "(True, 'fail')" ]; then
         bad "no report with connection_lost true"
@@ -299,6 +343,100 @@ if expect 1 "the connection to emulator-5600 was lost"; then
             *) bad "no message about the run directory left on the device" ;;
         esac
     fi
+fi
+
+# --- review of the human (2026-12-20) ---------------------------------------------
+pushed_any() { grep -q ' push ' "$log"; }
+
+# 1. Each kit file has the SHA-256 of kit.json; else the run stops before the push.
+k=$(variant changed)
+echo changed >"$k/smoke.dex"
+run changed_kit_file_stops_before_the_push -- --kit "$k" all
+if expect 1 "the SHA-256 of kit file smoke.dex differs from kit.json"; then
+    if pushed_any || grep -q 'shell mkdir' "$log"; then bad "the run reached the device"; else ok; fi
+fi
+
+k=$(variant extra)
+echo extra >"$k/lib/arm64-v8a/libextra.so"
+run file_not_in_kit_json_is_not_pushed -- --kit "$k" all
+if expect 1 "kit file lib/arm64-v8a/libextra.so is not listed in kit.json"; then
+    pushed_any && bad "the run pushed files" || ok
+fi
+
+k=$(variant missing)
+rm "$k/bench.dex"
+run missing_kit_file_stops_before_the_push -- --kit "$k" all
+if expect 1 "kit file bench.dex is missing"; then
+    pushed_any && bad "the run pushed files" || ok
+fi
+
+# 2. Only names of [A-Za-z0-9._-]+ reach a device command; checked before any adb call.
+k=$(variant badname)
+printf 'ffi-legacy-lib\nx;reboot\n' >"$k/tests/arm64-v8a/list.txt"
+kit_json "$k"
+run unsafe_test_name_is_refused_before_adb -- --kit "$k" test
+if expect 1 "refused test binary name 'x;reboot'"; then
+    [ -s "$log" ] && bad "adb was called: $(cat "$log")" || ok
+fi
+
+k=$(variant badpath)
+echo x >"$k/lib/arm64-v8a/lib\$(id).so"
+kit_json "$k"
+run unsafe_kit_path_is_refused_before_adb -- --kit "$k" all
+if expect 1 "refused kit path"; then
+    [ -s "$log" ] && bad "adb was called: $(cat "$log")" || ok
+fi
+
+# 3. API level and ABI before the push: smoke needs API 28; mode test may go on.
+run api_27_stops_all_before_the_push FAKE_SDK=27 -- all
+if expect 1 "the device has API 27 and the smoke test needs API 28 or later"; then
+    if pushed_any || grep -q '/tests/' "$log"; then bad "the run reached the push or the tests"; else ok; fi
+fi
+
+run api_27_still_runs_the_tests FAKE_SDK=27 -- test
+expect 0 "PASS tests 3/3 binaries" && ok
+
+# 4. mkdir without -p: an existing run directory stops the run and stays.
+run existing_run_directory_stops_and_stays FAKE_DIR_EXISTS=1 -- all
+if expect 1 "or it exists"; then
+    if pushed_any; then
+        bad "the run pushed files"
+    elif grep -q 'rm -rf' "$log"; then
+        bad "the existing directory was removed"
+    elif grep -q 'mkdir -p' "$log"; then
+        bad "mkdir -p was used"
+    else
+        ok
+    fi
+fi
+
+# 5. The serial is masked in the terminal and is not in the report.
+FAKE_DEVICES=R5CT1234567 run serial_is_masked RQ_BENCH_QUICK=1 -- all
+if expect 0 "device R5CT…4567"; then
+    r=$(report)
+    case "$out" in
+        *R5CT1234567*) bad "the full serial is in the output" ;;
+        *)
+            if grep -q R5CT1234567 "$(dirname "$r")"/*.json "$(dirname "$r")"/*.log 2>/dev/null; then
+                bad "the full serial is in the report"
+            else
+                ok
+            fi
+            ;;
+    esac
+fi
+
+# 6. Auto-selection names the model and the masked serial before the push.
+run auto_selection_is_shown_before_the_push -- test
+if expect 0 "selected Fake Phone 9 (emul…5600): the only online device; give --serial to select a device"; then
+    sel=$(printf '%s\n' "$out" | grep -n 'selected Fake Phone 9' | cut -d : -f 1)
+    push=$(printf '%s\n' "$out" | grep -n 'push the kit' | cut -d : -f 1)
+    [ -n "$push" ] && [ "$sel" -lt "$push" ] && ok || bad "the selection line is not before the push"
+fi
+
+FAKE_DEVICES="emulator-5600 R5CT12345" run explicit_serial_has_no_auto_line -- --serial R5CT12345 check
+if expect 0 "device R5CT…2345"; then
+    case "$out" in *"the only online device"*) bad "an explicit serial was shown as auto-selected" ;; *) ok ;; esac
 fi
 
 # A signal during the push: the script stops and removes the run directory.

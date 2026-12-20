@@ -73,23 +73,79 @@ done
 kit=$(cd "$kit" && pwd)
 # shellcheck disable=SC2086 # RQ_ADB is a command with arguments
 command -v ${ADB%% *} >/dev/null 2>&1 || fail "missing tool: ${ADB%% *} (set RQ_ADB)"
+if command -v sha256sum >/dev/null 2>&1; then
+    sha256() { sha256sum "$1" | cut -d ' ' -f 1; }
+elif command -v shasum >/dev/null 2>&1; then
+    sha256() { shasum -a 256 "$1" | cut -d ' ' -f 1; }
+else
+    fail "missing tool: sha256sum (Linux) or shasum (macOS)"
+fi
+
+# --- names in device commands (before any adb call) ------------------------------
+# Every name that goes into a command on the device matches [A-Za-z0-9._-]+.
+safe_name() {
+    case "$1" in
+        "" | *[!A-Za-z0-9._-]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+for top in lib tests; do
+    [ -d "$kit/$top" ] || fail "the kit has no $top/ directory"
+    for abi_dir in "$kit/$top"/*; do
+        [ -d "$abi_dir" ] || fail "the kit has a file where an ABI directory must be: $abi_dir"
+        safe_name "$(basename "$abi_dir")" || fail "refused kit path: $abi_dir (names must match [A-Za-z0-9._-]+)"
+        for f in "$abi_dir"/* "$abi_dir"/.[!.]*; do
+            [ -e "$f" ] || continue
+            [ -f "$f" ] && [ ! -L "$f" ] || fail "refused kit path: $f (only plain files)"
+            safe_name "$(basename "$f")" || fail "refused kit path: $f (names must match [A-Za-z0-9._-]+)"
+        done
+    done
+done
+for list in "$kit"/tests/*/list.txt; do
+    [ -f "$list" ] || continue
+    while IFS= read -r name; do
+        [ -n "$name" ] || continue
+        safe_name "$name" || fail "refused test binary name '$name' in $list (names must match [A-Za-z0-9._-]+)"
+        [ -f "$(dirname "$list")/$name" ] || fail "$list names $name, which is not in the kit"
+    done <"$list"
+done
+page_sha=$(cat "$kit/page.sha256" 2>/dev/null)
+case "$page_sha" in
+    *[!0-9a-f]*) fail "page.sha256 of the kit is not a SHA-256" ;;
+esac
+[ "${#page_sha}" = 64 ] || fail "page.sha256 of the kit is not a SHA-256"
+
+# A serial in the terminal: the first and the last 4 characters only. Error
+# lines that tell which --serial to give show the full serial.
+mask() {
+    if [ "${#1}" -le 8 ]; then
+        printf '%s…\n' "$(printf '%s' "$1" | cut -c 1-2)"
+    else
+        printf '%s…%s\n' "$(printf '%s' "$1" | cut -c 1-4)" "${1#"${1%????}"}"
+    fi
+}
 
 # --- device selection ----------------------------------------------------------
 # shellcheck disable=SC2086
 devices=$($ADB devices </dev/null 2>&1) || fail "adb devices failed: $devices"
 online=$(printf '%s\n' "$devices" | awk 'NR > 1 && $2 == "device" { print $1 }')
+chosen=explicit
 if [ -z "$serial" ]; then
     count=$(printf '%s' "$online" | grep -c . || true)
     case "$count" in
         0) fail "no device: connect a phone on USB or start emulator-5600, then run again" ;;
-        1) serial=$online ;;
+        1)
+            serial=$online
+            chosen=auto
+            ;;
         *) fail "several devices ($(echo $online)): give --serial or RQ_ANDROID_SERIAL" ;;
     esac
 fi
 case "$serial" in
     emulator-5554) fail "emulator-5554 is never used (DL-275): give another device" ;;
 esac
-printf '%s\n' "$online" | grep -qx -- "$serial" || fail "the device $serial is not online (adb devices)"
+printf '%s\n' "$online" | grep -qx -- "$serial" || fail "the device $serial is not online (adb devices); give --serial with a serial that adb devices shows"
+shown=$(mask "$serial")
 
 # Every adb call reads /dev/null: `adb shell` forwards its standard input to
 # the device and would otherwise take the rest of a list that a loop reads.
@@ -118,18 +174,60 @@ model=$(prop ro.product.model)
 release=$(prop ro.build.version.release)
 sdk_level=$(prop ro.build.version.sdk)
 abilist=$(prop ro.product.cpu.abilist)
-[ -n "$model" ] && [ -n "$sdk_level" ] || fail "cannot read the device properties of $serial (connection lost?)"
+[ -n "$model" ] && [ -n "$sdk_level" ] || fail "cannot read the device properties of $shown (connection lost?)"
+case "$sdk_level" in
+    *[!0-9]*) fail "the device gives a bad API level '$sdk_level'" ;;
+esac
 [ -n "$abilist" ] || abilist=$(prop ro.product.cpu.abi)
 kit_abi=""
 for abi in $(echo "$abilist" | tr ',' ' '); do
+    # An ABI name of the device goes into device commands: only safe names.
+    safe_name "$abi" || continue
     if [ -d "$kit/lib/$abi" ] && [ -d "$kit/tests/$abi" ]; then
         kit_abi=$abi
         break
     fi
 done
-say "device $serial: $model, Android $release (API $sdk_level), ABIs $abilist"
+say "device $shown: $model, Android $release (API $sdk_level), ABIs $abilist"
+if [ "$chosen" = auto ]; then
+    say "selected $model ($shown): the only online device; give --serial to select a device"
+fi
 [ -n "$kit_abi" ] || fail "the kit has no ABI of the device ($abilist); kit ABIs: $(ls "$kit/lib" | tr '\n' ' ')"
 say "kit $kit, ABI $kit_abi"
+# The smoke test needs API 28 (Reference.reachabilityFence): stop before the push.
+if [ "$sdk_level" -lt 28 ] && { [ "$mode" = all ] || [ "$mode" = smoke ]; }; then
+    fail "the device has API $sdk_level and the smoke test needs API 28 or later: run 'test' only, or use another device"
+fi
+
+# --- the files to push: each one listed in kit.json with its SHA-256 -------------
+# kit.json has one line per file: {"path": "<path>", "size": <n>, "sha256": "<hex>"}
+sed -n 's/^ *{"path": "\([^"]*\)", "size": [0-9]*, "sha256": "\([0-9a-f]*\)"}.*/\2 \1/p' \
+    "$kit/kit.json" >"${TMPDIR:-/tmp}/rq-kit-sums.$$" || fail "cannot read $kit/kit.json"
+sums=$(cat "${TMPDIR:-/tmp}/rq-kit-sums.$$")
+rm -f "${TMPDIR:-/tmp}/rq-kit-sums.$$"
+[ -n "$sums" ] || fail "kit.json lists no file"
+push_lib=$(cd "$kit" && ls "lib/$kit_abi")
+push_tests=""
+if [ "$mode" = all ] || [ "$mode" = test ]; then
+    push_tests=$(cd "$kit" && ls "tests/$kit_abi")
+fi
+verify() { # verify <path in the kit>: stop unless kit.json lists it with this SHA-256
+    want=$(printf '%s\n' "$sums" | awk -v p="$1" '$2 == p { print $1 }')
+    [ -n "$want" ] || fail "kit file $1 is not listed in kit.json; the run stops before the push"
+    [ -f "$kit/$1" ] || fail "kit file $1 is missing; the run stops before the push"
+    [ "$(sha256 "$kit/$1")" = "$want" ] || fail "the SHA-256 of kit file $1 differs from kit.json; the run stops before the push"
+}
+for f in $push_lib; do verify "lib/$kit_abi/$f"; done
+for f in $push_tests; do verify "tests/$kit_abi/$f"; done
+for f in smoke.dex bench.dex page.html page.sha256; do verify "$f"; done
+# Every file that kit.json lists for this push is present.
+for p in $(printf '%s\n' "$sums" | awk '{ print $2 }'); do
+    case "$p" in
+        "lib/$kit_abi/"* | smoke.dex | bench.dex | page.html | page.sha256) [ -f "$kit/$p" ] || fail "kit file $p is missing; the run stops before the push" ;;
+        "tests/$kit_abi/"*) [ -z "$push_tests" ] || [ -f "$kit/$p" ] || fail "kit file $p is missing; the run stops before the push" ;;
+    esac
+done
+say "kit files match kit.json (SHA-256)"
 if [ "$mode" = check ]; then
     say "check passed (nothing pushed)"
     exit 0
@@ -144,17 +242,35 @@ report=${RQ_REPORT_ROOT:-$repo/out}/ffi-android-report-$safe_model-$(date +%Y%m%
 mkdir -p "$report/tests" "$report/bench" || fail "cannot make $report"
 started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
+# The only directory that this script removes: /data/local/tmp/rivqen-<digits>-<digits>.
+run_dir_ok() {
+    case "$1" in
+        /data/local/tmp/rivqen-*) ;;
+        *) return 1 ;;
+    esac
+    id=${1#/data/local/tmp/rivqen-}
+    case "$id" in
+        "" | -* | *- | *[!0-9-]*) return 1 ;;
+    esac
+    return 0
+}
+# Invariant: run_id is two numbers joined by '-', so the check passes; it
+# guards rm -rf against a later change of the name.
+run_dir_ok "$dir" || fail "refused run directory $dir"
+
 stopped=""
-pushed=0
+made=0
 cleanup() {
     [ -z "$stopped" ] || echo "ffi-android device: $stopped; the run stops" >&2
     stopped=""
-    if [ "$pushed" = 1 ]; then
-        pushed=0
-        if adb_s shell "rm -rf $dir" >/dev/null 2>&1; then
+    if [ "$made" = 1 ]; then
+        made=0
+        if ! run_dir_ok "$dir"; then
+            echo "ffi-android device: refused to remove $dir (not /data/local/tmp/rivqen-<id>)" >&2
+        elif adb_s shell "rm -rf $dir" >/dev/null 2>&1; then
             say "removed $dir"
         else
-            echo "ffi-android device: could not remove $dir on $serial; remove it: adb -s $serial shell rm -rf $dir" >&2
+            echo "ffi-android device: could not remove $dir on $shown; remove it with adb shell rm -rf $dir" >&2
         fi
     fi
 }
@@ -170,15 +286,28 @@ need_online() {
     [ "$lost" = 1 ] || return 0
     result=fail
     write_report
-    fail "the connection to $serial was lost; report so far: $report"
+    fail "the connection to $shown was lost; report so far: $report"
 }
 
-say "push the kit to $dir"
-pushed=1
-adb_s shell "mkdir -p $dir/tmp $dir/work" >/dev/null 2>&1 || fail "cannot make $dir on $serial"
-adb_s push "$kit/lib/$kit_abi" "$dir/lib" >"$report/push.log" 2>&1 || fail "adb push of lib failed (see $report/push.log)"
-if [ "$mode" = all ] || [ "$mode" = test ]; then
-    adb_s push "$kit/tests/$kit_abi" "$dir/tests" >>"$report/push.log" 2>&1 || fail "adb push of tests failed"
+say "push the kit to $dir on $model ($shown)"
+# mkdir without -p: an existing directory stops the run, and is not removed.
+run_device "$report/mkdir.log" "mkdir $dir"
+code=$?
+[ "$lost" = 0 ] || fail "the connection to $shown was lost before the push"
+[ "$code" = 0 ] || fail "cannot make $dir on $shown, or it exists (see $report/mkdir.log)"
+made=1
+mkdirs="$dir/tmp $dir/work $dir/lib"
+[ -z "$push_tests" ] || mkdirs="$mkdirs $dir/tests"
+run_device "$report/mkdir.log" "mkdir $mkdirs" || fail "cannot make the directories in $dir"
+# Only the verified files, one list per directory (adb push of the files, not of a directory).
+# shellcheck disable=SC2046
+adb_s push $(for f in $push_lib; do printf '%s ' "$kit/lib/$kit_abi/$f"; done) "$dir/lib/" >"$report/push.log" 2>&1 ||
+    fail "adb push of lib failed (see $report/push.log)"
+if [ -n "$push_tests" ]; then
+    # shellcheck disable=SC2046
+    adb_s push $(for f in $push_tests; do printf '%s ' "$kit/tests/$kit_abi/$f"; done) "$dir/tests/" >>"$report/push.log" 2>&1 ||
+        fail "adb push of tests failed"
+    run_device "$report/mkdir.log" "chmod 755 $dir/tests/*" || fail "cannot make the test binaries executable"
 fi
 adb_s push "$kit/smoke.dex" "$kit/bench.dex" "$kit/page.html" "$dir/" >>"$report/push.log" 2>&1 ||
     fail "adb push of the dex files failed"
@@ -288,8 +417,7 @@ if [ "$mode" = all ] || [ "$mode" = smoke ]; then
         result=fail
     else
         say "smoke test (app_process, smoke.dex)"
-        sha=$(cat "$kit/page.sha256")
-        run_device "$report/smoke.log" "cd $dir && mkdir -p $dir/smoke && CLASSPATH=$dir/smoke.dex app_process -Djava.library.path=$dir/lib -Djna.boot.library.path=$dir/lib -Djna.library.path=$dir/lib -Djna.nounpack=true -Djava.io.tmpdir=$dir/tmp /system/bin SmokeKt --lib $dir/lib/librivqen_ffi.so --work $dir/smoke --page $dir/page.html --sha256 $sha"
+        run_device "$report/smoke.log" "cd $dir && mkdir -p $dir/smoke && CLASSPATH=$dir/smoke.dex app_process -Djava.library.path=$dir/lib -Djna.boot.library.path=$dir/lib -Djna.library.path=$dir/lib -Djna.nounpack=true -Djava.io.tmpdir=$dir/tmp /system/bin SmokeKt --lib $dir/lib/librivqen_ffi.so --work $dir/smoke --page $dir/page.html --sha256 $page_sha"
         code=$?
         need_online
         grep '^{"check":' "$report/smoke.log" | tr -d '\r' >"$report/smoke.jsonl"

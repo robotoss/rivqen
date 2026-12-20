@@ -1,0 +1,583 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: The Rivqen Authors
+#
+# Tests of tools/ffi-ios/run.sh, tools/ffi-mobile/mac.sh and
+# lib/check-archive.sh without a Mac (WP-09 S3 T-07). Fake uname, xcrun,
+# xcodebuild, xcode-select, rustup, cargo, codesign, plutil and adb go first on
+# PATH; fake sim.sh, ffi-bench, ffi-host, ffi-bindgen, Android build and
+# device.sh go into the test seams (RQ_IOS_*, RQ_MOBILE_*). Each fake writes
+# its calls to one log, so a case can check what ran.
+#
+# Usage: sh tools/ffi-ios/lib/test.sh
+# Needs: a POSIX shell, awk, sed, grep and python3 (the JSON check).
+# Exit code: 0 when every case passes, 1 otherwise.
+set -u
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/../../.." && pwd)
+work=$(mktemp -d "${TMPDIR:-/tmp}/rq-ffi-ios-test.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+failed=0
+passed=0
+bin=$work/bin
+mkdir -p "$bin"
+
+fake() { # fake <name>: the script on stdin becomes $bin/<name>
+    cat >"$bin/$1"
+    chmod +x "$bin/$1"
+}
+
+# --- fakes -------------------------------------------------------------------------
+fake uname <<'EOF'
+#!/bin/sh
+case "${1:-}" in
+    -s) echo "${FAKE_UNAME_S:-Darwin}" ;;
+    -m) echo "${FAKE_UNAME_M:-arm64}" ;;
+    *) echo "${FAKE_UNAME_S:-Darwin}" ;;
+esac
+EOF
+fake sw_vers <<'EOF'
+#!/bin/sh
+echo 26.2
+EOF
+fake xcode-select <<'EOF'
+#!/bin/sh
+echo "xcode-select $*" >>"$FAKE_STATE/calls"
+echo /Applications/Xcode.app/Contents/Developer
+EOF
+fake xcodebuild <<'EOF'
+#!/bin/sh
+echo "xcodebuild $*" >>"$FAKE_STATE/calls"
+case "$1" in
+    -version) printf 'Xcode 27.0\nBuild version 27A100\n' ;;
+    -create-xcframework)
+        out=""
+        while [ $# -gt 0 ]; do
+            [ "$1" != -output ] || out=$2
+            shift
+        done
+        for slice in ios-arm64 ios-arm64-simulator; do
+            mkdir -p "$out/$slice/Headers"
+            echo "archive $slice" >"$out/$slice/librivqen_ffi.a"
+            echo "module rivqen_ffiFFI {}" >"$out/$slice/Headers/module.modulemap"
+        done
+        echo plist >"$out/Info.plist"
+        ;;
+    *) exit 1 ;;
+esac
+EOF
+fake xcrun <<'EOF'
+#!/bin/sh
+echo "xcrun $*" >>"$FAKE_STATE/calls"
+if [ "$1" = --sdk ]; then
+    sdk=$2
+    shift 2
+    case "$1" in
+        --show-sdk-path) echo "/fake/$sdk.sdk"; exit 0 ;;
+        --show-sdk-version) echo 27.0; exit 0 ;;
+    esac
+fi
+case "$1" in
+    swiftc)
+        [ "${2:-}" != --version ] || { echo "Swift version 6.4 (fake)"; exit 0; }
+        [ "${FAKE_SWIFTC:-pass}" = pass ] || { echo "error: fake swiftc failure" >&2; exit 1; }
+        out=""
+        lib=no
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                -o) out=$2 ;;
+                *.a) lib=yes ;;
+            esac
+            shift
+        done
+        if [ "$lib" = yes ]; then head -c 5000 /dev/zero >"$out"; else head -c 1000 /dev/zero >"$out"; fi
+        ;;
+    nm) cat "$FAKE_NM" ;;
+    strip) cp "$5" "$4" ;;
+    size) printf '__TEXT\t__DATA\t__OBJC\tothers\tdec\thex\n4096\t512\t0\t0\t4608\t1200\n' ;;
+    lipo) shift 2; cp "$1" "$4" ;;
+    simctl)
+        shift
+        case "$1" in
+            list) printf -- '-- iOS 27.0 --\niOS 27.0 (24A434) - com.apple.CoreSimulator.SimRuntime.iOS-27-0\niOS 18.5 (22F77) - com.apple.CoreSimulator.SimRuntime.iOS-18-5\n' ;;
+            install) ;;
+            get_app_container) echo "$FAKE_STATE/container" ;;
+            terminate) ;;
+            launch)
+                docs=$FAKE_STATE/container/Documents
+                case "${FAKE_SMOKE:-pass}" in
+                    pass)
+                        printf '%s\n' '{"check":"abi_version","ok":true,"detail":"0x80000001"}' \
+                            '{"check":"engine_release_during_read_gives_closed","ok":true,"detail":"closed"}' \
+                            '{"check":"summary","ok":true,"passed":2,"failed":0}' >"$docs/smoke.jsonl"
+                        echo ok >"$docs/status.txt"
+                        ;;
+                    fail)
+                        printf '%s\n' '{"check":"abi_version","ok":false,"detail":"0x00000001"}' \
+                            '{"check":"summary","ok":false,"passed":0,"failed":1}' >"$docs/smoke.jsonl"
+                        echo "FAIL: 1 checks failed" >"$docs/status.txt"
+                        ;;
+                    hang)
+                        echo $$ >"$FAKE_STATE/hang.pid"
+                        exec sleep "${FAKE_HANG:-30}"
+                        ;;
+                esac
+                ;;
+            *) exit 1 ;;
+        esac
+        ;;
+    *) exit 1 ;;
+esac
+EOF
+fake rustup <<'EOF'
+#!/bin/sh
+echo "rustup $*" >>"$FAKE_STATE/calls"
+case "$1 $2" in
+    "target list") printf '%s\n' ${FAKE_TARGETS-aarch64-apple-ios aarch64-apple-ios-sim aarch64-linux-android x86_64-linux-android} ;;
+    "target add") ;;
+    *) exit 1 ;;
+esac
+EOF
+fake rustc <<'EOF'
+#!/bin/sh
+echo "rustc 1.99.1 (fake)"
+EOF
+fake cargo <<'EOF'
+#!/bin/sh
+echo "cargo $* IPHONEOS_DEPLOYMENT_TARGET=${IPHONEOS_DEPLOYMENT_TARGET:-}" >>"$FAKE_STATE/calls"
+case "$1" in
+    fetch | build) ;;
+    rustc)
+        t=""
+        while [ $# -gt 0 ]; do
+            [ "$1" != --target ] || t=$2
+            shift
+        done
+        mkdir -p "$CARGO_TARGET_DIR/$t/release"
+        echo "archive $t" >"$CARGO_TARGET_DIR/$t/release/librivqen_ffi.a"
+        echo "note: native-static-libs: -lSystem -lc -lm" >&2
+        ;;
+    *) exit 1 ;;
+esac
+EOF
+fake codesign <<'EOF'
+#!/bin/sh
+echo "codesign $*" >>"$FAKE_STATE/calls"
+EOF
+fake plutil <<'EOF'
+#!/bin/sh
+echo "plutil $*" >>"$FAKE_STATE/calls"
+EOF
+command -v shasum >/dev/null 2>&1 || fake shasum <<'EOF'
+#!/bin/sh
+shift 2
+sha256sum "$@"
+EOF
+fake fake-bindgen <<'EOF'
+#!/bin/sh
+echo "bindgen $*" >>"$FAKE_STATE/calls"
+out=""
+while [ $# -gt 0 ]; do
+    [ "$1" != --out ] || out=$2
+    shift
+done
+mkdir -p "$out/swift"
+echo "// bindings" >"$out/swift/rivqen_ffi.swift"
+echo "/* header */" >"$out/swift/rivqen_ffiFFI.h"
+EOF
+# sim.sh: devices in $FAKE_STATE/devices ("udid name state"); the name of a
+# command is rivqen-p2-$LAB_SIM_TAG-<os>, as in the real script.
+fake fake-sim <<'EOF'
+#!/bin/sh
+echo "sim LAB_SIM_TAG=${LAB_SIM_TAG:-} $*" >>"$FAKE_STATE/calls"
+devices=$FAKE_STATE/devices
+touch "$devices"
+name=rivqen-p2-${LAB_SIM_TAG:-}-${2:-}
+case "$1" in
+    list) awk -v p="rivqen-p2-${LAB_SIM_TAG:-}-" 'index($2, p) == 1' "$devices" ;;
+    create)
+        [ "${FAKE_SIM_CREATE:-pass}" = pass ] || exit 1
+        echo "UDID-$2 $name Shutdown" >>"$devices"
+        ;;
+    boot) sed -i.bak "s/ $name Shutdown\$/ $name Booted/" "$devices" ;;
+    delete) awk -v n="$name" '$2 != n' "$devices" >"$devices.new" && mv "$devices.new" "$devices" ;;
+    *) exit 1 ;;
+esac
+EOF
+fake fake-bench <<'EOF'
+#!/bin/sh
+echo "bench LAB_SIM_TAG=${LAB_SIM_TAG:-} warmup=${RQ_FFI_WARMUP:-} docs=${RQ_FFI_DOCS:-} $*" >>"$FAKE_STATE/calls"
+mkdir -p "$FAKE_STATE/bench"
+echo '{"target": "ios-sim-27.0"}' >"$FAKE_STATE/bench/ios-sim-$2.json"
+echo "== done: $FAKE_STATE/bench"
+EOF
+fake fake-host <<'EOF'
+#!/bin/sh
+echo "host FFI_HOST_ONLY=${FFI_HOST_ONLY:-}" >>"$FAKE_STATE/calls"
+for c in marker_scan_finds_a_planted_marker marker_scan_records_and_enums marker_scan_engine_output redacted_text_is_exact dump_shows_the_fields; do
+    [ "$c" = "${FAKE_HOST_MISSING:-}" ] || echo "PASS swift default $c"
+done
+echo "ffi-host: all cases passed."
+EOF
+fake fake-android-build <<'EOF'
+#!/bin/sh
+echo "android ANDROID_NDK_HOME=${ANDROID_NDK_HOME:-} RQ_ANDROID_CLANG_DIR=${RQ_ANDROID_CLANG_DIR:-}" >>"$FAKE_STATE/calls"
+mkdir -p "$RQ_ANDROID_BUILD_DIR"
+echo '{"schema": "rivqen-ffi-android-sizes/1", "builds": []}' >"$RQ_ANDROID_BUILD_DIR/sizes.json"
+EOF
+fake adb <<'EOF'
+#!/bin/sh
+echo "adb $*" >>"$FAKE_STATE/calls"
+echo "List of devices attached"
+for d in ${FAKE_ADB_DEVICES:-}; do printf '%s\tdevice\n' "$d"; done
+EOF
+fake fake-device <<'EOF'
+#!/bin/sh
+echo "device RQ_ADB=${RQ_ADB:-} RQ_BENCH_QUICK=${RQ_BENCH_QUICK:-}" >>"$FAKE_STATE/calls"
+echo "ffi-android device: ${FAKE_DEVICE:-PASS} tests 2/2 binaries"
+echo "ffi-android device: report: $RQ_REPORT_ROOT/ffi-android-report-fake"
+[ "${FAKE_DEVICE:-PASS}" = PASS ]
+EOF
+fake fake-ios <<'EOF'
+#!/bin/sh
+echo "ios RQ_BENCH_QUICK=${RQ_BENCH_QUICK:-}" >>"$FAKE_STATE/calls"
+r=$RQ_REPORT_ROOT/ffi-ios-report-fake
+mkdir -p "$r"
+printf 'toolchain    pass     ok\nios-smoke    %s     smoke\nresult %s\n' "${FAKE_IOS:-pass}" "${FAKE_IOS:-pass}" >"$r/summary.txt"
+echo "ffi-ios: report: $r"
+[ "${FAKE_IOS:-pass}" = pass ]
+EOF
+
+# A symbol list of a good archive (nm -gU form) and the real header.
+header=$repo/crates/rivqen-ffi/include/rivqen_stream.h
+{
+    echo "librivqen_ffi.a(rivqen_ffi.o):"
+    sed -n 's/^[A-Za-z_].*[ *]\(rq_[A-Za-z0-9_]*\)(.*);$/0000000000001000 T _\1/p' "$header"
+    echo "0000000000003000 T _ffi_rivqen_ffi_uniffi_contract_version"
+    echo "0000000000003100 T _uniffi_rivqen_ffi_fn_func_ffi_abi_version"
+    echo "0000000000004000 T _sqlite3_open"
+    echo ""
+} >"$work/nm-good.txt"
+
+# --- runner ------------------------------------------------------------------------
+# setup: a fresh state for one case (devices, container, calls, LAB_HOME, SDK).
+setup() {
+    st=$work/case
+    rm -rf "$st"
+    mkdir -p "$st/container/Documents" "$st/vol/lab" "$st/out" "$st/sdk/ndk/30.0.16138531"
+    echo "Pkg.Revision = 30.0.16138531" >"$st/sdk/ndk/30.0.16138531/source.properties"
+    : >"$st/calls"
+    # A simulator of another lane and of the user: never touched.
+    printf 'UDID-OTHER rivqen-p2-ffi-27.0 Booted\nUDID-USER iPhone-of-the-user Booted\n' >"$st/devices"
+}
+# ios [args...]: run.sh with every fake; output in $st/out.txt and $st/err.txt.
+ios() {
+    env PATH="$bin:$PATH" FAKE_STATE="$st" FAKE_NM="${FAKE_NM:-$work/nm-good.txt}" \
+        LAB_HOME="$st/vol/lab" ANDROID_HOME="$st/sdk" RQ_REPORT_ROOT="$st/out" RQ_IOS_BUILD_DIR="$st/build" \
+        RQ_IOS_SIM="$bin/fake-sim" RQ_IOS_BENCH="$bin/fake-bench" RQ_IOS_HOST="$bin/fake-host" \
+        RQ_IOS_BINDGEN="$bin/fake-bindgen" RQ_IOS_ANDROID_BUILD="$bin/fake-android-build" \
+        sh "$repo/tools/ffi-ios/run.sh" "$@" >"$st/out.txt" 2>"$st/err.txt"
+}
+mac() {
+    env PATH="$bin:$PATH" FAKE_STATE="$st" RQ_REPORT_ROOT="$st/out" \
+        RQ_MOBILE_DEVICE="$bin/fake-device" RQ_MOBILE_IOS="$bin/fake-ios" \
+        sh "$repo/tools/ffi-mobile/mac.sh" "$@" >"$st/out.txt" 2>"$st/err.txt"
+}
+ok() {
+    echo "PASS $1"
+    passed=$((passed + 1))
+}
+bad() {
+    echo "FAIL $1: $2"
+    sed 's/^/     /' "$st/err.txt" 2>/dev/null | tail -n 5
+    failed=$((failed + 1))
+}
+# expect_exit <case> <want> <command...>
+expect_exit() {
+    name=$1 want=$2
+    shift 2
+    "$@"
+    got=$?
+    if [ "$got" = "$want" ]; then return 0; fi
+    bad "$name" "exit $got, want $want"
+    return 1
+}
+report_dir() {
+    ls -d "$st"/out/ffi-ios-report-* 2>/dev/null | head -n 1
+}
+# step_status <step>: the status column of summary.txt.
+step_status() {
+    awk -v s="$1" '$1 == s { print $2 }' "$(report_dir)/summary.txt"
+}
+json_ok() {
+    python3 -c 'import json, sys; json.load(open(sys.argv[1]))' "$1" 2>>"$st/err.txt"
+}
+has_call() {
+    grep -q -- "$1" "$st/calls"
+}
+
+# --- check-archive -----------------------------------------------------------------
+setup
+archive() { sh "$here/check-archive.sh" "$1" "$header" >"$st/out.txt" 2>"$st/err.txt"; }
+if expect_exit archive_good_list 0 archive "$work/nm-good.txt"; then
+    if grep -q '^archive ok: 4 C ABI, 2 UniFFI functions, no Java_ symbol$' "$st/out.txt"; then ok archive_good_list
+    else bad archive_good_list "$(cat "$st/out.txt")"; fi
+fi
+grep -v '_rq_stream_close$' "$work/nm-good.txt" >"$work/nm-no-close.txt"
+expect_exit archive_missing_c_function 1 archive "$work/nm-no-close.txt" &&
+    { grep -q 'missing C ABI function: rq_stream_close' "$st/err.txt" && ok archive_missing_c_function ||
+        bad archive_missing_c_function "no message"; }
+{ cat "$work/nm-good.txt"; echo "0000000000005000 T _Java_dev_rivqen_NativeStream_read"; } >"$work/nm-java.txt"
+expect_exit archive_java_symbol_fails 1 archive "$work/nm-java.txt" &&
+    { grep -q 'Java_ symbol in an iOS build' "$st/err.txt" && ok archive_java_symbol_fails || bad archive_java_symbol_fails "no message"; }
+sed 's/ T _rq_stream_read$/ U _rq_stream_read/' "$work/nm-good.txt" >"$work/nm-undef.txt"
+expect_exit archive_c_function_not_text_fails 1 archive "$work/nm-undef.txt" &&
+    { grep -q 'wrong type U (want T): rq_stream_read' "$st/err.txt" && ok archive_c_function_not_text_fails ||
+        bad archive_c_function_not_text_fails "no message"; }
+grep -v 'uniffi_contract_version' "$work/nm-good.txt" >"$work/nm-no-contract.txt"
+expect_exit archive_missing_contract_fails 1 archive "$work/nm-no-contract.txt" && ok archive_missing_contract_fails
+expect_exit archive_usage_error 2 sh "$here/check-archive.sh" "$work/nm-good.txt" 2>/dev/null && ok archive_usage_error
+
+# --- run.sh: arguments and OS ------------------------------------------------------
+setup
+linux_run() {
+    env FAKE_UNAME_S=Linux PATH="$bin:$PATH" RQ_REPORT_ROOT="$st/out" RQ_IOS_BUILD_DIR="$st/build" \
+        sh "$repo/tools/ffi-ios/run.sh" >"$st/out.txt" 2>"$st/err.txt"
+}
+if expect_exit run_refuses_linux 2 linux_run; then
+    if grep -q 'runs only on macOS (this host is Linux)' "$st/err.txt" && [ -z "$(ls "$st/out")" ]; then
+        ok run_refuses_linux
+    else bad run_refuses_linux "no clear line, or a report was made"; fi
+fi
+for args in "--only foo" "--skip" "--bogus" "--sim-os 27" "--sim-os 27.0;x" "--sim-os"; do
+    setup
+    # shellcheck disable=SC2086
+    expect_exit "run_usage_error ($args)" 2 ios $args && ok "run_usage_error ($args)"
+done
+setup
+expect_exit run_unknown_step_names_it 2 ios --only foo && { grep -q "unknown step 'foo'" "$st/err.txt" &&
+    grep -q 'steps: toolchain xcframework macos-host ios-smoke ios-bench android-r30' "$st/err.txt" &&
+    ok run_unknown_step_names_it || bad run_unknown_step_names_it "no step list"; }
+
+# --- run.sh: every step passes -----------------------------------------------------
+setup
+if expect_exit run_all_steps_pass 0 ios; then
+    r=$(report_dir)
+    want="toolchain:pass xcframework:pass macos-host:pass ios-smoke:pass ios-bench:pass android-r30:pass"
+    got=""
+    for s in toolchain xcframework macos-host ios-smoke ios-bench android-r30; do got="$got $s:$(step_status "$s")"; done
+    if [ "${got# }" = "$want" ] && grep -q '^result pass$' "$r/summary.txt"; then ok run_all_steps_pass
+    else bad run_all_steps_pass "$got"; fi
+    if json_ok "$r/report.json" && python3 - "$r/report.json" <<'EOF'
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r["schema"] == "rivqen-ffi-ios-report/1" and r["result"] == "pass", r
+steps = {s["name"]: s for s in r["steps"]}
+assert list(steps) == ["toolchain", "xcframework", "macos-host", "ios-smoke", "ios-bench", "android-r30"]
+x = steps["xcframework"]["data"]
+assert sorted(s["slice"] for s in x["slices"]) == ["ios-arm64", "ios-arm64-simulator"], x
+s0 = [s for s in x["slices"] if s["slice"] == "ios-arm64-simulator"][0]
+assert s0["target"] == "arm64-apple-ios18.0-simulator" and s0["linked_delta"] == 4000 and s0["app_text"] == 4096, s0
+assert steps["ios-smoke"]["data"]["passed"] == 2 and steps["ios-smoke"]["data"]["failed"] == 0
+assert steps["ios-smoke"]["data"]["device"]["name"] == "rivqen-p2-ffi3-27.0"
+assert steps["ios-bench"]["data"]["target"] == "ios-sim-27.0"
+assert steps["android-r30"]["data"]["sandbox"]["builds"][0]["stripped"] == 3721048
+assert len(steps["macos-host"]["data"]["swift_text_form_cases_passed"]) == 5
+assert r["bench_quick"] is False
+EOF
+    then ok run_report_form; else bad run_report_form "report.json content"; fi
+    # The simulator: created, booted and deleted with the tag ffi3 only.
+    if has_call 'sim LAB_SIM_TAG=ffi3 create 27.0' && has_call 'sim LAB_SIM_TAG=ffi3 delete 27.0' &&
+        [ -z "$(grep '^sim ' "$st/calls" | grep -v '^sim LAB_SIM_TAG=ffi3 \(list\|create 27.0\|boot 27.0\|delete 27.0\)$')" ] &&
+        [ "$(cat "$st/devices")" = "UDID-OTHER rivqen-p2-ffi-27.0 Booted
+UDID-USER iPhone-of-the-user Booted" ]; then ok run_simulator_name_rule_and_cleanup
+    else bad run_simulator_name_rule_and_cleanup "$(grep '^sim ' "$st/calls" | tr '\n' ';')"; fi
+    has_call 'simctl launch --console-pty --terminate-running-process UDID-27.0 dev.rivqen.ffi.smoke' &&
+        has_call 'codesign --force --sign - --timestamp=none' && ok run_smoke_app_ad_hoc_and_launch ||
+        bad run_smoke_app_ad_hoc_and_launch "launch or codesign call"
+    has_call 'cargo rustc --locked --offline --release -p rivqen-ffi --features legacy --crate-type staticlib --target aarch64-apple-ios-sim -- --print native-static-libs IPHONEOS_DEPLOYMENT_TARGET=18.0' &&
+        has_call 'xcrun --sdk iphonesimulator swiftc .*-target arm64-apple-ios18.0-simulator .* -lSystem -lc -lm -Xlinker -dead_strip' &&
+        ! has_call 'target x86_64-apple-ios' && ok run_xcframework_builds_and_links || bad run_xcframework_builds_and_links "cargo or swiftc call"
+    has_call 'bench LAB_SIM_TAG=ffi warmup=200 docs=1000 ios-sim 27.0' && ok run_bench_full_counts ||
+        bad run_bench_full_counts "$(grep '^bench' "$st/calls")"
+    has_call "android ANDROID_NDK_HOME=$st/sdk/ndk/30.0.16138531 RQ_ANDROID_CLANG_DIR=\$" && ok run_android_r30_ndk ||
+        bad run_android_r30_ndk "$(grep '^android' "$st/calls")"
+    ! has_call 'rustup target add' && ok run_no_install_when_targets_present || bad run_no_install_when_targets_present "rustup add ran"
+fi
+
+# --- run.sh: options ---------------------------------------------------------------
+setup
+if expect_exit run_only_one_step 0 ios --only toolchain; then
+    [ "$(step_status toolchain) $(step_status ios-smoke) $(step_status android-r30)" = "pass skipped skipped" ] &&
+        ! has_call '^sim ' && ok run_only_one_step || bad run_only_one_step "$(cat "$(report_dir)/summary.txt")"
+fi
+setup
+if expect_exit run_skip_steps 0 ios --skip ios-bench --skip android-r30; then
+    [ "$(step_status ios-smoke) $(step_status ios-bench) $(step_status android-r30)" = "pass skipped skipped" ] &&
+        ! has_call '^bench' && ok run_skip_steps || bad run_skip_steps "$(cat "$(report_dir)/summary.txt")"
+fi
+setup
+export RQ_BENCH_QUICK=1
+if expect_exit run_bench_quick 0 ios --only ios-bench; then
+    has_call 'bench LAB_SIM_TAG=ffi warmup=5 docs=20 ios-sim 27.0' &&
+        grep -q '"bench_quick": true' "$(report_dir)/report.json" && ok run_bench_quick || bad run_bench_quick "counts"
+fi
+unset RQ_BENCH_QUICK
+setup
+if expect_exit run_sim_os_option 0 ios --only ios-bench --sim-os 18.5; then
+    has_call 'ios-sim 18.5' && ok run_sim_os_option || bad run_sim_os_option "os not passed"
+fi
+
+# --- run.sh: failures and cleanup --------------------------------------------------
+setup
+export FAKE_SMOKE=fail
+if expect_exit run_smoke_failure_cleans_up 1 ios; then
+    [ "$(step_status xcframework) $(step_status ios-smoke) $(step_status ios-bench)" = "pass fail pass" ] &&
+        has_call 'sim LAB_SIM_TAG=ffi3 delete 27.0' && ! grep -q ffi3 "$st/devices" &&
+        [ "$(grep -n 'sim LAB_SIM_TAG=ffi3 delete 27.0' "$st/calls" | head -n 1 | cut -d: -f1)" -lt \
+            "$(grep -n '^bench' "$st/calls" | cut -d: -f1)" ] &&
+        grep -q '^result fail$' "$(report_dir)/summary.txt" && json_ok "$(report_dir)/report.json" &&
+        ok run_smoke_failure_cleans_up || bad run_smoke_failure_cleans_up "$(cat "$(report_dir)/summary.txt")"
+fi
+unset FAKE_SMOKE
+setup
+export FAKE_SMOKE=hang FAKE_HANG=5 RQ_IOS_SMOKE_TIMEOUT=1
+if expect_exit run_smoke_timeout_cleans_up 1 ios --only xcframework --only ios-smoke; then
+    has_call 'simctl terminate UDID-27.0 dev.rivqen.ffi.smoke' && ! grep -q ffi3 "$st/devices" &&
+        [ "$(step_status xcframework)" = pass ] &&
+        grep -q 'no status from the smoke app in 1 s' "$(report_dir)/summary.txt" &&
+        ok run_smoke_timeout_cleans_up || bad run_smoke_timeout_cleans_up "$(cat "$(report_dir)/summary.txt")"
+fi
+[ ! -f "$st/hang.pid" ] || kill "$(cat "$st/hang.pid")" 2>/dev/null || true
+unset FAKE_SMOKE FAKE_HANG RQ_IOS_SMOKE_TIMEOUT
+setup
+export FAKE_SIM_CREATE=fail
+if expect_exit run_create_failure_cleans_up 1 ios --only xcframework --only ios-smoke --only ios-bench; then
+    # The step stops early; the runner deletes the device before the next step.
+    has_call 'sim LAB_SIM_TAG=ffi3 delete 27.0' && ! has_call 'simctl install' &&
+        [ "$(grep -n 'sim LAB_SIM_TAG=ffi3 delete 27.0' "$st/calls" | head -n 1 | cut -d: -f1)" -lt \
+            "$(grep -n '^bench' "$st/calls" | cut -d: -f1)" ] &&
+        ok run_create_failure_cleans_up || bad run_create_failure_cleans_up "no delete"
+fi
+unset FAKE_SIM_CREATE
+setup
+echo "UDID-OLD rivqen-p2-ffi3-27.0 Booted" >>"$st/devices"
+if expect_exit run_old_device_deleted_first 0 ios --only xcframework --only ios-smoke; then
+    first_delete=$(grep -n 'sim LAB_SIM_TAG=ffi3 delete 27.0' "$st/calls" | head -n 1 | cut -d: -f1)
+    create=$(grep -n 'sim LAB_SIM_TAG=ffi3 create 27.0' "$st/calls" | head -n 1 | cut -d: -f1)
+    [ -n "$first_delete" ] && [ -n "$create" ] && [ "$first_delete" -lt "$create" ] && grep -q UDID-OTHER "$st/devices" &&
+        ok run_old_device_deleted_first || bad run_old_device_deleted_first "delete $first_delete, create $create"
+fi
+setup
+if expect_exit run_smoke_needs_xcframework 1 ios --only ios-smoke; then
+    grep -q 'run the step xcframework first' "$(report_dir)/summary.txt" && ! has_call '^sim LAB_SIM_TAG=ffi3 create' &&
+        ok run_smoke_needs_xcframework || bad run_smoke_needs_xcframework "$(cat "$(report_dir)/summary.txt")"
+fi
+setup
+(
+    export FAKE_SMOKE=hang FAKE_HANG=20 RQ_IOS_SMOKE_TIMEOUT=30
+    # env runs sh in place, so $! is the process of run.sh.
+    env PATH="$bin:$PATH" FAKE_STATE="$st" FAKE_NM="$work/nm-good.txt" LAB_HOME="$st/vol/lab" \
+        RQ_REPORT_ROOT="$st/out" RQ_IOS_BUILD_DIR="$st/build" RQ_IOS_SIM="$bin/fake-sim" \
+        RQ_IOS_BINDGEN="$bin/fake-bindgen" sh "$repo/tools/ffi-ios/run.sh" --only xcframework --only ios-smoke \
+        >"$st/out.txt" 2>"$st/err.txt" &
+    pid=$!
+    i=0
+    while ! grep -q 'simctl launch' "$st/calls" 2>/dev/null && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+    sleep 0.3
+    # TERM: a background job of a script starts with SIGINT ignored, so the
+    # test sends TERM; INT and HUP use the same trap path in run.sh.
+    kill -TERM "$pid"
+    wait "$pid"
+    echo $? >"$st/interrupt-exit"
+)
+code=$(cat "$st/interrupt-exit")
+r=$(report_dir)
+if [ "$code" = 143 ] && ! grep -q ffi3 "$st/devices" && [ -f "$r/report.json" ] && json_ok "$r/report.json" &&
+    grep -q '^ios-smoke *fail *terminated during the step$' "$r/summary.txt" &&
+    grep -q '^xcframework *pass' "$r/summary.txt"; then ok run_signal_cleans_up
+else bad run_signal_cleans_up "exit $code; $(cat "$r/summary.txt" 2>/dev/null | tr '\n' ';')"; fi
+[ ! -f "$st/hang.pid" ] || kill "$(cat "$st/hang.pid")" 2>/dev/null || true
+setup
+export FAKE_TARGETS="aarch64-apple-ios aarch64-linux-android x86_64-linux-android"
+if expect_exit run_missing_target_added 0 ios --only toolchain; then
+    has_call 'rustup target add aarch64-apple-ios-sim$' && grep -q 'Adding it now with: rustup target add aarch64-apple-ios-sim' "$st/out.txt" &&
+        ok run_missing_target_added || bad run_missing_target_added "$(grep rustup "$st/calls" | tr '\n' ';')"
+fi
+setup
+export RQ_IOS_NO_INSTALL=1
+expect_exit run_missing_target_no_install 1 ios --only toolchain &&
+    { ! has_call 'rustup target add' && grep -q 'missing Rust targets: aarch64-apple-ios-sim' "$(report_dir)/summary.txt" &&
+        ok run_missing_target_no_install || bad run_missing_target_no_install "install ran"; }
+unset FAKE_TARGETS RQ_IOS_NO_INSTALL
+setup
+export FAKE_UNAME_M=x86_64 FAKE_TARGETS="aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios aarch64-linux-android x86_64-linux-android"
+if expect_exit run_intel_mac_builds_x86_64 0 ios --only toolchain --only xcframework; then
+    has_call 'target x86_64-apple-ios -- ' && has_call 'xcrun lipo -create' &&
+        has_call 'swiftc .*-target x86_64-apple-ios18.0-simulator' && ok run_intel_mac_builds_x86_64 ||
+        bad run_intel_mac_builds_x86_64 "no x86_64 build"
+fi
+unset FAKE_UNAME_M FAKE_TARGETS
+setup
+grep -v '_rq_stream_close$' "$work/nm-good.txt" >"$work/nm-bad.txt"
+export FAKE_NM=$work/nm-bad.txt
+expect_exit run_symbol_check_fails_xcframework 1 ios --only xcframework &&
+    { grep -q 'symbol check failed for ios-arm64' "$(report_dir)/summary.txt" && ok run_symbol_check_fails_xcframework ||
+        bad run_symbol_check_fails_xcframework "$(cat "$(report_dir)/summary.txt")"; }
+unset FAKE_NM
+setup
+export FAKE_HOST_MISSING=dump_shows_the_fields
+expect_exit run_host_needs_text_form_cases 1 ios --only macos-host &&
+    { grep -q 'the Swift case dump_shows_the_fields did not pass on macOS' "$(report_dir)/summary.txt" &&
+        ok run_host_needs_text_form_cases || bad run_host_needs_text_form_cases "$(cat "$(report_dir)/summary.txt")"; }
+unset FAKE_HOST_MISSING
+setup
+rm -rf "$st/sdk/ndk"
+expect_exit run_android_without_r30_fails 1 ios --only android-r30 &&
+    { grep -q 'sdkmanager "ndk;30.0.16138531"' "$(report_dir)/summary.txt" && ! has_call '^android' &&
+        ok run_android_without_r30_fails || bad run_android_without_r30_fails "$(cat "$(report_dir)/summary.txt")"; }
+setup
+rm -rf "$st/vol"
+expect_exit run_bench_needs_lab_volume 1 ios --only ios-bench &&
+    { grep -q 'the volume of LAB_HOME' "$(report_dir)/summary.txt" && ! has_call '^bench' &&
+        ok run_bench_needs_lab_volume || bad run_bench_needs_lab_volume "$(cat "$(report_dir)/summary.txt")"; }
+
+# --- mac.sh ------------------------------------------------------------------------
+summary_file() {
+    ls "$st"/out/ffi-mobile-summary-*.txt 2>/dev/null | head -n 1
+}
+setup
+if expect_exit mac_no_device_skips_android 0 mac; then
+    f=$(summary_file)
+    grep -q '^android-device  skipped  no Android device: connect a phone on USB or start emulator-5600' "$f" &&
+        grep -q '^ios/toolchain   pass' "$f" && grep -q "^ios-report      -        $st/out/ffi-ios-report-fake\$" "$f" &&
+        grep -q '^result pass$' "$f" && ! has_call '^device' && ok mac_no_device_skips_android ||
+        bad mac_no_device_skips_android "$(tr '\n' ';' <"$f")"
+fi
+setup
+export FAKE_ADB_DEVICES=emulator-5554
+expect_exit mac_never_uses_emulator_5554 0 mac && { ! has_call '^device' && grep -q '^android-device  skipped' "$(summary_file)" &&
+    ok mac_never_uses_emulator_5554 || bad mac_never_uses_emulator_5554 "device.sh ran"; }
+setup
+export FAKE_ADB_DEVICES="emulator-5554 R58N123" RQ_BENCH_QUICK=1
+if expect_exit mac_device_runs_both 0 mac; then
+    f=$(summary_file)
+    grep -q "^android-device  pass     $st/out/ffi-android-report-fake\$" "$f" && has_call "^device RQ_ADB=adb RQ_BENCH_QUICK=1\$" &&
+        has_call '^ios RQ_BENCH_QUICK=1$' && ok mac_device_runs_both || bad mac_device_runs_both "$(tr '\n' ';' <"$f")"
+fi
+unset RQ_BENCH_QUICK
+setup
+export FAKE_DEVICE=FAIL
+expect_exit mac_device_failure_fails 1 mac && { grep -q '^android-device  fail' "$(summary_file)" && grep -q '^result fail$' "$(summary_file)" &&
+    has_call '^ios ' && ok mac_device_failure_fails || bad mac_device_failure_fails "summary"; }
+unset FAKE_DEVICE FAKE_ADB_DEVICES
+setup
+export FAKE_IOS=fail
+expect_exit mac_ios_failure_fails 1 mac && { grep -q '^ios/ios-smoke   fail' "$(summary_file)" && ok mac_ios_failure_fails ||
+    bad mac_ios_failure_fails "summary"; }
+unset FAKE_IOS
+setup
+expect_exit mac_argument_is_usage_error 2 mac --all && ok mac_argument_is_usage_error
+
+echo "ffi-ios tests: $passed passed, $failed failed"
+[ "$failed" -eq 0 ]

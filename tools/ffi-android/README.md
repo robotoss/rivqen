@@ -113,6 +113,48 @@ UniFFI metadata for `uniffi-bindgen` in library mode. The SDK does not read
 them at run time. Removing them from the release file is a size question for
 Q-D.
 
+## Run everything on the Mac
+
+<Badge type="info" text="DESIGN" /> WP-09 S3 T-07 (H-186). One command on the
+Mac runs the Android device run of this page and every iOS and Mac step of
+[`tools/ffi-ios`](../ffi-ios/README.md).
+
+Do these steps one time:
+
+1. Install Xcode and the iOS 27.0 simulator runtime (Xcode, Settings,
+   Components).
+2. Install NDK r30 `30.0.16138531` in the Android SDK
+   (`sdkmanager "ndk;30.0.16138531"`). The script looks in `ANDROID_HOME`,
+   then in `~/Library/Android/sdk`.
+3. Make sure that `rustup`, `node`, a JDK 21 and `kotlinc` 2.4 are on `PATH`.
+   The script adds a missing Rust target with `rustup` after a message.
+4. Mount the lab volume of `LAB_HOME` (`tools/platform-spikes/lab-env.sh`).
+   The benchmark writes its build there.
+
+Do these steps for each run:
+
+1. Get the branch: `git fetch origin && git checkout wp/WP-09 && git pull --ff-only`.
+2. Make sure that the kit is in `out/ffi-android-kit/` (see [The kit](#the-kit)).
+3. Connect a phone with USB debugging on, or start the emulator on port 5600.
+   Do not use `emulator-5554`. To run only the iOS part, connect no device.
+4. Run `sh tools/ffi-mobile/mac.sh`. For a short benchmark, run
+   `RQ_BENCH_QUICK=1 sh tools/ffi-mobile/mac.sh`.
+5. Read the summary at the end. It is also in
+   `out/ffi-mobile-summary-<YYYYMMDD-HHMM>.txt`.
+
+`mac.sh` does these steps:
+
+1. It runs `sh tools/ffi-android/device.sh` when `adb devices` shows a device
+   other than `emulator-5554`. If not, it marks the step `skipped` with the
+   reason. With more than one device, set `RQ_ANDROID_SERIAL`.
+2. It runs `sh tools/ffi-ios/run.sh`.
+3. It writes the summary: one line per step (`android-device` and
+   `ios/<step>`), the report directories and the result.
+
+The reports go to `out/`: `out/ffi-android-report-<model>-<date>/` and
+`out/ffi-ios-report-<date>/`. The exit status is 0 only when each step that
+ran passed.
+
 ## Run on a device
 
 <Badge type="info" text="DESIGN" /> WP-09 S3 T-02 and T-03 (DL-248, DL-275,

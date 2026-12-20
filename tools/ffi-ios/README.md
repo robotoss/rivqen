@@ -1,0 +1,208 @@
+# ffi-ios — iOS and the Mac checks of rivqen-ffi
+
+<Badge type="info" text="DESIGN" /> WP-09 S3 T-07 (H-186; DL-248, DL-276,
+H-165, H-181, H-182, H-183; replaces the Mac brief M-01). `run.sh` runs every
+iOS and Mac check of the FFI library in one command. It runs only on macOS.
+`tools/ffi-mobile/mac.sh` runs it after the Android device run (see
+[Run everything on the Mac](../ffi-android/README.md#run-everything-on-the-mac)).
+
+## Steps
+
+`run.sh` runs these steps in this order. Each step gets a status (`pass`,
+`fail` or `skipped`), a reason and a log in the report.
+
+| Step | What it does |
+|---|---|
+| `toolchain` | `xcode-select -p`, `xcodebuild -version`, the iPhone simulator SDK, the iOS simulator runtime of the simulator version, the Rust targets `aarch64-apple-ios`, `aarch64-apple-ios-sim` (and `x86_64-apple-ios` on an Intel Mac), `aarch64-linux-android` and `x86_64-linux-android`, then `cargo fetch --locked` |
+| `xcframework` | The static library (feature `legacy`, DL-276) for each Rust target, the UniFFI Swift bindings and header (`tools/ffi-bindgen`), `RivqenFFI.xcframework`, the symbol check and the sizes |
+| `macos-host` | `sh tools/ffi-host/run.sh` (the Swift and Kotlin host suites) and the H-181/H-182 text form cases of the Swift suite on macOS |
+| `ios-smoke` | The smoke test of DL-248 as an app on a temporary simulator `rivqen-p2-ffi3-<os>` |
+| `ios-bench` | `LAB_SIM_TAG=ffi sh tools/platform-spikes/ffi-bench/run.sh ios-sim <os>` as it is (H-165) |
+| `android-r30` | `sh tools/ffi-android/build.sh` with NDK r30 `30.0.16138531`, and its `sizes.json` next to the sandbox sizes (R-17) |
+
+### xcframework
+
+1. For each Rust target the step runs:
+
+   ```sh
+   IPHONEOS_DEPLOYMENT_TARGET=18.0 cargo rustc --locked --offline --release \
+       -p rivqen-ffi --features legacy --crate-type staticlib --target <triple> \
+       -- --print native-static-libs
+   ```
+
+   The crate keeps the crate type `lib` (DL-276). The deployment target is
+   the one of the `ffi-bench` app. The `native-static-libs` note of `rustc`
+   gives the system libraries that an app links with the archive.
+2. `tools/ffi-bindgen --features legacy` writes `rivqen_ffi.swift` and
+   `rivqen_ffiFFI.h`. The step copies `rivqen_ffiFFI.h` and
+   `crates/rivqen-ffi/include/rivqen_stream.h` to `headers/` and writes a
+   module map for the module `rivqen_ffiFFI`. `rivqen_stream.h` stays a plain
+   header: the Swift wrapper `RivqenStream.swift` imports it in the bridging
+   header.
+3. On an Intel Mac, `lipo` joins `aarch64-apple-ios-sim` and
+   `x86_64-apple-ios` into one simulator archive.
+4. `xcodebuild -create-xcframework` makes `RivqenFFI.xcframework` with a
+   device slice and a simulator slice.
+5. For each slice:
+   - `lib/check-archive.sh` reads `nm -gU` of the archive. Every `rq_`
+     function of the C header and `ffi_rivqen_ffi_uniffi_contract_version`
+     must be defined (type `T`). No `Java_` symbol is allowed (no feature
+     `jni`). A static library also has the global symbols of the Rust
+     standard library and SQLite, so the list is not exact (the Android
+     check is exact).
+   - Sizes: the raw archive, the archive after `strip -S` (debug symbols
+     removed), the gzip of that file, and the size that a linked app adds.
+     The step links the smoke app with the library and a one-line app
+     without it (both with `-O` and `-dead_strip`) and gives the difference
+     (`linked_delta`) and the `__TEXT` and `__DATA` sizes (`size`). The
+     difference also holds the bindings, `RivqenStream.swift` and the smoke
+     code.
+
+### macos-host
+
+The step runs `sh tools/ffi-host/run.sh`. It needs a JDK 21, `kotlinc` 2.4
+and the Swift of Xcode. Set `RQ_IOS_HOST_ONLY=swift` to run only the Swift
+suite. Then the step needs these Swift cases to pass on macOS (H-181,
+H-182):
+
+- `marker_scan_finds_a_planted_marker`, `marker_scan_records_and_enums`,
+  `marker_scan_engine_output`, `redacted_text_is_exact`: the text forms
+  (`description`, `debugDescription`, string interpolation, `localizedDescription`)
+  of the records and enums hold no marker on Apple Foundation.
+- `dump_shows_the_fields`: `dump()` and `Mirror` show the stored fields,
+  markers included. This is the known exception of H-181: the SDK rule is
+  "no `dump()` of an FFI type".
+
+### ios-smoke
+
+The smoke code is in `smoke/`:
+
+| File | Content |
+|---|---|
+| `smoke/Smoke.swift` | The checks. No platform code: it also compiles with Swift for Linux |
+| `smoke/main.swift` | Arguments, paths, the out and status files |
+| `smoke/Info.plist` | The app bundle `dev.rivqen.ffi.smoke`, iOS 18.0 or later, simulator only |
+
+The checks are the checks of `tools/ffi-android/smoke/Smoke.kt`, through the
+generated bindings and the C ABI wrapper `RivqenStream.swift`:
+
+| Check | Pass when |
+|---|---|
+| `sha256_known_answers` | The SHA-256 of the app gives the FIPS 180-4 example values |
+| `page_sha256` | The page in the app has the SHA-256 in the app |
+| `load_library` | `ffi_abi_version` gives a value (the library is linked) |
+| `abi_version` | The value is `0x80000001` (the `legacy` build) |
+| `store_open` | `FfiStore.open` with a key port in the run directory of the app container |
+| `first_navigation_stores_the_page` | The first navigation of `fixtures/legacy/pages/a.html` commits the page (`APPLIED`) |
+| `stored_navigation` | The second navigation sends the stored `if-none-match` or `template-tag` and gives a document |
+| `document_sha256_c_abi` | The document read through `rq_stream_read` ends with `END`, has the length of `LoadDocument` and the SHA-256 of the page; `rq_stream_close` gives `OK` |
+| `document_read_started` | A third navigation gives a document; its first read gives `OK` |
+| `engine_release_during_read_gives_closed` | After the engine is released, read, available and close of that stream give `CLOSED` (H-183) |
+| `store_shutdown` | `FfiStore.shutdown` |
+
+The app prints one JSON line per check and a summary line, in the form of the
+Android smoke test. `simctl launch` gives no exit status of the app, so the
+app also writes the lines to `Documents/smoke.jsonl` and then `ok` or
+`FAIL: ...` to `Documents/status.txt`.
+
+The step does these steps:
+
+1. It compiles the app with `xcrun --sdk iphonesimulator swiftc` for
+   `<arch>-apple-ios18.0-simulator` against the simulator slice of the
+   XCFramework. It copies `Info.plist`, the page and its SHA-256 into the
+   bundle and signs it ad hoc (`codesign --sign -`, no identity).
+2. It deletes `rivqen-p2-ffi3-<os>` if an earlier run left it, then creates
+   and boots it with `tools/platform-spikes/lab/sim.sh` and
+   `LAB_SIM_TAG=ffi3`.
+3. It installs the app and starts it with `xcrun simctl launch --console-pty`.
+4. It waits for the status file (at most `RQ_IOS_SMOKE_TIMEOUT` seconds,
+   default 300). It stops the app when the time is over.
+5. It deletes the simulator. The runner also deletes it after a failed step
+   and on exit (also after Ctrl-C).
+
+The script acts only on the simulator `rivqen-p2-ffi3-<os>`. It never boots,
+changes or deletes another simulator. `sim.sh` looks up each device by its
+exact name.
+
+### ios-bench and android-r30
+
+- `ios-bench` needs the volume of `LAB_HOME` (`lab-env.sh`) to be mounted:
+  `ffi-bench` writes its build there. It manages its own simulator
+  `rivqen-p2-ffi-<os>`. `RQ_BENCH_QUICK=1` sets `RQ_FFI_WARMUP=5` and
+  `RQ_FFI_DOCS=20`, and `ffi-bench` then writes the result to
+  `$LAB_OUT/ffi-bench/results/`, not to `evidence/`. The step copies the
+  result file into the report.
+- `android-r30` looks for `ndk/30.0.16138531` in `ANDROID_HOME`, then in
+  `MAIN_SDK` of `lab-env.sh` (`~/Library/Android/sdk`). It runs `build.sh`
+  without `RQ_ANDROID_CLANG_DIR`, so the NDK `clang` builds the library.
+  The report has the r30 `sizes.json` and the sandbox sizes of FFI §11
+  (`lib/sandbox-android-sizes.json`).
+
+## Run
+
+Run these commands from the repository root on the Mac:
+
+1. Run `sh tools/ffi-ios/run.sh`.
+2. To run some steps only, add `--only <step>` one time for each step. To
+   leave out a step, add `--skip <step>`.
+3. To use another simulator version, add `--sim-os <version>` (default
+   `27.0`).
+4. Read the last lines. They give `PASS` or `FAIL` and the report directory.
+
+Environment: `RQ_BENCH_QUICK=1` (a short benchmark), `RQ_IOS_SIM_OS`,
+`RQ_IOS_BUILD_DIR`, `RQ_REPORT_ROOT`, `RQ_IOS_NO_INSTALL=1` (do not add a
+missing Rust target; the step fails), `RQ_IOS_HOST_ONLY`,
+`RQ_IOS_SMOKE_TIMEOUT`. The file header of `run.sh` lists them.
+
+The script adds a missing Rust target with `rustup target add` after a
+message on the terminal. It downloads nothing else itself. `cargo fetch
+--locked` gets the crates of `Cargo.lock` (checksums pinned). The called
+scripts can fetch on the first run: `tools/ffi-host/run.sh` the JNA jar
+(SHA-256 checked), `ffi-bench` the crates of its own `Cargo.lock`.
+
+## Output
+
+- Build: `$LAB_HOME/ffi-ios-build/` when the volume of `LAB_HOME` is
+  mounted, else `out/ffi-ios-build/` (git ignores `out/`). It holds the cargo
+  target directory, `RivqenFFI.xcframework`, `bindings/`, `headers/`,
+  `sizes.json` and the smoke app.
+- Report: `out/ffi-ios-report-<YYYYMMDD-HHMM>/`:
+  - `report.json` (schema `rivqen-ffi-ios-report/1`): the result, the host
+    (macOS version, architecture, Xcode), the simulator, and one entry per
+    step with its status, seconds, reason, log and data (toolchain versions,
+    the sizes of each slice, the smoke checks, the benchmark result, the
+    Android sizes).
+  - `summary.txt`: one line per step and the result.
+  - `<step>.log` for each step, `ios-smoke.jsonl` and
+    `ios-smoke-console.log`.
+
+The exit status is 0 only when each selected step passed. It is 2 for a
+usage error and on another OS than macOS.
+
+## Tests without a Mac
+
+1. Run `sh tools/ffi-ios/lib/test.sh`. It runs `run.sh` and
+   `tools/ffi-mobile/mac.sh` with fake `uname`, `xcrun`, `xcodebuild`,
+   `xcode-select`, `rustup`, `cargo`, `codesign`, `plutil` and `adb`, and
+   fake `sim.sh`, `ffi-bench`, `ffi-host`, `ffi-bindgen`, Android build and
+   `device.sh` (the `RQ_IOS_*` and `RQ_MOBILE_*` test seams). The cases cover
+   the arguments, the refusal of another OS, the simulator name rule, the
+   cleanup after a failure, a time-out and a signal, the report form and the
+   summary of `mac.sh`. It needs `python3` to read `report.json`.
+2. Run `sh tools/ffi-ios/lib/host-smoke.sh`. It compiles `smoke/*.swift` with
+   the host Swift against the host build of `rivqen-ffi` (feature `legacy`)
+   and runs the smoke checks.
+
+<Badge type="tip" text="FACT" /> Measured on 2026-12-20 in the sandbox (Linux
+arm64, Rust 1.99.1, Swift 6.4 for Linux): `lib/test.sh` 45 cases pass;
+`lib/host-smoke.sh` 11 checks pass. With the engine kept alive by a test
+change, `engine_release_during_read_gives_closed` fails (read `OK` after the
+release), so the check finds a broken H-183.
+
+<Badge type="warning" text="RESEARCH" /> Not run on a Mac yet. These parts
+need macOS and Xcode and are checked only by reading and with fakes: every
+`xcrun`, `xcodebuild`, `codesign`, `plutil` and `simctl` call, the link of the
+Rust archive into a Swift app for iOS (the native libraries of `rustc`), the
+module map in the XCFramework, the app container paths on the simulator, the
+host suites on macOS, the benchmark and the NDK r30 build. On Linux the smoke
+code links a shared library, not the static archive.

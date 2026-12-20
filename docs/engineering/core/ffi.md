@@ -528,12 +528,16 @@ Run these commands from the repository root:
 | `x86_64` | `legacy` | 3 946 144 | 1 879 029 |
 | `x86_64` | `default` | 3 686 432 | 1 767 868 |
 
-<Badge type="warning" text="RESEARCH" /> The sandbox compiler is not the NDK compiler, and the NDK is a beta (R-17). The release build and its sizes come from NDK r30 on the Mac (M-01). The size budget is Q-D. The 68 `UNIFFI_META_*` symbols are metadata for the binding generator; removing them from a release file is a size option for Q-D.
+<Badge type="warning" text="RESEARCH" /> The sandbox compiler is not the NDK compiler, and the NDK is a beta (R-17). The release build and its sizes come from NDK r30 on the Mac (T-07: step `android-r30` of `tools/ffi-ios/run.sh`). The size budget is Q-D. The 68 `UNIFFI_META_*` symbols are metadata for the binding generator; removing them from a release file is a size option for Q-D.
 
 Run these commands from the repository root:
 
 1. Set `RQ_ANDROID_CLANG_DIR`, or set `ANDROID_NDK_HOME` on a host where the NDK `clang` runs.
 2. Run `sh tools/fulltest.sh ffi-android`.
+
+<Badge type="info" text="DESIGN" /> iOS (WP-09 S3 T-07, H-186): `tools/ffi-ios/run.sh` runs on macOS only. It builds the static library (feature `legacy`) for `aarch64-apple-ios` and `aarch64-apple-ios-sim` (and `x86_64-apple-ios` on an Intel Mac) with `IPHONEOS_DEPLOYMENT_TARGET=18.0`, writes the UniFFI Swift bindings and headers, and makes `RivqenFFI.xcframework`. Each slice must define every `rq_` function of `rivqen_stream.h` and the UniFFI scaffolding, and must have no `Java_` symbol. A static library also holds the symbols of the Rust standard library and SQLite, so the list is not exact as on Android. The sizes per slice: the raw archive, the archive without debug symbols, its gzip, and what a linked app adds (the smoke app with the library minus a one-line app, both `-dead_strip`). The same run does the macOS host suites with the H-181 text form cases, the smoke test of DL-248 as an app on a temporary simulator `rivqen-p2-ffi3-<os>`, the quiet benchmark on the simulator (H-165) and the Android build with NDK r30 (R-17). `tools/ffi-mobile/mac.sh` runs the Android device run and then `run.sh`. See `tools/ffi-ios/README.md`.
+
+<Badge type="warning" text="RESEARCH" /> The iOS sizes and the simulator results are not measured yet: they need the run on the Mac. The Swift smoke checks pass with Swift for Linux against the host library (`sh tools/ffi-ios/lib/host-smoke.sh`, 11 checks, 2026-12-20).
 
 ## Related
 

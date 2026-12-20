@@ -6,10 +6,11 @@
 # CI (.github/workflows/checks.yml) runs the same groups.
 #
 # Usage: sh tools/fulltest.sh [group ...]
-#   Groups: node python core rust java php diff lab docs miri ffi-host ffi-android. No
-#   group: all groups except miri (WP-09, H-166: run it on the development host at a
-#   sprint close), ffi-host (WP-09 S2 T-08, H-182: the host toolchains are not in CI)
-#   and ffi-android (WP-09 S3 T-01: the Android compiler is not in CI).
+#   Groups: node python core rust java php diff lab docs miri ffi-host ffi-android
+#   ffi-ios. No group: all groups except miri (WP-09, H-166: run it on the development
+#   host at a sprint close), ffi-host (WP-09 S2 T-08, H-182: the host toolchains are not
+#   in CI), ffi-android (WP-09 S3 T-01: the Android compiler is not in CI) and ffi-ios
+#   (WP-09 S3 T-07: Swift is not in CI; the Mac part runs with tools/ffi-mobile/mac.sh).
 #
 # Requirements per group (install the dependencies first, see each package README):
 #   node    Node.js 22 or later; `npm ci --ignore-scripts` in tools/rqp-protocol,
@@ -35,6 +36,9 @@
 #           crates fetched (`cargo fetch --locked`), and ANDROID_NDK_HOME or
 #           RQ_ANDROID_CLANG_DIR (tools/ffi-android/README.md); without a compiler the
 #           build step is skipped with a "skip" line
+#   ffi-ios python3 (the fake-tool tests of tools/ffi-ios/run.sh and tools/ffi-mobile/mac.sh);
+#           Swift 6 for the host run of the Swift smoke test, else that step is skipped
+#           with a "skip" line (tools/ffi-ios/README.md)
 #
 # Exit code: 0 when every step passes, 1 otherwise. The log of a failed step is printed.
 
@@ -183,6 +187,16 @@ group_ffi_android() {
   fi
 }
 
+group_ffi_ios() {
+  # The iOS runner and mac.sh with fake tools, then the Swift smoke test on the host (DL-248).
+  step ffi-ios-test 'sh tools/ffi-ios/lib/test.sh'
+  if command -v swiftc >/dev/null 2>&1; then
+    step ffi-ios-host-smoke 'sh tools/ffi-ios/lib/host-smoke.sh'
+  else
+    echo "skip  ffi-ios-host-smoke (no swiftc on PATH)"
+  fi
+}
+
 group_docs() {
   step docs 'npm run docs:build'
 }
@@ -193,6 +207,7 @@ for g in "$@"; do
     node | python | core | rust | java | php | diff | lab | docs | miri) "group_$g" ;;
     ffi-host) group_ffi_host ;;
     ffi-android) group_ffi_android ;;
+    ffi-ios) group_ffi_ios ;;
     *)
       echo "fulltest: unknown group '$g'" >&2
       exit 2

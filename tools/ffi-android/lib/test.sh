@@ -123,5 +123,86 @@ expect elf_load_without_align_fails 1 "has no align field" elf "$work/noalign"
 
 expect elf_missing_file_is_usage_error 2 "no file" elf "$work/does-not-exist"
 
+# --- git (lib/git.sh, and its use in build.sh and kit.sh) ---------------------
+# A fake git first on PATH: "dubious" fails as git does for a repository of
+# another user (exit 128); "notignored" answers "not ignored" (exit 1) and
+# gives a commit; "ok" answers "ignored" and gives a commit.
+fake=$work/fake
+mkdir -p "$fake"
+cat >"$fake/git" <<'GIT'
+#!/bin/sh
+case "${FAKE_GIT:-dubious}" in
+    dubious)
+        echo "fatal: detected dubious ownership in repository at '$2'" >&2
+        echo "To add an exception for this directory, call:" >&2
+        echo "" >&2
+        echo "	git config --global --add safe.directory $2" >&2
+        exit 128
+        ;;
+esac
+case "$3" in
+    check-ignore) [ "$FAKE_GIT" = ok ] ;;
+    rev-parse) echo abc1234 ;;
+    status) ;;
+    *) exit 0 ;;
+esac
+GIT
+for tool in cargo rustc java kotlinc unzip llvm-objcopy llvm-objdump; do
+    printf '#!/bin/sh\necho "fake %s $*"\n' "$tool" >"$fake/$tool"
+done
+chmod +x "$fake"/*
+mkdir -p "$fake/clang"
+: >"$fake/d8.jar"
+: >"$fake/android.jar"
+: >"$fake/kotlin-stdlib.jar"
+# Copies of the scripts in a small tree: their default build directories are
+# in that tree, not in this checkout.
+tree=$work/tree
+mkdir -p "$tree/tools/ffi-android/lib"
+cp "$repo/tools/ffi-android/build.sh" "$repo/tools/ffi-android/kit.sh" "$tree/tools/ffi-android/"
+cp "$here/toolchain.sh" "$here/git.sh" "$tree/tools/ffi-android/lib/"
+in_tree() { # in_tree <git mode> <script> [args]
+    mode=$1
+    shift
+    env PATH="$fake:$PATH" FAKE_GIT="$mode" RQ_ANDROID_CLANG_DIR="$fake/clang" RQ_ANDROID_LLVM_DIR="$fake" \
+        RQ_D8_JAR="$fake/d8.jar" RQ_ANDROID_JAR="$fake/android.jar" KOTLIN_STDLIB="$fake/kotlin-stdlib.jar" \
+        sh "$tree/tools/ffi-android/$@"
+}
+hint="git config --global --add safe.directory $tree"
+expect build_git_dubious_ownership_stops 1 "$hint" in_tree dubious build.sh
+grep -q "^ffi-android: git rev-parse failed (exit 128) in $tree:\$" "$work/err" &&
+    grep -q "^    fatal: detected dubious ownership in repository at '$tree'\$" "$work/err" &&
+    ! grep -q 'does not ignore' "$work/err" && [ ! -e "$tree/target" ] ||
+    { echo "FAIL build_git_dubious_message: $(cat "$work/err")"; failed=$((failed + 1)); }
+expect build_dir_not_ignored_fails 1 "the build directory $tree/target/ffi-android is in the repository and git does not ignore it" \
+    in_tree notignored build.sh
+expect kit_git_dubious_ownership_stops 1 "$hint" in_tree dubious kit.sh
+grep -q "^ffi-android-kit: git rev-parse failed (exit 128) in $tree:\$" "$work/err" &&
+    ! grep -q 'does not ignore' "$work/err" && [ ! -e "$tree/out" ] ||
+    { echo "FAIL kit_git_dubious_message: $(cat "$work/err")"; failed=$((failed + 1)); }
+expect kit_dir_not_ignored_fails 1 "$tree/target/ffi-android-kit is in the repository and git does not ignore it" \
+    in_tree notignored kit.sh
+
+# rq_git itself: 0 and 1 (no message) are answers; anything else stops.
+rq() { # rq <git mode> <git arguments...>: the status of rq_git, or of the stop
+    mode=$1
+    shift
+    env PATH="$fake:$PATH" FAKE_GIT="$mode" RQ_GIT_WHO=t sh -c '. "$1"; shift; rq_git /r "$@"; echo "returned $?"' \
+        sh "$here/git.sh" "$@"
+}
+expect git_helper_answer_yes 0 "" rq ok check-ignore -q /r/x
+grep -q '^returned 0$' "$work/out" || { echo "FAIL git_helper_answer_yes_returns"; failed=$((failed + 1)); }
+expect git_helper_answer_no 0 "" rq notignored check-ignore -q /r/x
+grep -q '^returned 1$' "$work/out" || { echo "FAIL git_helper_answer_no_returns"; failed=$((failed + 1)); }
+expect git_helper_error_stops 1 "git config --global --add safe.directory /r" rq dubious rev-parse HEAD
+! grep -q '^returned' "$work/out" || { echo "FAIL git_helper_error_does_not_return"; failed=$((failed + 1)); }
+printf '#!/bin/sh\necho "fatal: not a git repository" >&2\nexit 128\n' >"$work/notrepo-git"
+mkdir -p "$work/notrepo"
+mv "$work/notrepo-git" "$work/notrepo/git"
+chmod +x "$work/notrepo/git"
+expect git_helper_other_error_no_hint 1 "fatal: not a git repository" \
+    env PATH="$work/notrepo:$PATH" RQ_GIT_WHO=t sh -c '. "$1"; rq_git /r rev-parse HEAD' sh "$here/git.sh"
+! grep -q 'safe.directory' "$work/err" || { echo "FAIL git_helper_other_error_no_hint: hint printed"; failed=$((failed + 1)); }
+
 echo "ffi-android lib tests: $passed passed, $failed failed"
 [ "$failed" -eq 0 ]

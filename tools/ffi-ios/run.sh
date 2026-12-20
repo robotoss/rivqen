@@ -43,6 +43,8 @@
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
+RQ_GIT_WHO=ffi-ios
+. "$repo/tools/ffi-android/lib/git.sh"
 
 STEPS="toolchain xcframework macos-host ios-smoke ios-bench android-r30"
 NDK_R30=30.0.16138531
@@ -118,7 +120,9 @@ mkdir -p "$build" || { echo "ffi-ios: cannot make $build" >&2; exit 1; }
 build=$(cd "$build" && pwd)
 case "$build/" in
     "$repo"/*)
-        git -C "$repo" check-ignore -q "$build" ||
+        # rq_git stops with the message of git when git fails (for example
+        # "dubious ownership"); a return of 1 is the answer "not ignored".
+        rq_git "$repo" check-ignore -q "$build" ||
             { echo "ffi-ios: the build directory $build is in the repository and git does not ignore it" >&2; exit 2; }
         ;;
 esac

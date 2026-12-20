@@ -268,6 +268,17 @@ if expect 1 "emulator-5554 is never used"; then
     grep -q -- '-s emulator-5554' "$log" && bad "a call reached emulator-5554" || ok
 fi
 
+FAKE_DEVICES="emulator-5554 emulator-5600" run emulator_5554_beside_another_device_selects_the_other -- check
+if expect 0 "selected Fake Phone 9 (emul…5600): the only online device other than emulator-5554"; then
+    grep -q -- '-s emulator-5554' "$log" && bad "a call reached emulator-5554" ||
+        { grep -q -- '-s emulator-5600 shell getprop' "$log" && ok || bad "no call with -s emulator-5600"; }
+fi
+
+FAKE_DEVICES="emulator-5554 emulator-5600 R5CT12345" run emulator_5554_beside_two_devices_needs_a_serial -- check
+if expect 1 "several devices (emulator-5600 R5CT12345)"; then
+    case "$out" in *"several devices (emulator-5554"*) bad "emulator-5554 listed as a choice" ;; *) ok ;; esac
+fi
+
 run serial_that_is_not_online_fails -- --serial R5CT99999 check
 expect 1 "is not online" && ok
 

@@ -194,7 +194,7 @@ usage error and on another OS than macOS.
    and runs the smoke checks.
 
 <Badge type="tip" text="FACT" /> Measured on 2026-12-20 in the sandbox (Linux
-arm64, Rust 1.99.1, Swift 6.4 for Linux): `lib/test.sh` 45 cases pass;
+arm64, Rust 1.99.1, Swift 6.4 for Linux): `lib/test.sh` 53 cases pass (with a fake git that refuses the repository);
 `lib/host-smoke.sh` 11 checks pass. With the engine kept alive by a test
 change, `engine_release_during_read_gives_closed` fails (read `OK` after the
 release), so the check finds a broken H-183.

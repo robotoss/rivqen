@@ -44,7 +44,10 @@ The script stops with exit status 1 at the first build that fails a check.
    --strip-all`) and of the stripped file after `gzip -9 -n`, in bytes.
 
 `lib/test.sh` tests the two checkers on the fixture lists in `lib/fixtures/`
-and on names from the real header and `jni.rs`. It needs no compiler.
+and on names from the real header and `jni.rs`. It also tests `lib/git.sh`
+with a fake git, alone and through `build.sh` and `kit.sh`: a repository that
+git refuses, and a build directory that git does not ignore. It needs no
+compiler.
 
 ## Run
 
@@ -135,8 +138,10 @@ Do these steps for each run:
 
 1. Get the branch: `git fetch origin && git checkout wp/WP-09 && git pull --ff-only`.
 2. Make sure that the kit is in `out/ffi-android-kit/` (see [The kit](#the-kit)).
-3. Connect a phone with USB debugging on, or start the emulator on port 5600.
-   Do not use `emulator-5554`. To run only the iOS part, connect no device.
+3. Connect a phone with USB debugging on, or start the lab emulator on port
+   5600: `LAB_PORT=5600 sh tools/platform-spikes/lab/emulator.sh start 37`.
+   The scripts never use `emulator-5554`; it can stay online. To run only the
+   iOS part, connect no device.
 4. Run `sh tools/ffi-mobile/mac.sh`. For a short benchmark, run
    `RQ_BENCH_QUICK=1 sh tools/ffi-mobile/mac.sh`.
 5. Read the summary at the end. It is also in
@@ -144,16 +149,34 @@ Do these steps for each run:
 
 `mac.sh` does these steps:
 
-1. It runs `sh tools/ffi-android/device.sh` when `adb devices` shows a device
-   other than `emulator-5554`. If not, it marks the step `skipped` with the
-   reason. With more than one device, set `RQ_ANDROID_SERIAL`.
-2. It runs `sh tools/ffi-ios/run.sh`.
-3. It writes the summary: one line per step (`android-device` and
+1. It reads the commit with git. If git refuses the repository, it stops
+   before any step and prints the message of git (see
+   [Git refuses the repository](#git-refuses-the-repository)).
+2. It looks at the online devices of `adb devices` other than
+   `emulator-5554`. With one such device, it runs
+   `sh tools/ffi-android/device.sh` with `RQ_ANDROID_SERIAL` set to it. With
+   none, or with two or more and no `RQ_ANDROID_SERIAL`, it marks the step
+   `skipped` with the reason. With `RQ_ANDROID_SERIAL` set, it passes it on.
+3. It runs `sh tools/ffi-ios/run.sh`.
+4. It writes the summary: one line per step (`android-device` and
    `ios/<step>`), the report directories and the result.
 
 The reports go to `out/`: `out/ffi-android-report-<model>-<date>/` and
 `out/ffi-ios-report-<date>/`. The exit status is 0 only when each step that
 ran passed.
+
+### Git refuses the repository
+
+`build.sh`, `kit.sh`, `tools/ffi-ios/run.sh` and `tools/ffi-mobile/mac.sh`
+call git through `lib/git.sh`. When git fails, the script prints the message
+of git and stops with exit status 1. On a shared disk that another user owns,
+git says `detected dubious ownership`. Then the script also prints the command
+that allows the repository. The script does not run it. Do these steps:
+
+1. Make sure that you trust the repository.
+2. Run `git config --global --add safe.directory <repository>` (the script
+   prints the path).
+3. Run the script again.
 
 ## Run on a device
 
@@ -272,12 +295,14 @@ short benchmark (5 warm-up and 20 measured documents). In the sandbox, set
    `list.txt` and each file and ABI directory of `lib/` and `tests/` must
    match `[A-Za-z0-9._-]+`. It refuses the kit when a name does not match.
 2. It picks the device: `--serial` (explicit), else `RQ_ANDROID_SERIAL`, else
-   the only online device. It refuses `emulator-5554`, no device, and two or
-   more devices without a serial. The terminal shows the serial masked (the
+   the only online device other than `emulator-5554`. It refuses
+   `emulator-5554`, no device, and two or more devices (other than
+   `emulator-5554`) without a serial. The terminal shows the serial masked (the
    first and the last 4 characters, for example `emul…5600`). Only the error
    lines that tell you which `--serial` to give show the full serial. When it
    selects the only device, it prints a `selected <model> (<masked serial>)`
-   line before the push.
+   line before the push; the line also says when `emulator-5554` was online
+   and left out.
 3. It reads only the model, the Android version, the API level, the ABI list,
    the CPU count and the load. It picks the first ABI of the device that the
    kit has. With API 27 or lower, steps `all` and `smoke` stop before the
@@ -352,7 +377,7 @@ arm64, Rust 1.99.1, Swift `clang` 21 with the sysroot of NDK r31 beta1, d8
   `smoke.dex` 2 752 904 bytes, `bench.dex` 2 561 048 bytes.
 - `host-smoke.sh`: the 10 smoke checks pass on the JVM. The bench self-check
   and the six cases with chunks of 16 KiB pass.
-- `device-test.sh`: 29 cases pass.
+- `device-test.sh`: 31 cases pass (2026-12-20, with the cases of `emulator-5554` next to another device).
 
 <Badge type="warning" text="RESEARCH" /> Not yet run on a device (the sandbox
 has none). Open points for the first device run:

@@ -211,7 +211,10 @@ Do these steps for each run:
    Do not use `emulator-5554`: the script refuses it.
 2. Run `adb devices`. Make sure that the device shows `device`.
 3. Run `sh tools/ffi-android/device.sh`.
-4. If more than one device is connected, add `--serial <serial>`.
+4. To select the device explicitly, add `--serial <serial>`. This is
+   necessary when more than one device is connected. Without `--serial`, the
+   script selects the only online device and prints its model and masked
+   serial before the push.
 5. Read the last two lines. They give `PASS` or `FAIL`, the counts and the
    report directory.
 
@@ -223,25 +226,40 @@ short benchmark (5 warm-up and 20 measured documents). In the sandbox, set
 
 ### What the runner does
 
-1. It picks the device: `--serial`, else `RQ_ANDROID_SERIAL`, else the only
-   online device. It refuses `emulator-5554`, no device, and two or more
-   devices without a serial.
-2. It reads only the model, the Android version, the API level, the ABI list,
+1. Before any `adb` call, it checks the names: each test binary in
+   `list.txt` and each file and ABI directory of `lib/` and `tests/` must
+   match `[A-Za-z0-9._-]+`. It refuses the kit when a name does not match.
+2. It picks the device: `--serial` (explicit), else `RQ_ANDROID_SERIAL`, else
+   the only online device. It refuses `emulator-5554`, no device, and two or
+   more devices without a serial. The terminal shows the serial masked (the
+   first and the last 4 characters, for example `emul…5600`). Only the error
+   lines that tell you which `--serial` to give show the full serial. When it
+   selects the only device, it prints a `selected <model> (<masked serial>)`
+   line before the push.
+3. It reads only the model, the Android version, the API level, the ABI list,
    the CPU count and the load. It picks the first ABI of the device that the
-   kit has.
-3. It pushes the kit files of that ABI to `/data/local/tmp/rivqen-<run id>`.
-4. It runs each test binary with `TMPDIR` in the run directory, and reads the
+   kit has. With API 27 or lower, steps `all` and `smoke` stop before the
+   push. Step `test` goes on.
+4. Before the push, it compares the SHA-256 of each file to push with
+   `kit.json` (`sha256sum` on Linux, `shasum -a 256` on macOS). A changed
+   file, a missing file, or a file that `kit.json` does not list stops the
+   run. It pushes only these files, file by file, not directories.
+5. It makes the run directory `/data/local/tmp/rivqen-<run id>` with `mkdir`
+   (without `-p`). If the directory exists, the run stops and the directory
+   stays. The script removes only a directory of the form
+   `/data/local/tmp/rivqen-<digits>-<digits>`, and only one that it made.
+6. It runs each test binary with `TMPDIR` in the run directory, and reads the
    exit status and the `test result:` line.
-5. It runs the smoke test with `app_process` (`CLASSPATH=smoke.dex`, and
+7. It runs the smoke test with `app_process` (`CLASSPATH=smoke.dex`, and
    `java.library.path`, `jna.boot.library.path` and `jna.library.path` set to
    the `lib` directory). The smoke test needs API 28 or later
    (`Reference.reachabilityFence`).
-6. It runs the benchmark: the self-check, then one `app_process` per case
+8. It runs the benchmark: the self-check, then one `app_process` per case
    (read and write; `uniffi-kotlin`, `jni-direct`, `jni-bytearray`; chunks of
    16 KiB and 64 KiB; documents of 1 MiB). It reads `/proc/loadavg` at the
    start and the end, and warns when the 1-minute load is above half of the
    CPUs.
-7. It removes the run directory at the end, also after a failure, a lost
+9. It removes the run directory at the end, also after a failure, a lost
    connection or a signal (Ctrl-C).
 
 Each `adb` call reads `/dev/null`: `adb shell` forwards its standard input to
@@ -292,7 +310,7 @@ arm64, Rust 1.99.1, Swift `clang` 21 with the sysroot of NDK r31 beta1, d8
   `smoke.dex` 2 752 904 bytes, `bench.dex` 2 561 048 bytes.
 - `host-smoke.sh`: the 10 smoke checks pass on the JVM. The bench self-check
   and the six cases with chunks of 16 KiB pass.
-- `device-test.sh`: 18 cases pass.
+- `device-test.sh`: 29 cases pass.
 
 <Badge type="warning" text="RESEARCH" /> Not yet run on a device (the sandbox
 has none). Open points for the first device run:

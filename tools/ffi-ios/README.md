@@ -13,7 +13,7 @@ iOS and Mac check of the FFI library in one command. It runs only on macOS.
 
 | Step | What it does |
 |---|---|
-| `toolchain` | `xcode-select -p`, `xcodebuild -version`, the iPhone simulator SDK, the iOS simulator runtime of the simulator version, the Rust targets `aarch64-apple-ios`, `aarch64-apple-ios-sim` (and `x86_64-apple-ios` on an Intel Mac), `aarch64-linux-android` and `x86_64-linux-android`, then `cargo fetch --locked` |
+| `toolchain` | The tools of all steps (`rustup`, `cargo`, `rustc`, `node`, `java` 21 or newer, `kotlinc`, `swiftc`; one line for each missing tool), `xcode-select -p`, `xcodebuild -version`, the iPhone simulator SDK, the iOS simulator runtime of the simulator version, the Rust targets `aarch64-apple-ios`, `aarch64-apple-ios-sim` (and `x86_64-apple-ios` on an Intel Mac), `aarch64-linux-android` and `x86_64-linux-android`, then `cargo fetch --locked` |
 | `xcframework` | The static library (feature `legacy`, DL-276) for each Rust target, the UniFFI Swift bindings and header (`tools/ffi-bindgen`), `RivqenFFI.xcframework`, the symbol check and the sizes |
 | `macos-host` | `sh tools/ffi-host/run.sh` (the Swift and Kotlin host suites) and the H-181/H-182 text form cases of the Swift suite on macOS |
 | `ios-smoke` | The smoke test of DL-248 as an app on a temporary simulator `rivqen-p2-ffi3-<os>` |
@@ -145,14 +145,24 @@ Run these commands from the repository root on the Mac:
 1. Run `sh tools/ffi-ios/run.sh`.
 2. To run some steps only, add `--only <step>` one time for each step. To
    leave out a step, add `--skip <step>`.
-3. To use another simulator version, add `--sim-os <version>` (default
-   `27.0`).
+3. To use another simulator version, add `--sim-os <version>`. The default
+   is the newest available iOS runtime of `xcrun simctl list runtimes`; the
+   script prints the version that it uses. The simulator is
+   `rivqen-p2-ffi3-<version>`, and `ios-bench` uses the same version. With
+   `--sim-os` or `RQ_IOS_SIM_OS`, the runtime of that version must be
+   installed.
 4. Read the last lines. They give `PASS` or `FAIL` and the report directory.
 
 Environment: `RQ_BENCH_QUICK=1` (a short benchmark), `RQ_IOS_SIM_OS`,
 `RQ_IOS_BUILD_DIR`, `RQ_REPORT_ROOT`, `RQ_IOS_NO_INSTALL=1` (do not add a
 missing Rust target; the step fails), `RQ_IOS_HOST_ONLY`,
 `RQ_IOS_SMOKE_TIMEOUT`. The file header of `run.sh` lists them.
+
+A step that needs a missing tool (`cargo` for `xcframework`, `ios-bench` and
+`android-r30`; `cargo`, `java`, `kotlinc` and `swiftc` for `macos-host`) fails
+at once with the line of that tool. A step that needs a simulator
+(`toolchain`, `ios-smoke`, `ios-bench`) fails when there is no available iOS
+runtime.
 
 The script adds a missing Rust target with `rustup target add` after a
 message on the terminal. It downloads nothing else itself. `cargo fetch
@@ -190,20 +200,24 @@ the repository but not below `out/`.
 
 1. Run `sh tools/ffi-ios/lib/test.sh`. It runs `run.sh` and
    `tools/ffi-mobile/mac.sh` with fake `uname`, `xcrun`, `xcodebuild`,
-   `xcode-select`, `rustup`, `cargo`, `codesign`, `plutil`, `adb` and `git`, and
+   `xcode-select`, `rustup`, `cargo`, `java`, `kotlinc`, `swiftc`, `node`,
+   `codesign`, `plutil`, `adb` and `git`, and
    fake `sim.sh`, `ffi-bench`, `ffi-host`, `ffi-bindgen`, Android build and
    `device.sh` (the `RQ_IOS_*` and `RQ_MOBILE_*` test seams). The cases cover
    the arguments, the refusal of another OS, the simulator name rule, the
    cleanup after a failure, a time-out and a signal, the report form, the
    summary of `mac.sh`, `out/commit.txt` present, missing and malformed, and
-   the directory rule. The fake `git` fails each case in which a script
-   calls it. It needs `python3` to read `report.json`.
+   the directory rule, the choice of the simulator version (fake runtimes:
+   newest available, none, an explicit version that is not installed), the
+   missing tools (a `PATH` without them; `cargo` in `~/.cargo/bin`; an old
+   `java`) and the variables that `mac.sh` passes through. The fake `git`
+   fails each case in which a script calls it. It needs `python3` to read `report.json`.
 2. Run `sh tools/ffi-ios/lib/host-smoke.sh`. It compiles `smoke/*.swift` with
    the host Swift against the host build of `rivqen-ffi` (feature `legacy`)
    and runs the smoke checks.
 
 <Badge type="tip" text="FACT" /> Measured on 2026-12-20 in the sandbox (Linux
-arm64, Rust 1.99.1, Swift 6.4 for Linux): `lib/test.sh` 57 cases pass (2026-12-21, with a fake git that fails any call);
+arm64, Rust 1.99.1, Swift 6.4 for Linux): `lib/test.sh` 69 cases pass (2026-12-21, with a fake git that fails any call, fake runtimes for the simulator version and a `PATH` without the tools);
 `lib/host-smoke.sh` 11 checks pass. With the engine kept alive by a test
 change, `engine_release_during_read_gives_closed` fails (read `OK` after the
 release), so the check finds a broken H-183.

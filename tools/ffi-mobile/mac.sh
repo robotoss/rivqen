@@ -16,7 +16,9 @@
 #   RQ_ADB (default: adb on PATH, else the platform-tools of ANDROID_HOME or of
 #   $HOME/Library/Android/sdk), RQ_ANDROID_SERIAL (when several devices other
 #   than emulator-5554 are attached; with one such device, mac.sh passes it to
-#   device.sh), RQ_REPORT_ROOT (default <repository>/out).
+#   device.sh), RQ_REPORT_ROOT (default <repository>/out). mac.sh does not
+#   change the other variables: RQ_IOS_SIM_OS, LAB_HOME and the others of
+#   tools/ffi-ios/run.sh go through to it.
 # The commit id in the summary is the line of out/commit.txt (H-187: no git).
 # Exit code: 0 when every step that ran passed, 1 otherwise, 2 for a usage
 # error or a report directory in the repository but not below out/.

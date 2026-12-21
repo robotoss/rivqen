@@ -22,7 +22,8 @@
 #
 # Environment:
 #   RQ_BENCH_QUICK=1    a short benchmark (5 warm-up and 20 measured documents)
-#   RQ_IOS_SIM_OS       the simulator iOS version (default 27.0; --sim-os wins)
+#   RQ_IOS_SIM_OS       the simulator iOS version (--sim-os wins). Default: the
+#                       newest available iOS runtime of `xcrun simctl list runtimes`
 #   RQ_IOS_BUILD_DIR    the build directory (default $LAB_HOME/ffi-ios-build when
 #                       the volume of LAB_HOME is mounted, else <repository>/out/ffi-ios-build)
 #   RQ_REPORT_ROOT      where the report directory goes (default <repository>/out)
@@ -76,7 +77,7 @@ is_step() {
 
 only=""
 skip=""
-sim_os=${RQ_IOS_SIM_OS:-27.0}
+sim_os=${RQ_IOS_SIM_OS:-}
 while [ $# -gt 0 ]; do
     case "$1" in
         --only | --skip)
@@ -94,10 +95,17 @@ while [ $# -gt 0 ]; do
         *) echo "ffi-ios: unknown argument '$1'" >&2; usage ;;
     esac
 done
-case "$sim_os" in
-    [0-9]*.[0-9]*) case "$sim_os" in *[!0-9.]*) echo "ffi-ios: --sim-os must be a version such as 27.0" >&2; exit 2 ;; esac ;;
-    *) echo "ffi-ios: --sim-os must be a version such as 27.0" >&2; exit 2 ;;
-esac
+# version_ok <text>: a version such as 27.1 (the simulator name rule).
+version_ok() {
+    case "$1" in
+        [0-9]*.[0-9]*) case "$1" in *[!0-9.]*) return 1 ;; esac ;;
+        *) return 1 ;;
+    esac
+}
+if [ -n "$sim_os" ] && ! version_ok "$sim_os"; then
+    echo "ffi-ios: --sim-os must be a version such as 27.0" >&2
+    exit 2
+fi
 
 os=$(uname -s)
 if [ "$os" != Darwin ]; then
@@ -105,6 +113,24 @@ if [ "$os" != Darwin ]; then
     exit 2
 fi
 arch=$(uname -m)
+
+# --- the iOS simulator version ---------------------------------------------------
+# Without --sim-os and RQ_IOS_SIM_OS: the newest available iOS runtime. With
+# no such runtime, sim_os stays empty and every step that needs a simulator
+# fails with sim_os_error.
+sim_os_error=""
+if [ -z "$sim_os" ]; then
+    sim_os=$(xcrun simctl list runtimes 2>/dev/null |
+        awk '/^iOS [0-9]+\.[0-9]+(\.[0-9]+)? / && !/unavailable/ { print $2 }' |
+        sort -t . -k 1,1n -k 2,2n -k 3,3n | tail -n 1)
+    if [ -n "$sim_os" ] && version_ok "$sim_os"; then
+        echo "ffi-ios: iOS simulator $sim_os: the newest available runtime (choose another with --sim-os or RQ_IOS_SIM_OS)"
+    else
+        sim_os=""
+        sim_os_error="no available iOS simulator runtime in 'xcrun simctl list runtimes': install one in Xcode (Settings, Components), or give --sim-os"
+        echo "ffi-ios: $sim_os_error" >&2
+    fi
+fi
 
 # --- directories -----------------------------------------------------------------
 # The lab environment is read in a subshell: sourcing it here would move
@@ -262,7 +288,69 @@ rust_targets() {
     echo "$t"
 }
 
+# tool_problem <tool>: one line for a missing or unfit tool, else nothing.
+tool_problem() {
+    case "$1" in
+        java)
+            command -v java >/dev/null 2>&1 || { echo "missing tool: java (install a JDK 21)"; return 0; }
+            # macOS has a /usr/bin/java stub without a JDK: -version fails.
+            java_version=$(java -version 2>&1 | sed -n 's/.*version "\([^"]*\)".*/\1/p' | head -n 1)
+            java_major=${java_version%%[!0-9]*}
+            [ "$java_major" != 1 ] || { java_major=${java_version#1.}; java_major=${java_major%%[!0-9]*}; }
+            if [ -z "$java_major" ]; then
+                echo "missing tool: java 21 ('java -version' gives no version: install a JDK 21)"
+            elif [ "$java_major" -lt 21 ]; then
+                echo "missing tool: java 21 (found java $java_version: install a JDK 21)"
+            fi
+            ;;
+        cargo | rustup | rustc)
+            command -v "$1" >/dev/null 2>&1 && return 0
+            if [ -x "$HOME/.cargo/bin/$1" ]; then
+                echo "missing tool: $1 (it is in $HOME/.cargo/bin, which is not on PATH: run . \"\$HOME/.cargo/env\" in this shell, then run again)"
+            else
+                echo "missing tool: $1 (install Rust with rustup)"
+            fi
+            ;;
+        kotlinc) command -v kotlinc >/dev/null 2>&1 || echo "missing tool: kotlinc (install Kotlin 2.4)" ;;
+        swiftc) command -v swiftc >/dev/null 2>&1 || echo "missing tool: swiftc (install Xcode, or the Xcode command line tools)" ;;
+        *) command -v "$1" >/dev/null 2>&1 || echo "missing tool: $1" ;;
+    esac
+}
+# host_tools: the tools of tools/ffi-host/run.sh (RQ_IOS_HOST_ONLY selects one language).
+host_tools() {
+    case "${RQ_IOS_HOST_ONLY:-}" in
+        swift) echo "cargo swiftc" ;;
+        kotlin) echo "cargo java kotlinc" ;;
+        *) echo "cargo java kotlinc swiftc" ;;
+    esac
+}
+# need_tools <tool>...: one line per problem in the log (and on the terminal
+# in the step toolchain), the reason, then 1. A later step calls it first, so
+# a missing tool stops the step before "command not found".
+need_tools() {
+    problems=""
+    names=""
+    for tool in "$@"; do
+        line=$(tool_problem "$tool")
+        [ -n "$line" ] || continue
+        if [ "$current" = toolchain ]; then tell "$line"; else echo "ffi-ios: $line"; fi
+        problems=$line
+        names="$names${names:+, }$tool"
+    done
+    [ -n "$names" ] || return 0
+    case "$names" in
+        *,*) why "missing tools: $names (one line each in $current.log)" ;;
+        *) why "$problems" ;;
+    esac
+    return 1
+}
+
 step_toolchain() {
+    # Every tool of the later steps, one line for each problem, before the
+    # Xcode checks.
+    # shellcheck disable=SC2046
+    need_tools rustup cargo rustc node $(host_tools | tr ' ' '\n' | grep -vx cargo) || return 1
+    [ -n "$sim_os" ] || { why "$sim_os_error"; return 1; }
     xcode_dir=$(xcode-select -p) || { why "xcode-select -p failed: install Xcode"; return 1; }
     echo "xcode-select: $xcode_dir"
     xcodebuild -version >"$report/data/xcodebuild.txt" 2>&1 || { why "xcodebuild -version failed"; return 1; }
@@ -274,9 +362,6 @@ step_toolchain() {
     cat "$report/data/runtimes.txt"
     grep -q "^iOS $sim_os " "$report/data/runtimes.txt" ||
         { why "no iOS $sim_os simulator runtime: install it in Xcode (Settings, Components), or give --sim-os"; return 1; }
-    for tool in rustup cargo rustc node; do
-        command -v "$tool" >/dev/null 2>&1 || { why "missing tool: $tool"; return 1; }
-    done
     # In the repository, so rust-toolchain.toml selects the pinned toolchain.
     rustc_version=$(cd "$repo" && rustc --version) || { why "rustc --version failed"; return 1; }
     installed=$(cd "$repo" && rustup target list --installed) || { why "rustup target list failed"; return 1; }
@@ -331,6 +416,7 @@ app_build() {
 }
 
 step_xcframework() {
+    need_tools cargo || return 1
     header=$repo/crates/rivqen-ffi/include/rivqen_stream.h
     export CARGO_TARGET_DIR="$build/cargo"
     rm -f "$build/native-libs.txt"
@@ -436,6 +522,8 @@ step_xcframework() {
 }
 
 step_macos_host() {
+    # shellcheck disable=SC2046
+    need_tools $(host_tools) || return 1
     # shellcheck disable=SC2086
     FFI_HOST_ONLY=${RQ_IOS_HOST_ONLY:-} $HOST
     code=$?
@@ -458,8 +546,10 @@ step_macos_host() {
 }
 
 step_ios_smoke() {
-    # Invariant: --sim-os is checked at the start, so the name always passes;
-    # the check guards a later change of SIM_TAG or of the name form.
+    [ -n "$sim_os" ] || { why "$sim_os_error"; return 1; }
+    # Invariant: sim_os is checked at the start (version_ok, also the version
+    # from simctl) and is not empty here, so the name always passes; the check
+    # guards a later change of SIM_TAG or of the name form.
     own_sim "$sim_name" || { why "refusing the simulator name $sim_name (only rivqen-p2-$SIM_TAG-<version>)"; return 1; }
     sim_lib=""
     for f in "$build"/RivqenFFI.xcframework/*simulator/librivqen_ffi.a; do
@@ -540,6 +630,8 @@ step_ios_smoke() {
 }
 
 step_ios_bench() {
+    [ -n "$sim_os" ] || { why "$sim_os_error"; return 1; }
+    need_tools cargo || return 1
     lab_dir=$(dirname "$lab_home")
     [ -d "$lab_dir" ] || { why "the volume of LAB_HOME ($lab_home) is not mounted: mount it or set LAB_HOME=/Volumes/<disk>/<dir>"; return 1; }
     if [ "${RQ_BENCH_QUICK:-0}" = 1 ]; then
@@ -561,6 +653,7 @@ step_ios_bench() {
 }
 
 step_android_r30() {
+    need_tools cargo || return 1
     ndk=""
     main_sdk=$(lab_value MAIN_SDK)
     for sdk in "${ANDROID_HOME:-}" "$main_sdk"; do

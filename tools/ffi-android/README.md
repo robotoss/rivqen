@@ -124,13 +124,17 @@ Mac runs the Android device run of this page and every iOS and Mac step of
 
 Do these steps one time:
 
-1. Install Xcode and the iOS 27.0 simulator runtime (Xcode, Settings,
-   Components).
+1. Install Xcode and an iOS simulator runtime (Xcode, Settings,
+   Components). Without `RQ_IOS_SIM_OS`, the run uses the newest available
+   one.
 2. Install NDK r30 `30.0.16138531` in the Android SDK
    (`sdkmanager "ndk;30.0.16138531"`). The script looks in `ANDROID_HOME`,
    then in `~/Library/Android/sdk`.
-3. Make sure that `rustup`, `node`, a JDK 21 and `kotlinc` 2.4 are on `PATH`.
-   The script adds a missing Rust target with `rustup` after a message.
+3. Make sure that `rustup`, `cargo`, `node`, a JDK 21 (`java`), `kotlinc` 2.4
+   and `swiftc` are on `PATH`. The step `toolchain` gives one line for each
+   missing tool. When `cargo` is only in `~/.cargo/bin`, run
+   `. "$HOME/.cargo/env"` in the shell first. The script adds a missing Rust
+   target with `rustup` after a message.
 4. Mount the lab volume of `LAB_HOME` (`tools/platform-spikes/lab-env.sh`).
    The benchmark writes its build there.
 

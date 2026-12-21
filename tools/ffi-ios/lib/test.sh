@@ -107,7 +107,18 @@ case "$1" in
     simctl)
         shift
         case "$1" in
-            list) printf -- '-- iOS 27.0 --\niOS 27.0 (24A434) - com.apple.CoreSimulator.SimRuntime.iOS-27-0\niOS 18.5 (22F77) - com.apple.CoreSimulator.SimRuntime.iOS-18-5\n' ;;
+            list)
+                # FAKE_RUNTIMES: the iOS versions; a trailing ! marks one unavailable.
+                echo "== Runtimes =="
+                for v in ${FAKE_RUNTIMES-27.0 18.5}; do
+                    id=com.apple.CoreSimulator.SimRuntime.iOS-$(echo "${v%!}" | tr . -)
+                    case "$v" in
+                        *!) echo "iOS ${v%!} (${v%!} - 24A434) - $id (unavailable, The path to the runtime bundle is missing)" ;;
+                        *) echo "iOS $v ($v - 24A434) - $id" ;;
+                    esac
+                done
+                echo "watchOS 40.0 (40.0 - 23R1) - com.apple.CoreSimulator.SimRuntime.watchOS-40-0"
+                ;;
             install) ;;
             get_app_container) echo "$FAKE_STATE/container" ;;
             terminate) ;;
@@ -136,6 +147,24 @@ case "$1" in
         ;;
     *) exit 1 ;;
 esac
+EOF
+# The tools of the later steps (tools/ffi-host): FAKE_JAVA is the version.
+fake java <<'EOF'
+#!/bin/sh
+echo "Picked up JAVA_TOOL_OPTIONS: -Dx=y" >&2
+echo "openjdk version \"${FAKE_JAVA:-21.0.5}\" 2025-10-21" >&2
+EOF
+fake kotlinc <<'EOF'
+#!/bin/sh
+echo "kotlinc $*" >>"$FAKE_STATE/calls"
+EOF
+fake swiftc <<'EOF'
+#!/bin/sh
+echo "swiftc $*" >>"$FAKE_STATE/calls"
+EOF
+fake node <<'EOF'
+#!/bin/sh
+echo v24.0.0
 EOF
 fake rustup <<'EOF'
 #!/bin/sh
@@ -248,7 +277,7 @@ echo "ffi-android device: report: $RQ_REPORT_ROOT/ffi-android-report-fake"
 EOF
 fake fake-ios <<'EOF'
 #!/bin/sh
-echo "ios RQ_BENCH_QUICK=${RQ_BENCH_QUICK:-}" >>"$FAKE_STATE/calls"
+echo "ios RQ_BENCH_QUICK=${RQ_BENCH_QUICK:-} RQ_IOS_SIM_OS=${RQ_IOS_SIM_OS:-} LAB_HOME=${LAB_HOME:-}" >>"$FAKE_STATE/calls"
 r=$RQ_REPORT_ROOT/ffi-ios-report-fake
 mkdir -p "$r"
 printf 'toolchain    pass     ok\nios-smoke    %s     smoke\nresult %s\n' "${FAKE_IOS:-pass}" "${FAKE_IOS:-pass}" >"$r/summary.txt"
@@ -555,6 +584,111 @@ expect_exit run_bench_needs_lab_volume 1 ios --only ios-bench &&
     { grep -q 'the volume of LAB_HOME' "$(report_dir)/summary.txt" && ! has_call '^bench' &&
         ok run_bench_needs_lab_volume || bad run_bench_needs_lab_volume "$(cat "$(report_dir)/summary.txt")"; }
 
+# --- run.sh: the simulator version -----------------------------------------------------
+setup
+export FAKE_RUNTIMES="27.1"
+if expect_exit run_only_runtime_is_chosen 0 ios; then
+    r=$(report_dir)
+    grep -q '^ffi-ios: iOS simulator 27.1: the newest available runtime' "$st/out.txt" &&
+        has_call 'sim LAB_SIM_TAG=ffi3 create 27.1' && has_call 'bench LAB_SIM_TAG=ffi warmup=200 docs=1000 ios-sim 27.1' &&
+        grep -q '"device": {"name": "rivqen-p2-ffi3-27.1"' "$r/report.json" &&
+        grep -q '"simulator": {"name": "rivqen-p2-ffi3-27.1", "os": "27.1"}' "$r/report.json" &&
+        ok run_only_runtime_is_chosen || bad run_only_runtime_is_chosen "version, name or bench"
+fi
+setup
+export FAKE_RUNTIMES="27.1 26.5 9.10 28.0!"
+expect_exit run_newest_available_runtime_is_chosen 0 ios --only ios-bench &&
+    { grep -q '^ffi-ios: iOS simulator 27.1: ' "$st/out.txt" && has_call 'ios-sim 27.1$' &&
+        ok run_newest_available_runtime_is_chosen || bad run_newest_available_runtime_is_chosen "$(cat "$st/out.txt")"; }
+setup
+export FAKE_RUNTIMES="27.1 27.10 27.9"
+expect_exit run_runtime_versions_compare_as_numbers 0 ios --only ios-bench &&
+    { has_call 'ios-sim 27.10$' && ok run_runtime_versions_compare_as_numbers || bad run_runtime_versions_compare_as_numbers "not 27.10"; }
+setup
+export FAKE_RUNTIMES="28.0!"
+if expect_exit run_no_runtime_fails_clearly 1 ios; then
+    msg="no available iOS simulator runtime in 'xcrun simctl list runtimes'"
+    grep -q "^ffi-ios: $msg" "$st/err.txt" &&
+        grep -q "^toolchain .*fail .*$msg" "$(report_dir)/summary.txt" &&
+        grep -q "^ios-smoke .*fail .*$msg" "$(report_dir)/summary.txt" &&
+        grep -q "^ios-bench .*fail .*$msg" "$(report_dir)/summary.txt" &&
+        [ "$(step_status xcframework)" = pass ] && [ "$(step_status android-r30)" = pass ] &&
+        ! has_call '^sim LAB_SIM_TAG=ffi3 create' && ! has_call '^bench' &&
+        ok run_no_runtime_fails_clearly || bad run_no_runtime_fails_clearly "$(cat "$(report_dir)/summary.txt")"
+fi
+setup
+export FAKE_RUNTIMES="27.1"
+expect_exit run_explicit_version_not_installed_fails 1 ios --only toolchain --sim-os 27.0 &&
+    { grep -q '^toolchain .*fail .*no iOS 27.0 simulator runtime' "$(report_dir)/summary.txt" &&
+        ! grep -q 'newest available' "$st/out.txt" &&
+        ok run_explicit_version_not_installed_fails || bad run_explicit_version_not_installed_fails "message"; }
+setup
+export RQ_IOS_SIM_OS=27.0
+expect_exit run_env_version_not_installed_fails 1 ios --only toolchain &&
+    { grep -q '^toolchain .*fail .*no iOS 27.0 simulator runtime' "$(report_dir)/summary.txt" &&
+        ok run_env_version_not_installed_fails || bad run_env_version_not_installed_fails "message"; }
+unset RQ_IOS_SIM_OS
+unset FAKE_RUNTIMES
+
+# --- run.sh: missing tools --------------------------------------------------------------
+# A PATH with the system commands but without java, kotlinc, swiftc and the
+# Rust tools; cargo is in $HOME/.cargo/bin (rustup installs it there).
+sysbin=$work/sysbin
+mkdir -p "$sysbin"
+for f in /usr/local/bin/* /usr/bin/* /bin/*; do
+    n=$(basename "$f")
+    case "$n" in java | javac | kotlin | kotlinc | swift | swiftc | cargo | rustup | rustc | node | git) continue ;; esac
+    [ -e "$sysbin/$n" ] || ln -s "$f" "$sysbin/$n"
+done
+minbin=$work/minbin
+mkdir -p "$minbin"
+for f in "$bin"/*; do
+    case "$(basename "$f")" in java | kotlinc | swiftc | cargo | rustup | rustc) ;; *) ln -s "$f" "$minbin/" ;; esac
+done
+ios_min() { # ios_min [args]: run.sh without the tools; HOME has .cargo/bin/cargo
+    mkdir -p "$st/home/.cargo/bin"
+    printf '#!/bin/sh\n' >"$st/home/.cargo/bin/cargo"
+    chmod +x "$st/home/.cargo/bin/cargo"
+    env PATH="$minbin:$sysbin" HOME="$st/home" FAKE_STATE="$st" FAKE_NM="$work/nm-good.txt" \
+        LAB_HOME="$st/vol/lab" ANDROID_HOME="$st/sdk" RQ_REPORT_ROOT="$st/out" RQ_IOS_BUILD_DIR="$st/build" \
+        RQ_IOS_SIM="$bin/fake-sim" RQ_IOS_BENCH="$bin/fake-bench" RQ_IOS_HOST="$bin/fake-host" \
+        RQ_IOS_BINDGEN="$bin/fake-bindgen" RQ_IOS_ANDROID_BUILD="$bin/fake-android-build" \
+        sh "$repo/tools/ffi-ios/run.sh" "$@" >"$st/out.txt" 2>"$st/err.txt"
+}
+setup
+if expect_exit run_missing_tools_one_line_each 1 ios_min; then
+    tl=$(report_dir)/toolchain.log
+    grep -qxF "ffi-ios: missing tool: cargo (it is in $st/home/.cargo/bin, which is not on PATH: run . \"\$HOME/.cargo/env\" in this shell, then run again)" "$st/out.txt" &&
+        grep -qxF 'ffi-ios: missing tool: rustup (install Rust with rustup)' "$st/out.txt" &&
+        grep -qxF 'ffi-ios: missing tool: kotlinc (install Kotlin 2.4)' "$st/out.txt" &&
+        grep -qxF 'ffi-ios: missing tool: java (install a JDK 21)' "$st/out.txt" &&
+        grep -qxF 'ffi-ios: missing tool: swiftc (install Xcode, or the Xcode command line tools)' "$st/out.txt" &&
+        [ "$(grep -c '^ffi-ios: missing tool: cargo' "$tl")" = 1 ] && ! grep -q 'command not found' "$st/out.txt" "$st/err.txt" "$(report_dir)"/*.log &&
+        grep -q '^toolchain .*fail .*missing tools: rustup, cargo, rustc, java, kotlinc, swiftc (one line each in toolchain.log)$' "$(report_dir)/summary.txt" &&
+        grep -q '^macos-host .*fail .*missing tools: cargo, java, kotlinc, swiftc' "$(report_dir)/summary.txt" &&
+        grep -qF 'missing tool: cargo (it is in' "$(report_dir)/summary.txt" &&
+        grep -q '^xcframework .*fail .*missing tool: cargo' "$(report_dir)/summary.txt" &&
+        ! has_call '^host' && ! has_call '^cargo' && ! has_call '^xcode-select' &&
+        ok run_missing_tools_one_line_each || bad run_missing_tools_one_line_each "$(cat "$st/out.txt")"
+fi
+setup
+export FAKE_JAVA=17.0.2
+expect_exit run_old_java_fails 1 ios --only toolchain &&
+    { grep -qF 'missing tool: java 21 (found java 17.0.2: install a JDK 21)' "$st/out.txt" &&
+        ok run_old_java_fails || bad run_old_java_fails "$(cat "$st/out.txt")"; }
+setup
+export FAKE_JAVA=1.8.0_402
+expect_exit run_java_8_fails 1 ios --only toolchain &&
+    { grep -qF 'found java 1.8.0_402' "$st/out.txt" && ok run_java_8_fails || bad run_java_8_fails "$(cat "$st/out.txt")"; }
+setup
+export FAKE_JAVA=25
+expect_exit run_newer_java_passes 0 ios --only toolchain && ok run_newer_java_passes
+unset FAKE_JAVA
+setup
+export RQ_IOS_HOST_ONLY=swift FAKE_JAVA=11
+expect_exit run_swift_only_host_needs_no_java 0 ios --only toolchain && ok run_swift_only_host_needs_no_java
+unset RQ_IOS_HOST_ONLY FAKE_JAVA
+
 # --- mac.sh ------------------------------------------------------------------------
 summary_file() {
     ls "$st"/out/ffi-mobile-summary-*.txt 2>/dev/null | head -n 1
@@ -576,7 +710,7 @@ export FAKE_ADB_DEVICES="emulator-5554 R58N123" RQ_BENCH_QUICK=1
 if expect_exit mac_device_runs_both 0 mac; then
     f=$(summary_file)
     grep -q "^android-device  pass     $st/out/ffi-android-report-fake\$" "$f" && has_call "^device RQ_ADB=adb RQ_BENCH_QUICK=1 RQ_ANDROID_SERIAL=R58N123\$" &&
-        has_call '^ios RQ_BENCH_QUICK=1$' && ok mac_device_runs_both || bad mac_device_runs_both "$(tr '\n' ';' <"$f")"
+        has_call '^ios RQ_BENCH_QUICK=1 ' && ok mac_device_runs_both || bad mac_device_runs_both "$(tr '\n' ';' <"$f")"
 fi
 unset RQ_BENCH_QUICK
 setup
@@ -675,6 +809,12 @@ expect_exit mac_report_dir_in_repo_outside_out_stops 2 \
     { grep -q "^ffi-mobile: the report directory $tree/docs is in the repository but not below $tree/out: " "$st/err.txt" &&
         ! has_call '^device' && ! has_call '^ios' && ! has_call '^adb' &&
         ok mac_report_dir_in_repo_outside_out_stops || bad mac_report_dir_in_repo_outside_out_stops "message or a step ran"; }
+setup
+export RQ_IOS_SIM_OS=26.5 LAB_HOME=/Volumes/Lab/rivqen-lab
+expect_exit mac_passes_sim_os_and_lab_home 0 mac &&
+    { has_call '^ios .* RQ_IOS_SIM_OS=26.5 LAB_HOME=/Volumes/Lab/rivqen-lab$' &&
+        ok mac_passes_sim_os_and_lab_home || bad mac_passes_sim_os_and_lab_home "$(grep '^ios' "$st/calls")"; }
+unset RQ_IOS_SIM_OS LAB_HOME
 setup
 expect_exit mac_skip_line_names_the_lab_emulator 0 mac &&
     { grep -q 'LAB_PORT=5600 sh tools/platform-spikes/lab/emulator.sh start 37' "$(summary_file)" &&

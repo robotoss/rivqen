@@ -17,12 +17,14 @@
 #   $HOME/Library/Android/sdk), RQ_ANDROID_SERIAL (when several devices other
 #   than emulator-5554 are attached; with one such device, mac.sh passes it to
 #   device.sh), RQ_REPORT_ROOT (default <repository>/out).
-# Exit code: 0 when every step that ran passed, 1 otherwise, 2 for a usage error.
+# The commit id in the summary is the line of out/commit.txt (H-187: no git).
+# Exit code: 0 when every step that ran passed, 1 otherwise, 2 for a usage
+# error or a report directory in the repository but not below out/.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
-RQ_GIT_WHO=ffi-mobile
-. "$repo/tools/ffi-android/lib/git.sh"
+RQ_WHO=ffi-mobile
+. "$repo/tools/ffi-android/lib/repo.sh"
 # Test seams (tools/ffi-ios/lib/test.sh).
 DEVICE=${RQ_MOBILE_DEVICE:-sh $repo/tools/ffi-android/device.sh}
 IOS=${RQ_MOBILE_IOS:-sh $repo/tools/ffi-ios/run.sh}
@@ -35,13 +37,18 @@ case "${1:-}" in
     *) echo "usage: sh tools/ffi-mobile/mac.sh (no arguments; see the file header for the environment)" >&2; exit 2 ;;
 esac
 
-# Before any step: a repository that git refuses stops the run here, with
-# the message of git (the steps call git too).
-commit=$(rq_git "$repo" rev-parse --short HEAD) || { echo "ffi-mobile: cannot read the commit with git" >&2; exit 1; }
+# No git (H-187): the commit id is the line of out/commit.txt, else
+# "unknown" with a warning; the run goes on.
+commit=$(rq_commit "$repo")
 
 root=${RQ_REPORT_ROOT:-$repo/out}
 mkdir -p "$root" || { echo "ffi-mobile: cannot make $root" >&2; exit 1; }
 root=$(cd "$root" && pwd)
+# No git (H-187): a directory in the repository must be below out/.
+rq_dir_allowed "$repo" "$root" || {
+    echo "ffi-mobile: the report directory $root is in the repository but not below $repo/out: set RQ_REPORT_ROOT to a directory below out/ or outside the repository" >&2
+    exit 2
+}
 export RQ_REPORT_ROOT="$root"
 stamp=$(date +%Y%m%d-%H%M)
 summary=$root/ffi-mobile-summary-$stamp.txt

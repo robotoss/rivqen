@@ -123,31 +123,18 @@ expect elf_load_without_align_fails 1 "has no align field" elf "$work/noalign"
 
 expect elf_missing_file_is_usage_error 2 "no file" elf "$work/does-not-exist"
 
-# --- git (lib/git.sh, and its use in build.sh and kit.sh) ---------------------
-# A fake git first on PATH: "dubious" fails as git does for a repository of
-# another user (exit 128); "notignored" answers "not ignored" (exit 1) and
-# gives a commit; "ok" answers "ignored" and gives a commit.
+# --- no git (H-187): lib/repo.sh, and its use in build.sh and kit.sh --------
+# A fake git first on PATH: a call writes a mark and fails. No script may call
+# git (on the Mac git refuses the repository of the shared disk).
 fake=$work/fake
 mkdir -p "$fake"
-cat >"$fake/git" <<'GIT'
+cat >"$fake/git" <<GIT
 #!/bin/sh
-case "${FAKE_GIT:-dubious}" in
-    dubious)
-        echo "fatal: detected dubious ownership in repository at '$2'" >&2
-        echo "To add an exception for this directory, call:" >&2
-        echo "" >&2
-        echo "	git config --global --add safe.directory $2" >&2
-        exit 128
-        ;;
-esac
-case "$3" in
-    check-ignore) [ "$FAKE_GIT" = ok ] ;;
-    rev-parse) echo abc1234 ;;
-    status) ;;
-    *) exit 0 ;;
-esac
+echo "git \$*" >>"$work/git-called"
+echo "fake git: called with \$*" >&2
+exit 99
 GIT
-for tool in cargo rustc java kotlinc unzip llvm-objcopy llvm-objdump; do
+for tool in cargo rustc java kotlinc unzip gzip llvm-objcopy llvm-objdump llvm-nm llvm-ar; do
     printf '#!/bin/sh\necho "fake %s $*"\n' "$tool" >"$fake/$tool"
 done
 chmod +x "$fake"/*
@@ -155,54 +142,123 @@ mkdir -p "$fake/clang"
 : >"$fake/d8.jar"
 : >"$fake/android.jar"
 : >"$fake/kotlin-stdlib.jar"
-# Copies of the scripts in a small tree: their default build directories are
-# in that tree, not in this checkout.
+no_git() { # no_git <case name>: fails the case when a script called git
+    if [ -e "$work/git-called" ]; then
+        echo "FAIL $1: git was called: $(cat "$work/git-called")"
+        failed=$((failed + 1))
+        rm -f "$work/git-called"
+    fi
+}
+# Copies of the scripts in a small tree: their default directories are in
+# that tree, not in this checkout.
 tree=$work/tree
 mkdir -p "$tree/tools/ffi-android/lib"
 cp "$repo/tools/ffi-android/build.sh" "$repo/tools/ffi-android/kit.sh" "$tree/tools/ffi-android/"
-cp "$here/toolchain.sh" "$here/git.sh" "$tree/tools/ffi-android/lib/"
-in_tree() { # in_tree <git mode> <script> [args]
-    mode=$1
-    shift
-    env PATH="$fake:$PATH" FAKE_GIT="$mode" RQ_ANDROID_CLANG_DIR="$fake/clang" RQ_ANDROID_LLVM_DIR="$fake" \
+cp "$here/toolchain.sh" "$here/repo.sh" "$tree/tools/ffi-android/lib/"
+t=$tree/tools/ffi-android
+in_tree() { # in_tree [NAME=value]... sh <script> [args]: with the fake tools (RQ_JNA_AAR stops kit.sh before a download)
+    env PATH="$fake:$PATH" RQ_ANDROID_CLANG_DIR="$fake/clang" RQ_ANDROID_LLVM_DIR="$fake" \
         RQ_D8_JAR="$fake/d8.jar" RQ_ANDROID_JAR="$fake/android.jar" KOTLIN_STDLIB="$fake/kotlin-stdlib.jar" \
-        sh "$tree/tools/ffi-android/$@"
+        RQ_JNA_AAR="$work/no-such.aar" "$@"
 }
-hint="git config --global --add safe.directory $tree"
-expect build_git_dubious_ownership_stops 1 "$hint" in_tree dubious build.sh
-grep -q "^ffi-android: git rev-parse failed (exit 128) in $tree:\$" "$work/err" &&
-    grep -q "^    fatal: detected dubious ownership in repository at '$tree'\$" "$work/err" &&
-    ! grep -q 'does not ignore' "$work/err" && [ ! -e "$tree/target" ] ||
-    { echo "FAIL build_git_dubious_message: $(cat "$work/err")"; failed=$((failed + 1)); }
-expect build_dir_not_ignored_fails 1 "the build directory $tree/target/ffi-android is in the repository and git does not ignore it" \
-    in_tree notignored build.sh
-expect kit_git_dubious_ownership_stops 1 "$hint" in_tree dubious kit.sh
-grep -q "^ffi-android-kit: git rev-parse failed (exit 128) in $tree:\$" "$work/err" &&
-    ! grep -q 'does not ignore' "$work/err" && [ ! -e "$tree/out" ] ||
-    { echo "FAIL kit_git_dubious_message: $(cat "$work/err")"; failed=$((failed + 1)); }
-expect kit_dir_not_ignored_fails 1 "$tree/target/ffi-android-kit is in the repository and git does not ignore it" \
-    in_tree notignored kit.sh
+runs() { # runs <args of in_tree>: the output in out/err; the exit code is not checked
+    in_tree "$@" >"$work/out" 2>"$work/err" || true
+}
+has() { # has <case> <fixed text>: the case fails when err has no such line part
+    if grep -qF -- "$2" "$work/err"; then
+        echo "PASS $1"
+        passed=$((passed + 1))
+    else
+        echo "FAIL $1: stderr has no '$2'"
+        sed 's/^/     /' "$work/err"
+        failed=$((failed + 1))
+    fi
+}
+hasnt() { # hasnt <case> <fixed text>
+    if grep -qF -- "$2" "$work/err"; then
+        echo "FAIL $1: stderr has '$2'"
+        sed 's/^/     /' "$work/err"
+        failed=$((failed + 1))
+    else
+        echo "PASS $1"
+        passed=$((passed + 1))
+    fi
+}
+for script in build.sh kit.sh; do
+    rm -rf "$tree/out" "$tree/target"
+    runs sh "$t/$script"
+    has "${script%.sh}_commit_file_missing_warns" "warning: $tree/out/commit.txt is missing; commit: unknown"
+    hasnt "${script%.sh}_default_dir_allowed" "not below $tree/out"
+    no_git "${script%.sh}_commit_file_missing_no_git"
+    mkdir -p "$tree/out"
+    echo 0123abcd >"$tree/out/commit.txt"
+    runs sh "$t/$script"
+    hasnt "${script%.sh}_commit_file_present_no_warning" "commit: unknown"
+    no_git "${script%.sh}_commit_file_present_no_git"
+    echo 'not-a-commit' >"$tree/out/commit.txt"
+    runs sh "$t/$script"
+    has "${script%.sh}_commit_file_malformed_warns" "is not one line with a commit id"
+    no_git "${script%.sh}_commit_file_malformed_no_git"
+done
+expect build_dir_in_repo_outside_out_stops 1 \
+    "the build directory $tree/target/x is in the repository but not below $tree/out" \
+    in_tree RQ_ANDROID_BUILD_DIR="$tree/target/x" sh "$t/build.sh"
+no_git build_dir_in_repo_outside_out_no_git
+expect build_dir_outside_repo_allowed_no_message 1 "" in_tree RQ_ANDROID_BUILD_DIR="$work/elsewhere" sh "$t/build.sh"
+! grep -q 'not below' "$work/err" || { echo "FAIL build_dir_outside_repo_allowed: refused"; failed=$((failed + 1)); }
+expect kit_out_in_repo_outside_out_stops 1 "$tree/docs/kit is in the repository but not below $tree/out" \
+    in_tree sh "$t/kit.sh" --out "$tree/docs/kit"
+[ ! -e "$tree/docs" ] || { echo "FAIL kit_out_refused_is_not_made"; failed=$((failed + 1)); }
+expect kit_build_dir_in_repo_outside_out_stops 1 "$tree/target/kit is in the repository but not below $tree/out" \
+    in_tree RQ_KIT_BUILD_DIR="$tree/target/kit" sh "$t/kit.sh"
+expect kit_out_is_repository_stops 1 "$tree is in the repository but not below $tree/out" \
+    in_tree sh "$t/kit.sh" --out "$tree"
+no_git kit_dirs_no_git
 
-# rq_git itself: 0 and 1 (no message) are answers; anything else stops.
-rq() { # rq <git mode> <git arguments...>: the status of rq_git, or of the stop
-    mode=$1
-    shift
-    env PATH="$fake:$PATH" FAKE_GIT="$mode" RQ_GIT_WHO=t sh -c '. "$1"; shift; rq_git /r "$@"; echo "returned $?"' \
-        sh "$here/git.sh" "$@"
+# rq_commit and rq_dir_allowed themselves.
+commit_of() { # commit_of <file content, printf format>: rq_commit of a repository with that out/commit.txt
+    rm -rf "$work/r"
+    mkdir -p "$work/r/out"
+    printf "$1" >"$work/r/out/commit.txt"
+    RQ_WHO=t sh -c '. "$1"; rq_commit "$2"' sh "$here/repo.sh" "$work/r"
 }
-expect git_helper_answer_yes 0 "" rq ok check-ignore -q /r/x
-grep -q '^returned 0$' "$work/out" || { echo "FAIL git_helper_answer_yes_returns"; failed=$((failed + 1)); }
-expect git_helper_answer_no 0 "" rq notignored check-ignore -q /r/x
-grep -q '^returned 1$' "$work/out" || { echo "FAIL git_helper_answer_no_returns"; failed=$((failed + 1)); }
-expect git_helper_error_stops 1 "git config --global --add safe.directory /r" rq dubious rev-parse HEAD
-! grep -q '^returned' "$work/out" || { echo "FAIL git_helper_error_does_not_return"; failed=$((failed + 1)); }
-printf '#!/bin/sh\necho "fatal: not a git repository" >&2\nexit 128\n' >"$work/notrepo-git"
-mkdir -p "$work/notrepo"
-mv "$work/notrepo-git" "$work/notrepo/git"
-chmod +x "$work/notrepo/git"
-expect git_helper_other_error_no_hint 1 "fatal: not a git repository" \
-    env PATH="$work/notrepo:$PATH" RQ_GIT_WHO=t sh -c '. "$1"; rq_git /r rev-parse HEAD' sh "$here/git.sh"
-! grep -q 'safe.directory' "$work/err" || { echo "FAIL git_helper_other_error_no_hint: hint printed"; failed=$((failed + 1)); }
+commit_is() { # commit_is <case> <file content> <want id> <want warning: yes or no>
+    if got=$(commit_of "$2" 2>"$work/err") && [ "$got" = "$3" ] &&
+        { [ "$4" = yes ] && grep -q '^t: warning: .*; commit: unknown$' "$work/err" ||
+            { [ "$4" = no ] && [ ! -s "$work/err" ]; }; }; then
+        echo "PASS $1"
+        passed=$((passed + 1))
+    else
+        echo "FAIL $1: got '$got', stderr: $(cat "$work/err")"
+        failed=$((failed + 1))
+    fi
+}
+commit_is commit_short_id 'abc1234\n' abc1234 no
+commit_is commit_full_id '0123456789abcdef0123456789abcdef01234567\n' 0123456789abcdef0123456789abcdef01234567 no
+commit_is commit_without_newline 'abc1234' abc1234 no
+commit_is commit_spaces_and_cr_removed '  abc1234 \r\n' abc1234 no
+commit_is commit_empty_file '' unknown yes
+commit_is commit_blank_line '  \n' unknown yes
+commit_is commit_too_short 'abc123\n' unknown yes
+commit_is commit_too_long '0123456789abcdef0123456789abcdef012345678\n' unknown yes
+commit_is commit_upper_case 'ABC1234\n' unknown yes
+commit_is commit_dirty_suffix 'abc1234-dirty\n' unknown yes
+commit_is commit_two_lines 'abc1234\ndef5678\n' unknown yes
+rm -rf "$work/r"
+mkdir -p "$work/r"
+expect commit_missing_file_warns 0 "t: warning: $work/r/out/commit.txt is missing; commit: unknown" \
+    env RQ_WHO=t sh -c '. "$1"; rq_commit "$2"' sh "$here/repo.sh" "$work/r"
+[ "$(cat "$work/out")" = unknown ] || { echo "FAIL commit_missing_file_is_unknown"; failed=$((failed + 1)); }
+
+allowed() { sh -c '. "$1"; rq_dir_allowed "$2" "$3"' sh "$here/repo.sh" "$@"; }
+expect dir_outside_repository_allowed 0 "" allowed /r /elsewhere/build
+expect dir_out_allowed 0 "" allowed /r /r/out
+expect dir_below_out_allowed 0 "" allowed /r /r/out/ffi-ios-build
+expect dir_repository_refused 1 "" allowed /r /r
+expect dir_target_refused 1 "" allowed /r /r/target/ffi-android
+expect dir_outside_named_like_out_refused 1 "" allowed /r /r/outside
+expect dir_sibling_with_repository_prefix_allowed 0 "" allowed /r /r2/out
+expect gitignore_ignores_out 0 "" grep -qx '/out/' "$repo/.gitignore"
 
 echo "ffi-android lib tests: $passed passed, $failed failed"
 [ "$failed" -eq 0 ]

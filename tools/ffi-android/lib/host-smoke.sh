@@ -14,7 +14,7 @@
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../.." && pwd)
-build=${RQ_KIT_BUILD_DIR:-$repo/target/ffi-android-kit}
+build=${RQ_KIT_BUILD_DIR:-$repo/out/ffi-android-kit-build}
 jna_sha256=4fb141dd8ef6b0585ffceea4bc49602fbc6312fa977e2c488794ea3e6aafecae
 jna_url=https://repo1.maven.org/maven2/net/java/dev/jna/jna/5.19.1/jna-5.19.1.jar
 

@@ -23,7 +23,12 @@
 #   RQ_ANDROID_ABIS        default "arm64-v8a x86_64"
 #   RQ_ANDROID_VARIANTS    default "legacy default" (legacy: features legacy,jni;
 #                          default: feature jni)
-#   RQ_ANDROID_BUILD_DIR   default <repository>/target/ffi-android (git ignores it)
+#   RQ_ANDROID_BUILD_DIR   default <repository>/out/ffi-android-build; a directory in
+#                          the repository must be below out/ (the root .gitignore
+#                          has /out/)
+#
+# build.sh never calls git (H-187). The commit id in sizes.json is the line of
+# <repository>/out/commit.txt, else "unknown" with a warning.
 #
 # Output in RQ_ANDROID_BUILD_DIR: cargo/ (the cargo target dir),
 # unstripped/<variant>/<abi>/librivqen_ffi.so, jniLibs/<variant>/<abi>/librivqen_ffi.so
@@ -33,8 +38,8 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 . "$here/lib/toolchain.sh"
-RQ_GIT_WHO=ffi-android
-. "$here/lib/git.sh"
+RQ_WHO=ffi-android
+. "$here/lib/repo.sh"
 
 fail() {
     echo "ffi-android: $*" >&2
@@ -81,13 +86,9 @@ if [ "$probe" = yes ]; then
     exit 0
 fi
 
-# The commit of the build, read before any build: a repository that git
-# refuses (for example "dubious ownership") stops the script here.
-commit=$(rq_git "$repo" rev-parse --short HEAD) || fail "cannot read the commit with git"
-porcelain=$(rq_git "$repo" status --porcelain) || fail "cannot read the commit with git"
-if [ -n "$porcelain" ]; then
-    commit="$commit-dirty"
-fi
+# The commit of the build: the line of out/commit.txt, else "unknown" with a
+# warning (no git, H-187).
+commit=$(rq_commit "$repo")
 
 # --- tools (fail on any missing tool; nothing is downloaded) ----------------
 command -v cargo >/dev/null 2>&1 || fail "missing tool: cargo"
@@ -103,17 +104,11 @@ ar=$(rq_find_llvm llvm-ar)
 [ -n "$ar" ] || fail "missing tool: llvm-ar (set RQ_ANDROID_LLVM_DIR)"
 
 # --- build directory: out of the source tree --------------------------------
-build=${RQ_ANDROID_BUILD_DIR:-$repo/target/ffi-android}
+build=${RQ_ANDROID_BUILD_DIR:-$repo/out/ffi-android-build}
 mkdir -p "$build"
 build=$(cd "$build" && pwd)
-case "$build/" in
-    "$repo"/*)
-        # rq_git stops with the message of git when git fails (also when git is
-        # missing); a return of 1 is the answer "not ignored".
-        rq_git "$repo" check-ignore -q "$build" ||
-            fail "the build directory $build is in the repository and git does not ignore it"
-        ;;
-esac
+rq_dir_allowed "$repo" "$build" ||
+    fail "the build directory $build is in the repository but not below $repo/out: use a directory below out/ or outside the repository"
 
 header="$repo/crates/rivqen-ffi/include/rivqen_stream.h"
 jnirs="$repo/crates/rivqen-ffi/src/abi/jni.rs"

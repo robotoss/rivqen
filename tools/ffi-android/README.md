@@ -44,10 +44,11 @@ The script stops with exit status 1 at the first build that fails a check.
    --strip-all`) and of the stripped file after `gzip -9 -n`, in bytes.
 
 `lib/test.sh` tests the two checkers on the fixture lists in `lib/fixtures/`
-and on names from the real header and `jni.rs`. It also tests `lib/git.sh`
-with a fake git, alone and through `build.sh` and `kit.sh`: a repository that
-git refuses, and a build directory that git does not ignore. It needs no
-compiler.
+and on names from the real header and `jni.rs`. It also tests `lib/repo.sh`,
+alone and through `build.sh` and `kit.sh`: `out/commit.txt` present, missing
+and malformed, and the directory rule. A fake git on `PATH` fails the test
+when a script calls it. A case checks that the root `.gitignore` has the line
+`/out/`. It needs no compiler.
 
 ## Run
 
@@ -77,10 +78,9 @@ when it finds none. It builds nothing.
 
 ## Output
 
-All output goes to `RQ_ANDROID_BUILD_DIR`, default `target/ffi-android/` of
-the repository (git ignores `target/`). The script refuses a build directory in
-the repository that git does not ignore. An outer `CARGO_TARGET_DIR` does not
-apply.
+All output goes to `RQ_ANDROID_BUILD_DIR`, default `out/ffi-android-build/`
+of the repository. An outer `CARGO_TARGET_DIR` does not apply. See
+[No git](#no-git) for the directory rule and the commit id.
 
 | Path | Content |
 |---|---|
@@ -136,7 +136,8 @@ Do these steps one time:
 
 Do these steps for each run:
 
-1. Get the branch: `git fetch origin && git checkout wp/WP-09 && git pull --ff-only`.
+1. Make sure that the architect has put `wp/WP-09` on the shared disk and
+   written `out/commit.txt` (see [No git](#no-git)).
 2. Make sure that the kit is in `out/ffi-android-kit/` (see [The kit](#the-kit)).
 3. Connect a phone with USB debugging on, or start the lab emulator on port
    5600: `LAB_PORT=5600 sh tools/platform-spikes/lab/emulator.sh start 37`.
@@ -149,9 +150,9 @@ Do these steps for each run:
 
 `mac.sh` does these steps:
 
-1. It reads the commit with git. If git refuses the repository, it stops
-   before any step and prints the message of git (see
-   [Git refuses the repository](#git-refuses-the-repository)).
+1. It reads the commit id from `out/commit.txt` (see [No git](#no-git)).
+   Without a valid id, it prints a warning and writes `commit unknown` in
+   the summary. The run goes on.
 2. It looks at the online devices of `adb devices` other than
    `emulator-5554`. With one such device, it runs
    `sh tools/ffi-android/device.sh` with `RQ_ANDROID_SERIAL` set to it. With
@@ -165,18 +166,24 @@ The reports go to `out/`: `out/ffi-android-report-<model>-<date>/` and
 `out/ffi-ios-report-<date>/`. The exit status is 0 only when each step that
 ran passed.
 
-### Git refuses the repository
+### No git
 
-`build.sh`, `kit.sh`, `tools/ffi-ios/run.sh` and `tools/ffi-mobile/mac.sh`
-call git through `lib/git.sh`. When git fails, the script prints the message
-of git and stops with exit status 1. On a shared disk that another user owns,
-git says `detected dubious ownership`. Then the script also prints the command
-that allows the repository. The script does not run it. Do these steps:
+<Badge type="info" text="DESIGN" /> H-187. On the Mac, the repository is on a
+shared disk that another user owns, and git refuses it. So `build.sh`,
+`kit.sh`, `device.sh`, `tools/ffi-ios/run.sh` and `tools/ffi-mobile/mac.sh`
+do not call git. `lib/repo.sh` gives them two rules:
 
-1. Make sure that you trust the repository.
-2. Run `git config --global --add safe.directory <repository>` (the script
-   prints the path).
-3. Run the script again.
+- **Commit id.** The scripts read it from `out/commit.txt`: one line, 7 to 40
+  characters `0-9` and `a-f`. The architect writes the file in the sandbox
+  before each Mac run: `git rev-parse --short HEAD >out/commit.txt`. When the
+  file is missing, empty or malformed, the script prints a warning line that
+  ends with `commit: unknown`, uses `unknown` and goes on. The id has no
+  `-dirty` mark.
+- **Directories.** A build, kit or report directory must be outside the
+  repository, or `out/` or below it (the root `.gitignore` has `/out/`). For
+  any other path in the repository, the script stops with a line that names
+  the directory (exit status 1 for `build.sh` and `kit.sh`, 2 for `run.sh`
+  and `mac.sh`).
 
 ## Run on a device
 
@@ -188,8 +195,9 @@ and writes a report. `device.sh` needs only `sh` and `adb`.
 ### The kit
 
 `sh tools/ffi-android/kit.sh [--out DIR]` writes the kit to
-`out/ffi-android-kit/` (default). Git must ignore the directory. The script
-replaces an older kit, and refuses a directory that has other files.
+`out/ffi-android-kit/` (default). In the repository, the kit directory and
+`RQ_KIT_BUILD_DIR` (default `out/ffi-android-kit-build/`) must be below `out/`
+(see [No git](#no-git)). The script replaces an older kit, and refuses a directory that has other files.
 
 | Path | Content |
 |---|---|
@@ -256,7 +264,8 @@ and the C ABI moves the bytes (FFI §8.4). The check
 
 Do these steps one time:
 
-1. Get the branch: `git fetch origin && git checkout wp/WP-09 && git pull --ff-only`.
+1. Make sure that the architect has put `wp/WP-09` on the shared disk and
+   written `out/commit.txt` (see [No git](#no-git)).
 2. Get the kit. The architect builds it in the sandbox into
    `out/ffi-android-kit/` on the shared disk. To build it on the Mac, do
    these steps:
@@ -267,8 +276,6 @@ Do these steps one time:
       `PATH`. If `kotlinc` is not the standard distribution, set
       `KOTLIN_STDLIB`.
    4. Run `sh tools/ffi-android/kit.sh`.
-3. Make sure that git ignores `out/`: `git check-ignore out/ffi-android-kit`
-   must print the path.
 
 Do these steps for each run:
 

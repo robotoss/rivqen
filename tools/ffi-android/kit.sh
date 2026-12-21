@@ -8,7 +8,7 @@
 #
 # Usage: sh tools/ffi-android/kit.sh [--out DIR]
 #
-# Kit layout (default DIR: out/ffi-android-kit; git must ignore it):
+# Kit layout (default DIR: out/ffi-android-kit; in the repository only below out/):
 #   lib/<abi>/librivqen_ffi.so    the stripped legacy build of build.sh (features legacy,jni)
 #   lib/<abi>/libjnidispatch.so   JNA 5.19.1, from the Maven Central AAR (SHA-256 pinned)
 #   lib/<abi>/libffi_bench.so     the ffi-bench library (release, stripped)
@@ -20,7 +20,7 @@
 #
 # Environment:
 #   RQ_KIT_ABIS          default "arm64-v8a x86_64"
-#   RQ_KIT_BUILD_DIR     work directory, default <repository>/target/ffi-android-kit
+#   RQ_KIT_BUILD_DIR     work directory, default <repository>/out/ffi-android-kit-build
 #   RQ_D8_JAR            d8.jar; default the newest $ANDROID_HOME/build-tools/*/lib/d8.jar,
 #                        else $HOME/.local/android/android-16/lib/d8.jar (the sandbox)
 #   RQ_ANDROID_JAR       android.jar; default the newest $ANDROID_HOME/platforms/*/android.jar,
@@ -34,8 +34,8 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 . "$here/lib/toolchain.sh"
-RQ_GIT_WHO=ffi-android-kit
-. "$here/lib/git.sh"
+RQ_WHO=ffi-android-kit
+. "$here/lib/repo.sh"
 
 jna_version=5.19.1
 # The AAR of JNA 5.19.1 on Maven Central. The SHA-256 is the value of
@@ -82,7 +82,7 @@ for abi in $abis; do
 done
 
 # --- tools ----------------------------------------------------------------
-for tool in cargo rustc java kotlinc unzip git; do
+for tool in cargo rustc java kotlinc unzip; do
     command -v "$tool" >/dev/null 2>&1 || fail "missing tool: $tool"
 done
 if command -v sha256sum >/dev/null 2>&1; then
@@ -137,7 +137,7 @@ d8() {
 }
 
 # --- directories --------------------------------------------------------------
-build=${RQ_KIT_BUILD_DIR:-$repo/target/ffi-android-kit}
+build=${RQ_KIT_BUILD_DIR:-$repo/out/ffi-android-kit-build}
 absolute() { # absolute <path>: the path from /, without making it
     if [ -d "$1" ]; then
         (cd "$1" && pwd)
@@ -149,25 +149,14 @@ absolute() { # absolute <path>: the path from /, without making it
 }
 build=$(absolute "$build")
 out=$(absolute "$out")
-# The commit of the build, read before any build: a repository that git
-# refuses (for example "dubious ownership") stops the script here.
-commit=$(rq_git "$repo" rev-parse --short HEAD) || fail "cannot read the commit with git"
-porcelain=$(rq_git "$repo" status --porcelain) || fail "cannot read the commit with git"
-if [ -n "$porcelain" ]; then
-    commit="$commit-dirty"
-fi
+# The commit of the build: the line of out/commit.txt, else "unknown" with a
+# warning (no git, H-187).
+commit=$(rq_commit "$repo")
 
-inside_repo() {
-    case "$1/" in "$repo"/*) return 0 ;; *) return 1 ;; esac
-}
 for dir in "$build" "$out"; do
-    if inside_repo "$dir"; then
-        # rq_git stops with the message of git when git fails; 1 is "not ignored".
-        rq_git "$repo" check-ignore -q "$dir" ||
-            fail "$dir is in the repository and git does not ignore it"
-    fi
+    rq_dir_allowed "$repo" "$dir" ||
+        fail "$dir is in the repository but not below $repo/out: use a directory below out/ or outside the repository"
 done
-[ "$out" != "$repo" ] || fail "the kit directory cannot be the repository"
 mkdir -p "$build" "$out"
 # A kit directory is replaced only when it is empty or an older kit.
 if [ -n "$(ls -A "$out")" ]; then
@@ -236,8 +225,8 @@ use_target() { # use_target <abi>
 
 # --- 2. the library (build.sh, variant legacy) -------------------------------
 say "build librivqen_ffi.so (tools/ffi-android/build.sh, variant legacy)"
-# build.sh uses its own build directory (RQ_ANDROID_BUILD_DIR, default target/ffi-android).
-android_build=${RQ_ANDROID_BUILD_DIR:-$repo/target/ffi-android}
+# build.sh uses its own build directory (RQ_ANDROID_BUILD_DIR, default out/ffi-android-build).
+android_build=${RQ_ANDROID_BUILD_DIR:-$repo/out/ffi-android-build}
 RQ_ANDROID_ABIS="$abis" RQ_ANDROID_VARIANTS=legacy RQ_ANDROID_BUILD_DIR="$android_build" \
     sh "$here/build.sh" || fail "build.sh failed"
 compiler=$(sed -n 's/^  "compiler": "\(.*\)",$/\1/p' "$android_build/sizes.json")

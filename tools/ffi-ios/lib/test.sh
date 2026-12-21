@@ -4,8 +4,9 @@
 #
 # Tests of tools/ffi-ios/run.sh, tools/ffi-mobile/mac.sh and
 # lib/check-archive.sh without a Mac (WP-09 S3 T-07). Fake uname, xcrun,
-# xcodebuild, xcode-select, rustup, cargo, codesign, plutil and adb go first on
-# PATH; fake sim.sh, ffi-bench, ffi-host, ffi-bindgen, Android build and
+# xcodebuild, xcode-select, rustup, cargo, codesign, plutil, adb and git go
+# first on PATH (the fake git marks the case as failed: the scripts never call
+# git, H-187); fake sim.sh, ffi-bench, ffi-host, ffi-bindgen, Android build and
 # device.sh go into the test seams (RQ_IOS_*, RQ_MOBILE_*). Each fake writes
 # its calls to one log, so a case can check what ran.
 #
@@ -28,6 +29,13 @@ fake() { # fake <name>: the script on stdin becomes $bin/<name>
 }
 
 # --- fakes -------------------------------------------------------------------------
+# git: any call fails the case (expect_exit checks the mark after each command).
+fake git <<EOF
+#!/bin/sh
+echo "git \$*" >>"$work/git-called"
+echo "fake git: called with \$*" >&2
+exit 99
+EOF
 fake uname <<'EOF'
 #!/bin/sh
 case "${1:-}" in
@@ -298,6 +306,11 @@ expect_exit() {
     shift 2
     "$@"
     got=$?
+    if [ -e "$work/git-called" ]; then
+        bad "$name" "git was called: $(cat "$work/git-called")"
+        rm -f "$work/git-called"
+        return 1
+    fi
     if [ "$got" = "$want" ]; then return 0; fi
     bad "$name" "exit $got, want $want"
     return 1
@@ -596,64 +609,72 @@ unset FAKE_IOS
 setup
 expect_exit mac_argument_is_usage_error 2 mac --all && ok mac_argument_is_usage_error
 
-# --- git refused or answering (dubious ownership, not ignored) ---------------------
-# A fake git in its own directory: only the cases below put it first on PATH.
-gitbin=$work/gitbin
-mkdir -p "$gitbin"
-cat >"$gitbin/git" <<'GIT'
-#!/bin/sh
-case "${FAKE_GIT:-dubious}" in
-    dubious)
-        repo=$2
-        echo "fatal: detected dubious ownership in repository at '$repo'" >&2
-        echo "To add an exception for this directory, call:" >&2
-        echo "" >&2
-        echo "	git config --global --add safe.directory $repo" >&2
-        exit 128
-        ;;
-    notignored) exit 1 ;;
-esac
-GIT
-chmod +x "$gitbin/git"
-# A copy of the scripts in a small tree, so the build directory of run.sh
-# (<tree>/out/ffi-ios-build: LAB_HOME is not mounted) is not in this checkout.
+# --- no git (H-187): out/commit.txt and the directory rule ---------------------------
+# A copy of the scripts in a small tree: its out/commit.txt and its directories
+# are not those of this checkout. The fake git of $bin is first on PATH.
 tree=$work/tree
 mkdir -p "$tree/tools/ffi-ios" "$tree/tools/ffi-android/lib" "$tree/tools/platform-spikes" "$tree/tools/ffi-mobile"
 cp "$repo/tools/ffi-ios/run.sh" "$tree/tools/ffi-ios/"
 cp "$repo/tools/ffi-mobile/mac.sh" "$tree/tools/ffi-mobile/"
-cp "$repo/tools/ffi-android/lib/git.sh" "$tree/tools/ffi-android/lib/"
+cp "$repo/tools/ffi-android/lib/repo.sh" "$tree/tools/ffi-android/lib/"
 cp "$repo/tools/platform-spikes/lab-env.sh" "$tree/tools/platform-spikes/"
-tree_run() { # tree_run <git mode> <script> [args]
-    mode=$1
-    shift
-    env PATH="$gitbin:$bin:$PATH" FAKE_GIT="$mode" FAKE_STATE="$st" LAB_HOME="$st/none/lab" \
-        RQ_REPORT_ROOT="$st/out" RQ_MOBILE_DEVICE="$bin/fake-device" RQ_MOBILE_IOS="$bin/fake-ios" \
-        sh "$tree/$@" >"$st/out.txt" 2>"$st/err.txt"
+tree_run() { # tree_run [NAME=value]... <script> [args]: LAB_HOME is not mounted
+    env PATH="$bin:$PATH" FAKE_STATE="$st" FAKE_NM="$work/nm-good.txt" LAB_HOME="$st/none/lab" \
+        ANDROID_HOME="$st/sdk" RQ_IOS_SIM="$bin/fake-sim" RQ_IOS_BENCH="$bin/fake-bench" \
+        RQ_IOS_HOST="$bin/fake-host" RQ_IOS_BINDGEN="$bin/fake-bindgen" \
+        RQ_IOS_ANDROID_BUILD="$bin/fake-android-build" \
+        RQ_MOBILE_DEVICE="$bin/fake-device" RQ_MOBILE_IOS="$bin/fake-ios" "$@" >"$st/out.txt" 2>"$st/err.txt"
 }
+tree_summary() {
+    ls "$tree"/out/ffi-mobile-summary-*.txt 2>/dev/null | head -n 1
+}
+# mac.sh: the commit id of the summary line.
+for c in present missing malformed; do
+    setup
+    rm -rf "$tree/out"
+    case "$c" in
+        present) mkdir -p "$tree/out" && echo 0123abc >"$tree/out/commit.txt" ;;
+        malformed) mkdir -p "$tree/out" && echo 'HEAD' >"$tree/out/commit.txt" ;;
+    esac
+    if expect_exit "mac_commit_file_$c" 0 tree_run sh "$tree/tools/ffi-mobile/mac.sh"; then
+        line=$(head -n 1 "$(tree_summary)")
+        if [ "$c" = present ]; then
+            case "$line" in *", commit 0123abc") ! grep -q 'commit: unknown' "$st/err.txt" ;; *) false ;; esac
+        else
+            case "$line" in *", commit unknown") grep -q '^ffi-mobile: warning: .*commit\.txt .*; commit: unknown$' "$st/err.txt" ;; *) false ;; esac
+        fi && ok "mac_commit_file_$c" || bad "mac_commit_file_$c" "$line"
+    fi
+done
+# run.sh with its default directories in the tree: both are below out/.
 setup
-if expect_exit run_git_dubious_ownership_stops 1 tree_run dubious tools/ffi-ios/run.sh --only toolchain; then
-    grep -q "^ffi-ios: git check-ignore failed (exit 128) in $tree:\$" "$st/err.txt" &&
-        grep -q "^    fatal: detected dubious ownership in repository at '$tree'\$" "$st/err.txt" &&
-        grep -q "^    git config --global --add safe.directory $tree\$" "$st/err.txt" &&
-        ! grep -q 'does not ignore' "$st/err.txt" && [ -z "$(ls "$st/out")" ] &&
-        ok run_git_dubious_ownership_stops || bad run_git_dubious_ownership_stops "message"
-fi
+rm -rf "$tree/out"
+expect_exit run_default_dirs_below_out_allowed 0 tree_run sh "$tree/tools/ffi-ios/run.sh" --only toolchain &&
+    { [ -d "$tree/out/ffi-ios-build" ] && [ -n "$(ls -d "$tree"/out/ffi-ios-report-* 2>/dev/null)" ] &&
+        ok run_default_dirs_below_out_allowed || bad run_default_dirs_below_out_allowed "no build or report directory below out/"; }
+# The directory rule: in the repository only below out/.
 setup
-expect_exit run_build_dir_not_ignored 2 tree_run notignored tools/ffi-ios/run.sh --only toolchain &&
-    { grep -q "the build directory $tree/out/ffi-ios-build is in the repository and git does not ignore it" "$st/err.txt" &&
-        ! grep -q 'safe.directory' "$st/err.txt" && ok run_build_dir_not_ignored || bad run_build_dir_not_ignored "message"; }
+rm -rf "$tree/out" "$tree/target"
+expect_exit run_build_dir_in_repo_outside_out_stops 2 \
+    tree_run RQ_IOS_BUILD_DIR="$tree/target/ios" sh "$tree/tools/ffi-ios/run.sh" --only toolchain &&
+    { grep -q "^ffi-ios: the build directory $tree/target/ios is in the repository but not below $tree/out: " "$st/err.txt" &&
+        [ -z "$(ls -d "$tree"/out/ffi-ios-report-* 2>/dev/null)" ] &&
+        ! has_call '^xcode' && ok run_build_dir_in_repo_outside_out_stops || bad run_build_dir_in_repo_outside_out_stops "message or a step ran"; }
 setup
-if expect_exit mac_git_dubious_ownership_stops 1 tree_run dubious tools/ffi-mobile/mac.sh; then
-    grep -q "^ffi-mobile: git rev-parse failed (exit 128) in $tree:\$" "$st/err.txt" &&
-        grep -q "git config --global --add safe.directory $tree\$" "$st/err.txt" &&
-        ! has_call '^device' && ! has_call '^ios' && ! has_call '^adb' && [ -z "$(ls "$st/out" 2>/dev/null)" ] &&
-        ok mac_git_dubious_ownership_stops || bad mac_git_dubious_ownership_stops "message or a step ran"
-fi
+expect_exit run_report_dir_in_repo_outside_out_stops 2 \
+    tree_run RQ_REPORT_ROOT="$tree/docs" sh "$tree/tools/ffi-ios/run.sh" --only toolchain &&
+    { grep -q "^ffi-ios: the report directory $tree/docs/ffi-ios-report-.* is in the repository but not below $tree/out: " "$st/err.txt" &&
+        [ -z "$(ls -d "$tree"/docs/ffi-ios-report-* 2>/dev/null)" ] && ! has_call '^xcode' &&
+        ok run_report_dir_in_repo_outside_out_stops || bad run_report_dir_in_repo_outside_out_stops "message, directory left or a step ran"; }
 setup
-if expect_exit mac_summary_has_the_commit 0 mac; then
-    head -n 1 "$(summary_file)" | grep -q "commit $(git -C "$repo" rev-parse --short HEAD)\$" &&
-        ok mac_summary_has_the_commit || bad mac_summary_has_the_commit "$(head -n 1 "$(summary_file)")"
-fi
+expect_exit run_build_dir_outside_repo_allowed 0 \
+    tree_run RQ_IOS_BUILD_DIR="$st/build" RQ_REPORT_ROOT="$st/out" sh "$tree/tools/ffi-ios/run.sh" --only toolchain &&
+    ok run_build_dir_outside_repo_allowed
+setup
+expect_exit mac_report_dir_in_repo_outside_out_stops 2 \
+    tree_run RQ_REPORT_ROOT="$tree/docs" sh "$tree/tools/ffi-mobile/mac.sh" &&
+    { grep -q "^ffi-mobile: the report directory $tree/docs is in the repository but not below $tree/out: " "$st/err.txt" &&
+        ! has_call '^device' && ! has_call '^ios' && ! has_call '^adb' &&
+        ok mac_report_dir_in_repo_outside_out_stops || bad mac_report_dir_in_repo_outside_out_stops "message or a step ran"; }
 setup
 expect_exit mac_skip_line_names_the_lab_emulator 0 mac &&
     { grep -q 'LAB_PORT=5600 sh tools/platform-spikes/lab/emulator.sh start 37' "$(summary_file)" &&

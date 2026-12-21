@@ -26,6 +26,9 @@
 #   RQ_IOS_BUILD_DIR    the build directory (default $LAB_HOME/ffi-ios-build when
 #                       the volume of LAB_HOME is mounted, else <repository>/out/ffi-ios-build)
 #   RQ_REPORT_ROOT      where the report directory goes (default <repository>/out)
+#                       A build or report directory in the repository must be
+#                       below out/ (the root .gitignore has /out/). run.sh never
+#                       calls git (H-187).
 #   RQ_IOS_NO_INSTALL=1 never add a Rust target (the step fails instead)
 #   RQ_IOS_HOST_ONLY    swift or kotlin: run one host language (FFI_HOST_ONLY)
 #   RQ_IOS_SMOKE_TIMEOUT  seconds to wait for the smoke app (default 300)
@@ -39,12 +42,13 @@
 # when their cache is empty (tools/ffi-host/run.sh: the JNA jar, SHA-256
 # checked; ffi-bench: the crates of its own Cargo.lock).
 # Exit code: 0 when every selected step passed, 1 when a step failed, 2 for a
-# usage error or another OS.
+# usage error, another OS, or a build or report directory in the repository but
+# not below out/.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
-RQ_GIT_WHO=ffi-ios
-. "$repo/tools/ffi-android/lib/git.sh"
+RQ_WHO=ffi-ios
+. "$repo/tools/ffi-android/lib/repo.sh"
 
 STEPS="toolchain xcframework macos-host ios-smoke ios-bench android-r30"
 NDK_R30=30.0.16138531
@@ -118,19 +122,19 @@ else
 fi
 mkdir -p "$build" || { echo "ffi-ios: cannot make $build" >&2; exit 1; }
 build=$(cd "$build" && pwd)
-case "$build/" in
-    "$repo"/*)
-        # rq_git stops with the message of git when git fails (for example
-        # "dubious ownership"); a return of 1 is the answer "not ignored".
-        rq_git "$repo" check-ignore -q "$build" ||
-            { echo "ffi-ios: the build directory $build is in the repository and git does not ignore it" >&2; exit 2; }
-        ;;
-esac
+# No git (H-187): a directory in the repository must be below out/.
+rq_dir_allowed "$repo" "$build" ||
+    { echo "ffi-ios: the build directory $build is in the repository but not below $repo/out: use a directory below out/ or outside the repository" >&2; exit 2; }
 stamp=$(date +%Y%m%d-%H%M)
 report=${RQ_REPORT_ROOT:-$repo/out}/ffi-ios-report-$stamp
 [ ! -e "$report" ] || report=$report-$$
 mkdir -p "$report/data" || { echo "ffi-ios: cannot make $report" >&2; exit 1; }
 report=$(cd "$report" && pwd)
+rq_dir_allowed "$repo" "$report" || {
+    rmdir "$report/data" "$report" 2>/dev/null
+    echo "ffi-ios: the report directory $report is in the repository but not below $repo/out: set RQ_REPORT_ROOT to a directory below out/ or outside the repository" >&2
+    exit 2
+}
 started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 : >"$report/steps.tsv"
 

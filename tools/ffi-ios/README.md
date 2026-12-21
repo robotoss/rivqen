@@ -163,7 +163,7 @@ scripts can fetch on the first run: `tools/ffi-host/run.sh` the JNA jar
 ## Output
 
 - Build: `$LAB_HOME/ffi-ios-build/` when the volume of `LAB_HOME` is
-  mounted, else `out/ffi-ios-build/` (git ignores `out/`). It holds the cargo
+  mounted, else `out/ffi-ios-build/`. It holds the cargo
   target directory, `RivqenFFI.xcframework`, `bindings/`, `headers/`,
   `sizes.json` and the smoke app.
 - Report: `out/ffi-ios-report-<YYYYMMDD-HHMM>/`:
@@ -176,25 +176,34 @@ scripts can fetch on the first run: `tools/ffi-host/run.sh` the JNA jar
   - `<step>.log` for each step, `ios-smoke.jsonl` and
     `ios-smoke-console.log`.
 
+`run.sh` and `tools/ffi-mobile/mac.sh` do not call git (H-187). `mac.sh`
+reads the commit id of the summary from `out/commit.txt`; without a valid id
+it prints a warning and writes `commit unknown`. A build or report directory
+in the repository must be below `out/` (the root `.gitignore` has `/out/`).
+See [No git](../ffi-android/README.md#no-git).
+
 The exit status is 0 only when each selected step passed. It is 2 for a
-usage error and on another OS than macOS.
+usage error, on another OS than macOS, and for a build or report directory in
+the repository but not below `out/`.
 
 ## Tests without a Mac
 
 1. Run `sh tools/ffi-ios/lib/test.sh`. It runs `run.sh` and
    `tools/ffi-mobile/mac.sh` with fake `uname`, `xcrun`, `xcodebuild`,
-   `xcode-select`, `rustup`, `cargo`, `codesign`, `plutil` and `adb`, and
+   `xcode-select`, `rustup`, `cargo`, `codesign`, `plutil`, `adb` and `git`, and
    fake `sim.sh`, `ffi-bench`, `ffi-host`, `ffi-bindgen`, Android build and
    `device.sh` (the `RQ_IOS_*` and `RQ_MOBILE_*` test seams). The cases cover
    the arguments, the refusal of another OS, the simulator name rule, the
-   cleanup after a failure, a time-out and a signal, the report form and the
-   summary of `mac.sh`. It needs `python3` to read `report.json`.
+   cleanup after a failure, a time-out and a signal, the report form, the
+   summary of `mac.sh`, `out/commit.txt` present, missing and malformed, and
+   the directory rule. The fake `git` fails each case in which a script
+   calls it. It needs `python3` to read `report.json`.
 2. Run `sh tools/ffi-ios/lib/host-smoke.sh`. It compiles `smoke/*.swift` with
    the host Swift against the host build of `rivqen-ffi` (feature `legacy`)
    and runs the smoke checks.
 
 <Badge type="tip" text="FACT" /> Measured on 2026-12-20 in the sandbox (Linux
-arm64, Rust 1.99.1, Swift 6.4 for Linux): `lib/test.sh` 53 cases pass (with a fake git that refuses the repository);
+arm64, Rust 1.99.1, Swift 6.4 for Linux): `lib/test.sh` 57 cases pass (2026-12-21, with a fake git that fails any call);
 `lib/host-smoke.sh` 11 checks pass. With the engine kept alive by a test
 change, `engine_release_during_read_gives_closed` fails (read `OK` after the
 release), so the check finds a broken H-183.

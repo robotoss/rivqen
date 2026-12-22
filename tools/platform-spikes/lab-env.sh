@@ -48,7 +48,8 @@ export LAB_IMAGE_37 LAB_IMAGE_29 LAB_AVD_37 LAB_AVD_29 LAB_PORT LAB_SERIAL
 LAB_SIM_PREFIX=rivqen-p2
 # iOS 27.1 (24A94401) supports only the device type iPhone-Duo, so iOS 27 runs on 27.0 (24A434).
 # iPhone 16 Pro is the newest iPhone that all three runtimes support (one model for every version).
-LAB_SIM_DEVICE_TYPE="com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro"
+# A caller can set another type (tools/ffi-ios/run.sh: the newest iPhone of the runtime).
+: "${LAB_SIM_DEVICE_TYPE:=com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro}"
 LAB_SIM_OS="27.0 26.5 18.5"
 # A lane that runs at the same time as another lane sets LAB_SIM_TAG (for example ios, ffi, url):
 # its devices are then rivqen-p2-<tag>-<os>, and "sim.sh delete all" removes only that tag.

@@ -13,6 +13,15 @@
 #   KOTLIN_STDLIB  the Kotlin standard library jar; default: lib/kotlin-stdlib.jar
 #                  of the kotlinc distribution on PATH
 #   FFI_HOST_ONLY  kotlin or swift: run one language only
+#
+# Each build has its own copy of the library in build/<variant>/lib. The
+# suites load that file: Kotlin by its absolute path (System.load and the
+# UniFFI library override for JNA), Swift through an rpath to that directory
+# only. On macOS the copy gets the install name @rpath/librivqen_ffi.dylib
+# (and an ad-hoc signature again). Mac run 4: the Swift suite of the default
+# build got the ABI of the legacy build; the probable cause is the install
+# name of cargo (a path in target/, where legacy is built last). After each suite, the case abi_version_of_the_build
+# must pass: it shows that the suite loaded the library of its build.
 set -eu
 unset CARGO_TARGET_DIR
 here=$(cd "$(dirname "$0")" && pwd)
@@ -89,6 +98,31 @@ for f in kotlin/uniffi/rivqen_ffi/rivqen_ffi.kt swift/rivqen_ffi.swift swift/riv
     cmp -s "$build/default/$f" "$build/legacy/$f" || fail "the bindings of the two builds differ: $f"
 done
 
+# A real copy of the library for each build (a new file, not a link to the
+# cargo output); on macOS with the install name @rpath/<file>.
+os=$(uname -s)
+for variant in default legacy; do
+    f="$build/$variant/lib/$libfile"
+    [ -f "$f" ] || fail "no library $f after ffi-bindgen ($variant)"
+    cp "$f" "$f.copy"
+    mv -f "$f.copy" "$f"
+    if [ "$os" = Darwin ]; then
+        install_name_tool -id "@rpath/$libfile" "$f" 2>"$build/install_name_tool.log" ||
+            { cat "$build/install_name_tool.log" >&2; fail "install_name_tool -id failed for $f"; }
+        # install_name_tool makes the signature invalid; sign again, ad hoc.
+        codesign --force --sign - "$f" || fail "codesign (ad hoc) failed for $f"
+        [ "$(otool -D "$f" | sed -n 2p)" = "@rpath/$libfile" ] || fail "the install name of $f is not @rpath/$libfile"
+    fi
+done
+
+# check_abi <language> <variant> <log>: the suite loaded the library of its
+# build (the case abi_version_of_the_build passed).
+check_abi() {
+    grep -qx "PASS $1 $2 abi_version_of_the_build" "$3" && return 0
+    echo "ffi-host: the $1 suite of the $2 build did not pass abi_version_of_the_build: it did not load $build/$2/lib/$libfile" >&2
+    return 1
+}
+
 status=0
 
 # 2. Kotlin on the host JVM.
@@ -99,8 +133,16 @@ if [ "$only" != swift ]; then
         { cat "$build/kotlinc.log" >&2; fail "the Kotlin suite does not compile."; }
     for variant in default legacy; do
         lib="$build/$variant/lib"
-        java -Xcheck:jni -Djna.library.path="$lib" -Drivqen.lib="$lib/$libfile" \
-            -cp "$build/kotlin-suite.jar:$classpath" MainKt "$variant" || status=1
+        log="$build/$variant/kotlin-suite.log"
+        if java -Xcheck:jni -Djna.library.path="$lib" -Drivqen.lib="$lib/$libfile" \
+            -Duniffi.component.rivqen_ffi.libraryOverride="$lib/$libfile" \
+            -cp "$build/kotlin-suite.jar:$classpath" MainKt "$variant" >"$log" 2>&1; then
+            cat "$log"
+        else
+            cat "$log"
+            status=1
+        fi
+        check_abi kotlin "$variant" "$log" || status=1
     done
 fi
 
@@ -116,7 +158,19 @@ if [ "$only" != kotlin ]; then
             -L "$out/lib" -lrivqen_ffi -Xlinker -rpath -Xlinker "$out/lib" \
             -o "$out/swift-suite" 2>"$out/swiftc.log" ||
             { cat "$out/swiftc.log" >&2; fail "the Swift suite does not compile ($variant)."; }
-        "$out/swift-suite" "$variant" || status=1
+        if [ "$os" = Darwin ]; then
+            # The suite must name the library by @rpath only (the rpath is $out/lib).
+            otool -L "$out/swift-suite" | grep -q "^[[:space:]]*@rpath/$libfile " ||
+                fail "the Swift suite ($variant) does not load @rpath/$libfile: $(otool -L "$out/swift-suite" | grep rivqen)"
+        fi
+        log="$out/swift-suite.log"
+        if "$out/swift-suite" "$variant" >"$log" 2>&1; then
+            cat "$log"
+        else
+            cat "$log"
+            status=1
+        fi
+        check_abi swift "$variant" "$log" || status=1
     done
 fi
 

@@ -43,8 +43,19 @@ iOS and Mac check of the FFI library in one command. It runs only on macOS.
    `x86_64-apple-ios` into one simulator archive.
 4. `xcodebuild -create-xcframework` makes `RivqenFFI.xcframework` with a
    device slice and a simulator slice.
-5. For each slice:
-   - `lib/check-archive.sh` reads `nm -gU` of the archive. Every `rq_`
+5. For each library of the XCFramework, as `Info.plist` lists it
+   (`LibraryIdentifier`, `LibraryPath` and `SupportedPlatformVariant`, read
+   with `plutil`; not the directory names):
+   - `lib/check-archive.sh` reads `xcrun nm -gU --no-llvm-bc` of the archive.
+     <Badge type="tip" text="FACT" /> Mac run 4 (2026-12-22): the objects of
+     the Rust standard library carry LLVM bitcode of LLVM 23 (Rust 1.99.1).
+     The `nm` of Xcode 27.3 reads it with an older LLVM, prints `Unknown
+     attribute kind` and exits 1. With `--no-llvm-bc`, `nm` reads only the
+     Mach-O symbol table: exit 0 and the full list (checked in the sandbox
+     on the archive of that run with `llvm-nm` 21). When `nm` fails, the log
+     has its exit status and its messages, and the reason has the first
+     message.
+   - The archive check. Every `rq_`
      function of the C header and `ffi_rivqen_ffi_uniffi_contract_version`
      must be defined (type `T`). No `Java_` symbol is allowed (no feature
      `jni`). A static library also has the global symbols of the Rust
@@ -111,13 +122,19 @@ The step does these steps:
    `<arch>-apple-ios18.0-simulator` against the simulator slice of the
    XCFramework. It copies `Info.plist`, the page and its SHA-256 into the
    bundle and signs it ad hoc (`codesign --sign -`, no identity).
-2. It deletes `rivqen-p2-ffi3-<os>` if an earlier run left it, then creates
-   and boots it with `tools/platform-spikes/lab/sim.sh` and
-   `LAB_SIM_TAG=ffi3`.
-3. It installs the app and starts it with `xcrun simctl launch --console-pty`.
-4. It waits for the status file (at most `RQ_IOS_SMOKE_TIMEOUT` seconds,
+2. It chooses the device type: `RQ_IOS_SIM_DEVICE_TYPE` when set, else the
+   newest iPhone that the runtime supports (the last iPhone of
+   `supportedDeviceTypes` in `xcrun simctl list runtimes --json`; simctl
+   lists the types from the oldest to the newest). It prints the type.
+   <Badge type="tip" text="FACT" /> Mac run 4: the iOS 27.1 runtime refused
+   `iPhone-16-Pro` ("Incompatible device", code 403).
+3. It deletes `rivqen-p2-ffi3-<os>` if an earlier run left it, then creates
+   and boots it with `tools/platform-spikes/lab/sim.sh`,
+   `LAB_SIM_TAG=ffi3` and `LAB_SIM_DEVICE_TYPE` set to that type.
+4. It installs the app and starts it with `xcrun simctl launch --console-pty`.
+5. It waits for the status file (at most `RQ_IOS_SMOKE_TIMEOUT` seconds,
    default 300). It stops the app when the time is over.
-5. It deletes the simulator. The runner also deletes it after a failed step
+6. It deletes the simulator. The runner also deletes it after a failed step
    and on exit (also after Ctrl-C).
 
 The script acts only on the simulator `rivqen-p2-ffi3-<os>`. It never boots,
@@ -127,8 +144,12 @@ exact name.
 ### ios-bench and android-r30
 
 - `ios-bench` needs the volume of `LAB_HOME` (`lab-env.sh`) to be mounted:
-  `ffi-bench` writes its build there. It manages its own simulator
-  `rivqen-p2-ffi-<os>`. `RQ_BENCH_QUICK=1` sets `RQ_FFI_WARMUP=5` and
+  `ffi-bench` writes its build there. Export `LAB_HOME` in the same shell
+  before the run (`export LAB_HOME=/Volumes/<disk>/<dir>`). When the volume
+  is not mounted, the reason gives the `LAB_HOME` value and whether it came
+  from the environment or is the default of `lab-env.sh`. `ffi-bench`
+  manages its own simulator `rivqen-p2-ffi-<os>`, with the device type of
+  `ios-smoke` (`LAB_SIM_DEVICE_TYPE`). `RQ_BENCH_QUICK=1` sets `RQ_FFI_WARMUP=5` and
   `RQ_FFI_DOCS=20`, and `ffi-bench` then writes the result to
   `$LAB_OUT/ffi-bench/results/`, not to `evidence/`. The step copies the
   result file into the report.
@@ -221,7 +242,7 @@ the repository but not below `out/`.
    and runs the smoke checks.
 
 <Badge type="tip" text="FACT" /> Measured on 2026-12-20 in the sandbox (Linux
-arm64, Rust 1.99.1, Swift 6.4 for Linux): `lib/test.sh` 71 cases pass (2026-12-22, with a fake git that fails any call, fake runtimes for the simulator version, a `PATH` without the tools, and a fake cargo whose `--offline` build fails before `cargo fetch`);
+arm64, Rust 1.99.1, Swift 6.4 for Linux): `lib/test.sh` 78 cases pass (2026-12-22, with a fake git that fails any call, fake runtimes for the simulator version and the device types (JSON), a `PATH` without the tools, a fake cargo whose `--offline` build fails before `cargo fetch`, a fake `nm` that fails with a message, and a fake `plutil` that reads `Info.plist` and JSON);
 `lib/host-smoke.sh` 11 checks pass. With the engine kept alive by a test
 change, `engine_release_during_read_gives_closed` fails (read `OK` after the
 release), so the check finds a broken H-183.

@@ -114,7 +114,7 @@ mod txn;
 use std::fmt;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rivqen_cache::driver::{StoreError, StoreErrorKind};
@@ -305,7 +305,8 @@ impl MetaDb {
     /// may use [`Self::open_or_reset`]); `Unavailable` for every other
     /// failure, also a lock that another connection holds.
     pub fn open(dir: &Path) -> Result<Self, StoreError> {
-        Self::open_checked(dir, true)
+        let dir = canonical_dir(dir, OP_OPEN)?;
+        Self::open_checked(&dir, true)
     }
 
     /// [`Self::open`] with one more rule; when that gives `Corrupted`,
@@ -330,11 +331,12 @@ impl MetaDb {
         dir: &Path,
         random: &mut dyn FnMut(&mut [u8]) -> Result<(), StoreError>,
     ) -> Result<(Self, Opened), StoreError> {
-        let opened = fresh_dir(dir).and_then(|fresh| Self::open_checked(dir, fresh));
+        let dir = canonical_dir(dir, OP_OPEN)?;
+        let opened = fresh_dir(&dir).and_then(|fresh| Self::open_checked(&dir, fresh));
         match opened {
             Ok(db) => Ok((db, Opened::Kept)),
             Err(error) if error.kind() == StoreErrorKind::Corrupted => {
-                Self::reset(dir, random).map(|db| (db, Opened::Reset))
+                Self::reset(&dir, random).map(|db| (db, Opened::Reset))
             }
             Err(error) => Err(error),
         }
@@ -541,6 +543,24 @@ impl MetaDb {
 pub(crate) const fn stored_time(time: UnixTime) -> UnixTime {
     let max = i64::MAX.unsigned_abs();
     if time.0 > max { UnixTime(max) } else { time }
+}
+
+/// The canonical path of the directory `dir` (H-188): `dir` itself must
+/// be a directory and not a symbolic link (lstat), but a link in a
+/// component above it is resolved. Every later file operation of the store
+/// uses the canonical path, so `SQLITE_OPEN_NOFOLLOW`, `create_new` and the
+/// lstat checks refuse only links inside the store. On macOS and iOS the
+/// app directories are under `/var -> /private/var`.
+///
+/// # Errors
+///
+/// `Unavailable` with `op` when `dir` does not exist, is not a directory,
+/// is a link, or cannot be resolved. No path is in the error.
+pub(crate) fn canonical_dir(dir: &Path, op: &'static str) -> Result<PathBuf, StoreError> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.is_dir() => fs::canonicalize(dir).map_err(|_| unavailable(op)),
+        Ok(_) | Err(_) => Err(unavailable(op)),
+    }
 }
 
 /// True when an entry named like the marker of an unfinished reset is in

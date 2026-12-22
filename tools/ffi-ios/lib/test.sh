@@ -64,12 +64,21 @@ case "$1" in
             [ "$1" != -output ] || out=$2
             shift
         done
-        for slice in ios-arm64 ios-arm64-simulator; do
+        # FAKE_XCF_SIM_ID: the identifier (directory) of the simulator library.
+        sim_id=${FAKE_XCF_SIM_ID:-ios-arm64-simulator}
+        for slice in ios-arm64 "$sim_id"; do
             mkdir -p "$out/$slice/Headers"
             echo "archive $slice" >"$out/$slice/librivqen_ffi.a"
             echo "module rivqen_ffiFFI {}" >"$out/$slice/Headers/module.modulemap"
         done
-        echo plist >"$out/Info.plist"
+        python3 - "$out/Info.plist" "$sim_id" <<'PY'
+import plistlib, sys
+lib = lambda i, extra: dict({"BinaryPath": "librivqen_ffi.a", "HeadersPath": "Headers", "LibraryIdentifier": i,
+                             "LibraryPath": "librivqen_ffi.a", "SupportedArchitectures": ["arm64"],
+                             "SupportedPlatform": "ios"}, **extra)
+plistlib.dump({"AvailableLibraries": [lib("ios-arm64", {}), lib(sys.argv[2], {"SupportedPlatformVariant": "simulator"})],
+               "CFBundlePackageType": "XFWK", "XCFrameworkFormatVersion": "1.0"}, open(sys.argv[1], "wb"))
+PY
         ;;
     *) exit 1 ;;
 esac
@@ -100,7 +109,10 @@ case "$1" in
         done
         if [ "$lib" = yes ]; then head -c 5000 /dev/zero >"$out"; else head -c 1000 /dev/zero >"$out"; fi
         ;;
-    nm) cat "$FAKE_NM" ;;
+    nm)
+        [ -z "${FAKE_NM_FAIL:-}" ] || { cat "$FAKE_NM"; echo "error: librivqen_ffi.a(x.rcgu.o): $FAKE_NM_FAIL" >&2; exit 1; }
+        cat "$FAKE_NM"
+        ;;
     strip) cp "$5" "$4" ;;
     size) printf '__TEXT\t__DATA\t__OBJC\tothers\tdec\thex\n4096\t512\t0\t0\t4608\t1200\n' ;;
     lipo) shift 2; cp "$1" "$4" ;;
@@ -108,6 +120,22 @@ case "$1" in
         shift
         case "$1" in
             list)
+                if [ "${3:-}" = --json ]; then
+                    # FAKE_DEVICE_TYPES: the supportedDeviceTypes of every runtime, oldest first.
+                    python3 - ${FAKE_RUNTIMES-27.0 18.5} <<'PY'
+import json, os, sys
+types = os.environ.get("FAKE_DEVICE_TYPES", "iPhone-15 iPhone-16-Pro iPad-Air-13").split()
+dt = [{"identifier": "com.apple.CoreSimulator.SimDeviceType." + t, "name": t.replace("-", " "),
+       "productFamily": "iPad" if t.startswith("iPad") else "iPhone"} for t in types]
+rts = [{"identifier": "com.apple.CoreSimulator.SimRuntime.iOS-" + v.rstrip("!").replace(".", "-"),
+        "version": v.rstrip("!"), "platform": "iOS", "isAvailable": not v.endswith("!"),
+        "name": "iOS " + v.rstrip("!"), "supportedDeviceTypes": dt} for v in sys.argv[1:]]
+rts.append({"identifier": "com.apple.CoreSimulator.SimRuntime.watchOS-40-0", "version": "40.0",
+            "platform": "watchOS", "isAvailable": True, "supportedDeviceTypes": []})
+print(json.dumps({"runtimes": rts}, indent=2))
+PY
+                    exit 0
+                fi
                 # FAKE_RUNTIMES: the iOS versions; a trailing ! marks one unavailable.
                 echo "== Runtimes =="
                 for v in ${FAKE_RUNTIMES-27.0 18.5}; do
@@ -209,9 +237,22 @@ fake codesign <<'EOF'
 #!/bin/sh
 echo "codesign $*" >>"$FAKE_STATE/calls"
 EOF
+# plutil: -lint, and -extract <keypath> raw -o - <file> (XML plist or JSON).
 fake plutil <<'EOF'
 #!/bin/sh
 echo "plutil $*" >>"$FAKE_STATE/calls"
+[ "$1" = -extract ] || exit 0
+exec python3 - "$2" "$6" <<'PY'
+import json, plistlib, sys
+data = open(sys.argv[2], "rb").read()
+v = json.loads(data) if data.lstrip().startswith(b"{") else plistlib.loads(data)
+try:
+    for k in sys.argv[1].split("."):
+        v = v[int(k)] if isinstance(v, list) else v[k]
+except (KeyError, IndexError, ValueError):
+    sys.exit(1)
+print(("true" if v else "false") if isinstance(v, bool) else v)
+PY
 EOF
 command -v shasum >/dev/null 2>&1 || fake shasum <<'EOF'
 #!/bin/sh
@@ -235,6 +276,7 @@ EOF
 fake fake-sim <<'EOF'
 #!/bin/sh
 echo "sim LAB_SIM_TAG=${LAB_SIM_TAG:-} $*" >>"$FAKE_STATE/calls"
+echo "${LAB_SIM_DEVICE_TYPE:-}" >"$FAKE_STATE/sim-device-type"
 devices=$FAKE_STATE/devices
 touch "$devices"
 name=rivqen-p2-${LAB_SIM_TAG:-}-${2:-}
@@ -252,6 +294,7 @@ EOF
 fake fake-bench <<'EOF'
 #!/bin/sh
 echo "bench LAB_SIM_TAG=${LAB_SIM_TAG:-} warmup=${RQ_FFI_WARMUP:-} docs=${RQ_FFI_DOCS:-} $*" >>"$FAKE_STATE/calls"
+echo "${LAB_SIM_DEVICE_TYPE:-}" >"$FAKE_STATE/bench-device-type"
 mkdir -p "$FAKE_STATE/bench"
 echo '{"target": "ios-sim-27.0"}' >"$FAKE_STATE/bench/ios-sim-$2.json"
 echo "== done: $FAKE_STATE/bench"
@@ -317,8 +360,11 @@ setup() {
 }
 # ios [args...]: run.sh with every fake; output in $st/out.txt and $st/err.txt.
 ios() {
-    env PATH="$bin:$PATH" FAKE_STATE="$st" FAKE_NM="${FAKE_NM:-$work/nm-good.txt}" \
-        LAB_HOME="$st/vol/lab" ANDROID_HOME="$st/sdk" RQ_REPORT_ROOT="$st/out" RQ_IOS_BUILD_DIR="$st/build" \
+    # NO_LAB_HOME=1: LAB_HOME is not set (the default of lab-env.sh applies).
+    lab_home_arg=LAB_HOME=$st/vol/lab
+    [ -z "${NO_LAB_HOME:-}" ] || lab_home_arg=RQ_TEST_NO_LAB_HOME=1
+    env -u LAB_HOME PATH="$bin:$PATH" FAKE_STATE="$st" FAKE_NM="${FAKE_NM:-$work/nm-good.txt}" \
+        "$lab_home_arg" ANDROID_HOME="$st/sdk" RQ_REPORT_ROOT="$st/out" RQ_IOS_BUILD_DIR="$st/build" \
         RQ_IOS_SIM="$bin/fake-sim" RQ_IOS_BENCH="$bin/fake-bench" RQ_IOS_HOST="$bin/fake-host" \
         RQ_IOS_BINDGEN="$bin/fake-bindgen" RQ_IOS_ANDROID_BUILD="$bin/fake-android-build" \
         sh "$repo/tools/ffi-ios/run.sh" "$@" >"$st/out.txt" 2>"$st/err.txt"
@@ -589,8 +635,66 @@ expect_exit run_android_without_r30_fails 1 ios --only android-r30 &&
 setup
 rm -rf "$st/vol"
 expect_exit run_bench_needs_lab_volume 1 ios --only ios-bench &&
-    { grep -q 'the volume of LAB_HOME' "$(report_dir)/summary.txt" && ! has_call '^bench' &&
+    { grep -qF "the volume of LAB_HOME is not mounted (LAB_HOME=$st/vol/lab from the environment). Mount it, or run 'export LAB_HOME=/Volumes/<disk>/<dir>' in the same shell, then run again" "$(report_dir)/summary.txt" &&
+        ! has_call '^bench' &&
         ok run_bench_needs_lab_volume || bad run_bench_needs_lab_volume "$(cat "$(report_dir)/summary.txt")"; }
+default_lab=$(sh -c '. "$1" >/dev/null 2>&1; echo "$LAB_HOME"' sh "$repo/tools/platform-spikes/lab-env.sh" </dev/null)
+if [ ! -d "$(dirname "$default_lab")" ]; then
+    setup
+    export NO_LAB_HOME=1
+    expect_exit run_bench_names_the_default_lab_home 1 ios --only ios-bench &&
+        { grep -qF "(LAB_HOME=$default_lab, the default of tools/platform-spikes/lab-env.sh: LAB_HOME is not set in this shell)" "$(report_dir)/summary.txt" &&
+            ok run_bench_names_the_default_lab_home || bad run_bench_names_the_default_lab_home "$(cat "$(report_dir)/summary.txt")"; }
+    unset NO_LAB_HOME
+fi
+
+# --- run.sh: symbols, XCFramework paths and the simulator device type (Mac run 4) ---------
+setup
+export FAKE_NM_FAIL="Unknown attribute kind (105) (Producer: 'LLVM23' Reader: 'LLVM 21')"
+if expect_exit run_nm_failure_is_in_the_log 1 ios --only xcframework; then
+    log=$(report_dir)/xcframework.log
+    grep -q '^xcrun nm -gU --no-llvm-bc .*/ios-arm64/librivqen_ffi.a: exit 1$' "$log" &&
+        grep -qF "    error: librivqen_ffi.a(x.rcgu.o): $FAKE_NM_FAIL" "$log" &&
+        grep -qF "nm failed for ios-arm64 (exit 1): error: librivqen_ffi.a(x.rcgu.o): Unknown attribute kind" "$(report_dir)/summary.txt" &&
+        ok run_nm_failure_is_in_the_log || bad run_nm_failure_is_in_the_log "$(cat "$log" | tail -n 5)"
+fi
+unset FAKE_NM_FAIL
+setup
+expect_exit run_nm_skips_llvm_bitcode 0 ios --only xcframework &&
+    { [ "$(grep -c '^xcrun nm -gU --no-llvm-bc ' "$st/calls")" = 2 ] &&
+        ok run_nm_skips_llvm_bitcode || bad run_nm_skips_llvm_bitcode "$(grep 'xcrun nm' "$st/calls")"; }
+setup
+export FAKE_XCF_SIM_ID=ios-arm64_x86_64-simulator
+if expect_exit run_slices_come_from_info_plist 0 ios --only xcframework --only ios-smoke; then
+    has_call "^xcrun nm -gU --no-llvm-bc $st/build/RivqenFFI.xcframework/ios-arm64_x86_64-simulator/librivqen_ffi.a\$" &&
+        grep '^xcrun --sdk iphonesimulator swiftc .*-o .*/ios-smoke/RivqenSmoke.app/RivqenSmoke' "$st/calls" |
+            grep -q "RivqenFFI.xcframework/ios-arm64_x86_64-simulator/librivqen_ffi.a" &&
+        grep -q '"slice": "ios-arm64_x86_64-simulator", "target": "arm64-apple-ios18.0-simulator"' "$(report_dir)/report.json" &&
+        ok run_slices_come_from_info_plist || bad run_slices_come_from_info_plist "paths"
+fi
+unset FAKE_XCF_SIM_ID
+setup
+export FAKE_RUNTIMES="27.1" FAKE_DEVICE_TYPES="iPhone-15 iPad-Air-13 iPhone-Duo iPad-Pro-M9"
+if expect_exit run_device_type_is_the_newest_iphone_of_the_runtime 0 ios --only xcframework --only ios-smoke --only ios-bench; then
+    want=com.apple.CoreSimulator.SimDeviceType.iPhone-Duo
+    [ "$(cat "$st/sim-device-type")" = "$want" ] && [ "$(cat "$st/bench-device-type")" = "$want" ] &&
+        grep -qF "ffi-ios: simulator device type $want (the newest iPhone of the iOS 27.1 runtime" "$st/out.txt" &&
+        has_call 'sim LAB_SIM_TAG=ffi3 create 27.1' &&
+        ok run_device_type_is_the_newest_iphone_of_the_runtime || bad run_device_type_is_the_newest_iphone_of_the_runtime "$(cat "$st/sim-device-type" "$st/bench-device-type")"
+fi
+setup
+export RQ_IOS_SIM_DEVICE_TYPE=com.apple.CoreSimulator.SimDeviceType.iPhone-15
+expect_exit run_device_type_from_the_environment 0 ios --only ios-bench &&
+    { [ "$(cat "$st/bench-device-type")" = "$RQ_IOS_SIM_DEVICE_TYPE" ] && ! has_call 'simctl list runtimes --json' &&
+        ok run_device_type_from_the_environment || bad run_device_type_from_the_environment "$(cat "$st/bench-device-type")"; }
+unset RQ_IOS_SIM_DEVICE_TYPE
+setup
+export FAKE_DEVICE_TYPES="iPad-Air-13"
+expect_exit run_runtime_without_iphone_fails 1 ios --only xcframework --only ios-smoke --only ios-bench &&
+    { grep -q '^ios-smoke .*fail .*the iOS 27.1 runtime supports no iPhone device type: set RQ_IOS_SIM_DEVICE_TYPE$' "$(report_dir)/summary.txt" &&
+        ! has_call 'sim LAB_SIM_TAG=ffi3 create' && ! has_call '^bench' &&
+        ok run_runtime_without_iphone_fails || bad run_runtime_without_iphone_fails "$(cat "$(report_dir)/summary.txt")"; }
+unset FAKE_RUNTIMES FAKE_DEVICE_TYPES
 
 # --- run.sh: the simulator version -----------------------------------------------------
 setup

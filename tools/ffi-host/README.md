@@ -28,6 +28,27 @@ The script builds the library two times: `default` (feature `jni`) and
 same: the script stops if they differ. All output goes to `build/`, which git
 ignores (DL-247).
 
+Each build has its own copy of the library in `build/<variant>/lib/`. The
+suites load that file:
+
+- Kotlin: by its absolute path, with `System.load` (`-Drivqen.lib`) and the
+  UniFFI library override for JNA
+  (`-Duniffi.component.rivqen_ffi.libraryOverride`).
+- Swift: through one rpath, to `build/<variant>/lib/` only. On macOS the
+  script sets the install name of the copy to `@rpath/librivqen_ffi.dylib`
+  (`install_name_tool -id`), signs it again ad hoc (`codesign --sign -`) and
+  checks with `otool -L` that the suite names the library by `@rpath`.
+  <Badge type="tip" text="FACT" /> Mac run 4 (2026-12-22), before this
+  change: the Swift suite of the `default` build got the ABI version
+  `0x80000001` of the `legacy` build. <Badge type="warning" text="RESEARCH" />
+  The probable cause is the install name that cargo gives the library (a
+  path in `target/`, where the `legacy` build comes last). Not checked on a
+  Mac yet: the next Mac run shows it.
+
+After each suite, the case `abi_version_of_the_build` must pass. Otherwise
+the script prints that the suite did not load the library of its build and
+fails.
+
 ## Cases
 
 <Badge type="tip" text="FACT" /> Measured on 2026-12-18 in the sandbox

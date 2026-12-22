@@ -29,6 +29,9 @@
 #   RQ_BENCH_QUICK=1    a short benchmark (5 warm-up and 20 measured documents)
 #   RQ_IOS_SIM_OS       the simulator iOS version (--sim-os wins). Default: the
 #                       newest available iOS runtime of `xcrun simctl list runtimes`
+#   RQ_IOS_SIM_DEVICE_TYPE  the simulator device type of ios-smoke and ios-bench.
+#                       Default: the newest iPhone of the runtime (supportedDeviceTypes
+#                       of `xcrun simctl list runtimes --json`)
 #   RQ_IOS_BUILD_DIR    the build directory (default $LAB_HOME/ffi-ios-build when
 #                       the volume of LAB_HOME is mounted, else <repository>/out/ffi-ios-build)
 #   RQ_REPORT_ROOT      where the report directory goes (default <repository>/out)
@@ -203,7 +206,7 @@ own_sim() {
 }
 sim() {
     # shellcheck disable=SC2086 # SIM is a command with arguments
-    LAB_SIM_TAG=$SIM_TAG $SIM "$@"
+    LAB_SIM_TAG=$SIM_TAG LAB_SIM_DEVICE_TYPE=${sim_device_type:-${LAB_SIM_DEVICE_TYPE:-}} $SIM "$@"
 }
 sim_udid() {
     sim list | awk -v n="$sim_name" '$2 == n { print $1; exit }'
@@ -382,6 +385,58 @@ rust_prepare() {
 }
 android_targets="aarch64-linux-android x86_64-linux-android"
 
+# xcf_libraries <xcframework>: one line "<identifier> <library path> <variant>"
+# for each library of Info.plist (variant: simulator, or "device"). The paths
+# come from Info.plist, not from the directory names.
+xcf_libraries() {
+    i=0
+    while id=$(plutil -extract "AvailableLibraries.$i.LibraryIdentifier" raw -o - "$1/Info.plist" 2>/dev/null); do
+        path=$(plutil -extract "AvailableLibraries.$i.LibraryPath" raw -o - "$1/Info.plist") || return 1
+        variant=$(plutil -extract "AvailableLibraries.$i.SupportedPlatformVariant" raw -o - "$1/Info.plist" 2>/dev/null) ||
+            variant=device
+        echo "$id $path $variant"
+        i=$((i + 1))
+    done
+}
+
+# sim_device_type <os>: the simulator device type for that iOS runtime:
+# RQ_IOS_SIM_DEVICE_TYPE when set, else the newest iPhone in the
+# supportedDeviceTypes of the runtime (`xcrun simctl list runtimes --json`;
+# simctl lists the types from the oldest to the newest, so the last iPhone).
+# Sets sim_device_type, or why with the reason and returns 1.
+sim_device_type=""
+sim_device_type() {
+    [ -z "$sim_device_type" ] || return 0
+    if [ -n "${RQ_IOS_SIM_DEVICE_TYPE:-}" ]; then
+        sim_device_type=$RQ_IOS_SIM_DEVICE_TYPE
+        tell "simulator device type $sim_device_type (RQ_IOS_SIM_DEVICE_TYPE)"
+        return 0
+    fi
+    json=$report/data/runtimes.json
+    xcrun simctl list runtimes --json >"$json" 2>/dev/null || { why "xcrun simctl list runtimes --json failed"; return 1; }
+    i=0
+    rt=""
+    while v=$(plutil -extract "runtimes.$i.version" raw -o - "$json" 2>/dev/null); do
+        p=$(plutil -extract "runtimes.$i.platform" raw -o - "$json" 2>/dev/null || true)
+        ok=$(plutil -extract "runtimes.$i.isAvailable" raw -o - "$json" 2>/dev/null || true)
+        if [ "$v" = "$1" ] && [ "$p" = iOS ] && [ "$ok" = true ]; then
+            rt=$i
+            break
+        fi
+        i=$((i + 1))
+    done
+    [ -n "$rt" ] || { why "no available iOS $1 runtime in xcrun simctl list runtimes --json"; return 1; }
+    j=0
+    while t=$(plutil -extract "runtimes.$rt.supportedDeviceTypes.$j.identifier" raw -o - "$json" 2>/dev/null); do
+        family=$(plutil -extract "runtimes.$rt.supportedDeviceTypes.$j.productFamily" raw -o - "$json" 2>/dev/null || true)
+        [ "$family" != iPhone ] || sim_device_type=$t
+        j=$((j + 1))
+    done
+    [ -n "$sim_device_type" ] ||
+        { why "the iOS $1 runtime supports no iPhone device type: set RQ_IOS_SIM_DEVICE_TYPE"; return 1; }
+    tell "simulator device type $sim_device_type (the newest iPhone of the iOS $1 runtime; RQ_IOS_SIM_DEVICE_TYPE chooses another)"
+}
+
 step_toolchain() {
     # Every tool of the later steps, one line for each problem. A missing tool
     # fails this step at the end; the other checks still run, and each later
@@ -499,20 +554,32 @@ step_xcframework() {
     echo "== symbols and sizes"
     entries=""
     sep=""
-    for slice in "$xcf"/*/; do
-        slice=${slice%/}
-        sname=$(basename "$slice")
-        lib=$slice/librivqen_ffi.a
-        [ -f "$lib" ] || { why "no librivqen_ffi.a in $sname"; return 1; }
+    xcf_libraries "$xcf" >"$build/xcframework-libraries.txt" || { why "cannot read $xcf/Info.plist"; return 1; }
+    cat "$build/xcframework-libraries.txt"
+    # Descriptor 4: the commands in the loop (xcrun) do not read the list.
+    while read -r sname path variant <&4; do
+        slice=$xcf/$sname
+        lib=$slice/$path
+        [ -f "$lib" ] || { why "no $path in $sname (Info.plist)"; return 1; }
         [ -f "$slice/Headers/module.modulemap" ] || { why "no module map in $sname"; return 1; }
-        xcrun nm -gU "$lib" >"$build/nm-$sname.txt" 2>/dev/null || { why "nm failed for $sname"; return 1; }
+        # --no-llvm-bc: the Rust objects carry LLVM bitcode of a newer LLVM
+        # than the nm of Xcode reads ("Unknown attribute kind"); the symbol
+        # table of the Mach-O object is enough.
+        xcrun nm -gU --no-llvm-bc "$lib" >"$build/nm-$sname.txt" 2>"$build/nm-$sname.err"
+        code=$?
+        if [ "$code" != 0 ]; then
+            echo "xcrun nm -gU --no-llvm-bc $lib: exit $code"
+            sed 's/^/    /' "$build/nm-$sname.err" | head -n 20
+            why "nm failed for $sname (exit $code): $(grep -v '^[[:space:]]*$' "$build/nm-$sname.err" | head -n 1)"
+            return 1
+        fi
         check=$(sh "$here/lib/check-archive.sh" "$build/nm-$sname.txt" "$header" 2>&1) ||
             { echo "$check"; why "symbol check failed for $sname"; return 1; }
         echo "$sname: $check"
         xcrun strip -S -o "$build/stripped-$sname.a" "$lib" || { why "strip -S failed for $sname"; return 1; }
-        case "$sname" in
+        case "$variant" in
             # The simulator slice holds the architecture of this Mac (uname -m: arm64 or x86_64).
-            *simulator*)
+            simulator)
                 swift_target=$arch-apple-ios$DEPLOYMENT-simulator
                 sdk=iphonesimulator
                 ;;
@@ -535,7 +602,7 @@ step_xcframework() {
         entries="$entries$sep    {\"slice\": \"$sname\", \"target\": \"$swift_target\", \"raw\": $raw, \"stripped_debug\": $stripped, \"gzip_stripped\": $gz, \"app_with_library\": $with, \"app_without_library\": $without, \"linked_delta\": $((with - without)), \"app_text\": $1, \"app_data\": $2, \"symbols\": $(json_str "$check")}"
         sep=",
 "
-    done
+    done 4<"$build/xcframework-libraries.txt"
     [ -n "$entries" ] || { why "the XCFramework has no slice"; return 1; }
     {
         echo "{"
@@ -584,9 +651,13 @@ step_ios_smoke() {
     # guards a later change of SIM_TAG or of the name form.
     own_sim "$sim_name" || { why "refusing the simulator name $sim_name (only rivqen-p2-$SIM_TAG-<version>)"; return 1; }
     sim_lib=""
-    for f in "$build"/RivqenFFI.xcframework/*simulator/librivqen_ffi.a; do
-        [ ! -f "$f" ] || sim_lib=$f
-    done
+    if [ -f "$build/RivqenFFI.xcframework/Info.plist" ]; then
+        while read -r id path variant; do
+            [ "$variant" != simulator ] || sim_lib=$build/RivqenFFI.xcframework/$id/$path
+        done <<EOF
+$(xcf_libraries "$build/RivqenFFI.xcframework")
+EOF
+    fi
     if [ -z "$sim_lib" ] || [ ! -f "$build/bindings/swift/rivqen_ffi.swift" ]; then
         why "no XCFramework in $build: run the step xcframework first"
         return 1
@@ -610,7 +681,8 @@ step_ios_smoke() {
         sim delete "$sim_os" || { why "cannot delete the old $sim_name"; return 1; }
     fi
     sim_created=1
-    sim create "$sim_os" || { why "sim.sh create $sim_os failed"; return 1; }
+    sim_device_type "$sim_os" || return 1
+    sim create "$sim_os" || { why "sim.sh create $sim_os failed (device type $sim_device_type)"; return 1; }
     sim boot "$sim_os" || { why "sim.sh boot $sim_os failed"; return 1; }
     udid=$(sim_udid)
     [ -n "$udid" ] || { why "no device $sim_name after create"; return 1; }
@@ -665,7 +737,15 @@ step_ios_bench() {
     [ -n "$sim_os" ] || { why "$sim_os_error"; return 1; }
     need_tools cargo || return 1
     lab_dir=$(dirname "$lab_home")
-    [ -d "$lab_dir" ] || { why "the volume of LAB_HOME ($lab_home) is not mounted: mount it or set LAB_HOME=/Volumes/<disk>/<dir>"; return 1; }
+    if [ ! -d "$lab_dir" ]; then
+        if [ -n "${LAB_HOME:-}" ]; then
+            from="LAB_HOME=$lab_home from the environment"
+        else
+            from="LAB_HOME=$lab_home, the default of tools/platform-spikes/lab-env.sh: LAB_HOME is not set in this shell"
+        fi
+        why "the volume of LAB_HOME is not mounted ($from). Mount it, or run 'export LAB_HOME=/Volumes/<disk>/<dir>' in the same shell, then run again"
+        return 1
+    fi
     if [ "${RQ_BENCH_QUICK:-0}" = 1 ]; then
         warmup=5
         docs=20
@@ -674,7 +754,8 @@ step_ios_bench() {
         docs=1000
     fi
     # shellcheck disable=SC2086
-    LAB_SIM_TAG=ffi RQ_FFI_WARMUP=$warmup RQ_FFI_DOCS=$docs $BENCH ios-sim "$sim_os"
+    sim_device_type "$sim_os" || return 1
+    LAB_SIM_TAG=ffi LAB_SIM_DEVICE_TYPE=$sim_device_type RQ_FFI_WARMUP=$warmup RQ_FFI_DOCS=$docs $BENCH ios-sim "$sim_os"
     code=$?
     [ "$code" = 0 ] || { why "ffi-bench run.sh ios-sim failed (exit $code)"; return 1; }
     dir=$(sed -n 's/^== done: //p' "$report/ios-bench.log" | tail -n 1)

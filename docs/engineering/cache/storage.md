@@ -20,6 +20,17 @@ This page defines how cache data is written to disk, how it is protected, and ho
 
 A file id is 16 random bytes. A file name has no partition, no key and no host. On Unix the directories have mode 0700 and the files mode 0600.
 
+### Symbolic links
+
+<Badge type="tip" text="FACT" /> The rules for symbolic links (H-188, WP-09 S3 FX-12):
+
+- A link in a component above `<root>` is accepted. At open, the driver resolves `<root>` once with `fs::canonicalize` and uses the canonical path for every later file operation: the database, the reset, the entry files, `tmp/` and recovery. On macOS the temporary directories and on iOS the app containers are under `/var`, which is a link to `/private/var`.
+- `<root>` itself must not be a link. The driver reads it with `lstat` before it resolves it and gives `Unavailable` (`driver.open`) for a link. A missing `<root>` is created when its parent exists.
+- A link inside the store is refused, as before: `schema-1/`, `files/` and `tmp/` (`Unavailable` at open), `meta.sqlite` and its `-wal` and `-shm` files (`SQLITE_OPEN_NOFOLLOW`, `create_new`), the reset marker, and entry files (a read gives `Corrupted`; recovery removes the link and never follows it).
+- `MetaDb::open(dir)` and `MetaDb::open_or_reset(dir, random)` apply the same rule to `dir`: a link above `dir` is accepted, `dir` itself must not be a link (`Unavailable`, `meta.open`).
+
+The driver resolves the root once. If another process replaces a component above the root with a link after the open, the store keeps the path that it resolved at open.
+
 <Badge type="info" text="DESIGN" /> The base directory on each platform (WP-10, WP-11):
 
 | Platform | Base directory | Backup |

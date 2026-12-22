@@ -118,7 +118,7 @@ pub use self::layout::{
 use self::entry::FileShape;
 use self::layout::{Layout, ensure_dir};
 use crate::crypto::{DecodeLimits, KeyProvider};
-use crate::meta::MetaDb;
+use crate::meta::{MetaDb, canonical_dir};
 
 const OP_OPEN: &str = "driver.open";
 
@@ -173,7 +173,10 @@ impl<P: KeyProvider> FileStore<P> {
     /// Opens the store at `root` with the key port `keys`. Creates `root`
     /// (its parent must exist), the schema directory, `files/` and `tmp/`
     /// when they do not exist (mode 0700 on unix), and syncs the parent of
-    /// each. A metadata database that is not a database or fails its check,
+    /// each. `root` must not be a symbolic link; a link in a component
+    /// above `root` is accepted: the store resolves `root` once
+    /// (`fs::canonicalize`) and uses the canonical path for every later file
+    /// operation, so every link inside the store stays refused (H-188). A metadata database that is not a database or fails its check,
     /// and a missing database in a schema directory that holds files, is
     /// replaced by an empty store whose counters start at random values
     /// from the key port (ADR-004 section 3); every file goes with it.
@@ -184,14 +187,20 @@ impl<P: KeyProvider> FileStore<P> {
     /// # Errors
     ///
     /// `Unavailable` when a directory or the database cannot be opened or
-    /// created, or when the key port gives no random bytes for a reset.
+    /// created, when `root` or a directory of the store is a symbolic link
+    /// or the root cannot be resolved, or when the key port gives no random bytes for a reset.
     pub fn open_with_limits(
         root: &Path,
         keys: P,
         limits: DecodeLimits,
     ) -> Result<Self, StoreError> {
+        // H-188: the root is created (or must be a directory, never a link)
+        // and then resolved once; every later path of the store is under
+        // the canonical root, so only a link above the root is followed.
+        ensure_dir(root, OP_OPEN)?;
+        let root = canonical_dir(root, OP_OPEN)?;
         let mut store = Self {
-            layout: Layout::new(root),
+            layout: Layout::new(&root),
             keys,
             db: None,
             life: Life::NeedsRecover,

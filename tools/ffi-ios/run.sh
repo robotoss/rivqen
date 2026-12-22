@@ -7,9 +7,11 @@
 #
 # Usage: sh tools/ffi-ios/run.sh [--only <step>]... [--skip <step>]... [--sim-os <version>]
 # Steps, in this order:
-#   toolchain    Xcode, the iOS simulator runtime, the Rust targets (a missing
-#                target is added with rustup after a message)
-#   xcframework  the static library (feature legacy) for aarch64-apple-ios and
+#   toolchain    the tools of all steps (one line per missing tool), Xcode, the
+#                iOS simulator runtime, the Rust targets (a missing target is
+#                added with rustup after a message) and cargo fetch --locked
+#   xcframework  its own Rust check (targets, cargo fetch --locked; it does not
+#                need the step toolchain), then the static library (feature legacy) for aarch64-apple-ios and
 #                aarch64-apple-ios-sim (and x86_64-apple-ios on an Intel Mac),
 #                the UniFFI Swift bindings and headers, the XCFramework, the
 #                symbol check and the sizes
@@ -18,7 +20,10 @@
 #   ios-smoke    the Swift smoke test (tools/ffi-ios/smoke) as an app on a
 #                temporary simulator rivqen-p2-ffi3-<os>
 #   ios-bench    tools/platform-spikes/ffi-bench/run.sh ios-sim (H-165)
-#   android-r30  tools/ffi-android/build.sh with NDK r30 30.0.16138531 (R-17)
+#   android-r30  the Android Rust targets, then tools/ffi-android/build.sh with
+#                NDK r30 30.0.16138531 (R-17)
+# Each step checks only the tools that it needs: a missing kotlinc fails
+# toolchain and macos-host, not the other steps.
 #
 # Environment:
 #   RQ_BENCH_QUICK=1    a short benchmark (5 warm-up and 20 measured documents)
@@ -345,11 +350,45 @@ need_tools() {
     return 1
 }
 
+# rust_prepare <target>...: the pinned toolchain (rustc in the repository, so
+# rust-toolchain.toml applies), the given Rust targets (a missing one is added
+# with rustup after a message, unless RQ_IOS_NO_INSTALL=1) and, one time in a
+# run, `cargo fetch --locked`, so that the --offline builds find the crates.
+# Each step that builds with cargo calls it: a step does not depend on the
+# step toolchain.
+rust_fetched=no
+rust_added=""
+rust_prepare() {
+    rustc_version=$(cd "$repo" && rustc --version) || { why "rustc --version failed"; return 1; }
+    installed=$(cd "$repo" && rustup target list --installed) || { why "rustup target list failed"; return 1; }
+    missing=""
+    for t in "$@"; do
+        printf '%s\n' "$installed" | grep -qx "$t" || missing="$missing $t"
+    done
+    if [ -n "$missing" ]; then
+        if [ "${RQ_IOS_NO_INSTALL:-0}" = 1 ]; then
+            why "missing Rust targets:$missing (RQ_IOS_NO_INSTALL=1); run: rustup target add$missing"
+            return 1
+        fi
+        tell "the pinned toolchain ($rustc_version) has no target:$missing. Adding it now with: rustup target add$missing"
+        # shellcheck disable=SC2086
+        (cd "$repo" && rustup target add $missing) || { why "rustup target add$missing failed"; return 1; }
+        rust_added="$rust_added$missing"
+    fi
+    [ "$rust_fetched" = no ] || return 0
+    echo "cargo fetch --locked (the crates of Cargo.lock, checksums pinned)"
+    (cd "$repo" && cargo fetch --locked) || { why "cargo fetch --locked failed"; return 1; }
+    rust_fetched=yes
+}
+android_targets="aarch64-linux-android x86_64-linux-android"
+
 step_toolchain() {
-    # Every tool of the later steps, one line for each problem, before the
-    # Xcode checks.
+    # Every tool of the later steps, one line for each problem. A missing tool
+    # fails this step at the end; the other checks still run, and each later
+    # step checks only its own tools.
+    tools_reason=""
     # shellcheck disable=SC2046
-    need_tools rustup cargo rustc node $(host_tools | tr ' ' '\n' | grep -vx cargo) || return 1
+    need_tools rustup cargo rustc node $(host_tools | tr ' ' '\n' | grep -vx cargo) || tools_reason=$reason
     [ -n "$sim_os" ] || { why "$sim_os_error"; return 1; }
     xcode_dir=$(xcode-select -p) || { why "xcode-select -p failed: install Xcode"; return 1; }
     echo "xcode-select: $xcode_dir"
@@ -362,24 +401,11 @@ step_toolchain() {
     cat "$report/data/runtimes.txt"
     grep -q "^iOS $sim_os " "$report/data/runtimes.txt" ||
         { why "no iOS $sim_os simulator runtime: install it in Xcode (Settings, Components), or give --sim-os"; return 1; }
-    # In the repository, so rust-toolchain.toml selects the pinned toolchain.
-    rustc_version=$(cd "$repo" && rustc --version) || { why "rustc --version failed"; return 1; }
-    installed=$(cd "$repo" && rustup target list --installed) || { why "rustup target list failed"; return 1; }
-    missing=""
-    for t in $(rust_targets) aarch64-linux-android x86_64-linux-android; do
-        printf '%s\n' "$installed" | grep -qx "$t" || missing="$missing $t"
-    done
-    if [ -n "$missing" ]; then
-        if [ "${RQ_IOS_NO_INSTALL:-0}" = 1 ]; then
-            why "missing Rust targets:$missing (RQ_IOS_NO_INSTALL=1); run: rustup target add$missing"
-            return 1
-        fi
-        tell "the pinned toolchain ($rustc_version) has no target:$missing. Adding it now with: rustup target add$missing"
-        # shellcheck disable=SC2086
-        (cd "$repo" && rustup target add $missing) || { why "rustup target add$missing failed"; return 1; }
+    rustc_version=""
+    if [ -z "$(tool_problem rustup)$(tool_problem cargo)$(tool_problem rustc)" ]; then
+        # shellcheck disable=SC2046
+        rust_prepare $(rust_targets) $android_targets || return 1
     fi
-    echo "cargo fetch --locked (the crates of Cargo.lock, checksums pinned)"
-    (cd "$repo" && cargo fetch --locked) || { why "cargo fetch --locked failed"; return 1; }
     swift_version=$(xcrun swiftc --version 2>&1 | head -n 1)
     {
         echo "{"
@@ -388,10 +414,14 @@ step_toolchain() {
         echo "  \"iphonesimulator_sdk\": $(json_str "$sdk_version"),"
         echo "  \"rustc\": $(json_str "$rustc_version"),"
         echo "  \"swift\": $(json_str "$swift_version"),"
-        echo "  \"rust_targets_added\": $(json_str "${missing# }"),"
+        echo "  \"rust_targets_added\": $(json_str "${rust_added# }"),"
         echo "  \"ios_runtimes\": $(json_str "$(grep '^iOS ' "$report/data/runtimes.txt" | tr '\n' ';')")"
         echo "}"
     } >"$report/data/toolchain.json"
+    if [ -n "$tools_reason" ]; then
+        why "$tools_reason"
+        return 1
+    fi
     why "Xcode $(head -n 1 "$report/data/xcodebuild.txt" | awk '{ print $2 }'), iOS $sim_os runtime, $rustc_version"
 }
 
@@ -416,7 +446,9 @@ app_build() {
 }
 
 step_xcframework() {
-    need_tools cargo || return 1
+    need_tools rustup cargo rustc || return 1
+    # shellcheck disable=SC2046
+    rust_prepare $(rust_targets) || return 1
     header=$repo/crates/rivqen-ffi/include/rivqen_stream.h
     export CARGO_TARGET_DIR="$build/cargo"
     rm -f "$build/native-libs.txt"
@@ -653,7 +685,9 @@ step_ios_bench() {
 }
 
 step_android_r30() {
-    need_tools cargo || return 1
+    need_tools rustup cargo rustc || return 1
+    # shellcheck disable=SC2086
+    rust_prepare $android_targets || return 1
     ndk=""
     main_sdk=$(lab_value MAIN_SDK)
     for sdk in "${ANDROID_HOME:-}" "$main_sdk"; do

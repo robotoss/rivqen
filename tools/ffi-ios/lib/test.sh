@@ -183,8 +183,16 @@ fake cargo <<'EOF'
 #!/bin/sh
 echo "cargo $* IPHONEOS_DEPLOYMENT_TARGET=${IPHONEOS_DEPLOYMENT_TARGET:-}" >>"$FAKE_STATE/calls"
 case "$1" in
-    fetch | build) ;;
+    fetch) : >"$FAKE_STATE/cargo-fetched" ;;
+    build) ;;
     rustc)
+        # An empty cargo cache: an --offline build fails before a fetch.
+        case " $* " in
+            *" --offline "*)
+                [ -e "$FAKE_STATE/cargo-fetched" ] ||
+                    { echo "error: no matching package named \`proptest\` found (offline mode, via --offline)" >&2; exit 101; }
+                ;;
+        esac
         t=""
         while [ $# -gt 0 ]; do
             [ "$1" != --target ] || t=$2
@@ -645,11 +653,16 @@ mkdir -p "$minbin"
 for f in "$bin"/*; do
     case "$(basename "$f")" in java | kotlinc | swiftc | cargo | rustup | rustc) ;; *) ln -s "$f" "$minbin/" ;; esac
 done
-ios_min() { # ios_min [args]: run.sh without the tools; HOME has .cargo/bin/cargo
+nokotlin=$work/nokotlin
+mkdir -p "$nokotlin"
+for f in "$bin"/*; do
+    [ "$(basename "$f")" = kotlinc ] || ln -s "$f" "$nokotlin/"
+done
+ios_min() { # ios_min [args]: run.sh without the tools (MINBIN, default all); HOME has .cargo/bin/cargo
     mkdir -p "$st/home/.cargo/bin"
     printf '#!/bin/sh\n' >"$st/home/.cargo/bin/cargo"
     chmod +x "$st/home/.cargo/bin/cargo"
-    env PATH="$minbin:$sysbin" HOME="$st/home" FAKE_STATE="$st" FAKE_NM="$work/nm-good.txt" \
+    env PATH="${MINBIN:-$minbin}:$sysbin" HOME="$st/home" FAKE_STATE="$st" FAKE_NM="$work/nm-good.txt" \
         LAB_HOME="$st/vol/lab" ANDROID_HOME="$st/sdk" RQ_REPORT_ROOT="$st/out" RQ_IOS_BUILD_DIR="$st/build" \
         RQ_IOS_SIM="$bin/fake-sim" RQ_IOS_BENCH="$bin/fake-bench" RQ_IOS_HOST="$bin/fake-host" \
         RQ_IOS_BINDGEN="$bin/fake-bindgen" RQ_IOS_ANDROID_BUILD="$bin/fake-android-build" \
@@ -667,10 +680,35 @@ if expect_exit run_missing_tools_one_line_each 1 ios_min; then
         grep -q '^toolchain .*fail .*missing tools: rustup, cargo, rustc, java, kotlinc, swiftc (one line each in toolchain.log)$' "$(report_dir)/summary.txt" &&
         grep -q '^macos-host .*fail .*missing tools: cargo, java, kotlinc, swiftc' "$(report_dir)/summary.txt" &&
         grep -qF 'missing tool: cargo (it is in' "$(report_dir)/summary.txt" &&
-        grep -q '^xcframework .*fail .*missing tool: cargo' "$(report_dir)/summary.txt" &&
-        ! has_call '^host' && ! has_call '^cargo' && ! has_call '^xcode-select' &&
+        grep -q '^xcframework .*fail .*missing tools: rustup, cargo, rustc' "$(report_dir)/summary.txt" &&
+        ! has_call '^host' && ! has_call '^cargo' && ! has_call '^rustup' && has_call '^xcode-select' &&
         ok run_missing_tools_one_line_each || bad run_missing_tools_one_line_each "$(cat "$st/out.txt")"
 fi
+# Mac run 3: only kotlinc is missing and the cargo cache is empty. Each step
+# prepares what it needs: xcframework checks the targets and fetches the
+# crates itself, then builds offline; only macos-host and toolchain fail.
+setup
+export MINBIN=$nokotlin FAKE_TARGETS="aarch64-apple-ios aarch64-linux-android x86_64-linux-android"
+if expect_exit run_missing_kotlinc_stops_only_its_steps 1 ios_min; then
+    got=""
+    for s in toolchain xcframework macos-host ios-smoke ios-bench android-r30; do got="$got $s:$(step_status "$s")"; done
+    [ "${got# }" = "toolchain:fail xcframework:pass macos-host:fail ios-smoke:pass ios-bench:pass android-r30:pass" ] &&
+        grep -q '^toolchain .*fail .*missing tool: kotlinc (install Kotlin 2.4)$' "$(report_dir)/summary.txt" &&
+        [ "$(grep -c '^cargo fetch --locked' "$st/calls")" = 1 ] && has_call 'rustup target add aarch64-apple-ios-sim' &&
+        ! grep -q 'no matching package' "$(report_dir)/xcframework.log" &&
+        ok run_missing_kotlinc_stops_only_its_steps || bad run_missing_kotlinc_stops_only_its_steps "$got"
+fi
+setup
+if expect_exit run_xcframework_alone_fetches_then_builds 0 ios_min --only xcframework; then
+    t=$(grep -n '^rustup target list' "$st/calls" | head -n 1 | cut -d: -f1)
+    a=$(grep -n '^rustup target add aarch64-apple-ios-sim' "$st/calls" | head -n 1 | cut -d: -f1)
+    f=$(grep -n '^cargo fetch --locked' "$st/calls" | head -n 1 | cut -d: -f1)
+    b=$(grep -n '^cargo rustc --locked --offline' "$st/calls" | head -n 1 | cut -d: -f1)
+    [ -n "$t" ] && [ -n "$a" ] && [ -n "$f" ] && [ -n "$b" ] && [ "$t" -lt "$a" ] && [ "$a" -lt "$f" ] && [ "$f" -lt "$b" ] &&
+        [ "$(grep -c '^cargo fetch' "$st/calls")" = 1 ] &&
+        ok run_xcframework_alone_fetches_then_builds || bad run_xcframework_alone_fetches_then_builds "order: list $t add $a fetch $f build $b"
+fi
+unset MINBIN FAKE_TARGETS
 setup
 export FAKE_JAVA=17.0.2
 expect_exit run_old_java_fails 1 ios --only toolchain &&

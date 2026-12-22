@@ -13,12 +13,12 @@ iOS and Mac check of the FFI library in one command. It runs only on macOS.
 
 | Step | What it does |
 |---|---|
-| `toolchain` | The tools of all steps (`rustup`, `cargo`, `rustc`, `node`, `java` 21 or newer, `kotlinc`, `swiftc`; one line for each missing tool), `xcode-select -p`, `xcodebuild -version`, the iPhone simulator SDK, the iOS simulator runtime of the simulator version, the Rust targets `aarch64-apple-ios`, `aarch64-apple-ios-sim` (and `x86_64-apple-ios` on an Intel Mac), `aarch64-linux-android` and `x86_64-linux-android`, then `cargo fetch --locked` |
-| `xcframework` | The static library (feature `legacy`, DL-276) for each Rust target, the UniFFI Swift bindings and header (`tools/ffi-bindgen`), `RivqenFFI.xcframework`, the symbol check and the sizes |
+| `toolchain` | The tools of all steps (`rustup`, `cargo`, `rustc`, `node`, `java` 21 or newer, `kotlinc`, `swiftc`; one line for each missing tool), `xcode-select -p`, `xcodebuild -version`, the iPhone simulator SDK, the iOS simulator runtime of the simulator version, the Rust targets `aarch64-apple-ios`, `aarch64-apple-ios-sim` (and `x86_64-apple-ios` on an Intel Mac), `aarch64-linux-android` and `x86_64-linux-android`, then `cargo fetch --locked`. A missing tool fails the step at the end; the other checks still run |
+| `xcframework` | Its own Rust check: `rustup`, `cargo`, `rustc`, the iOS Rust targets (a missing target is added after a message) and `cargo fetch --locked`. Then the static library (feature `legacy`, DL-276) for each Rust target, the UniFFI Swift bindings and header (`tools/ffi-bindgen`), `RivqenFFI.xcframework`, the symbol check and the sizes |
 | `macos-host` | `sh tools/ffi-host/run.sh` (the Swift and Kotlin host suites) and the H-181/H-182 text form cases of the Swift suite on macOS |
 | `ios-smoke` | The smoke test of DL-248 as an app on a temporary simulator `rivqen-p2-ffi3-<os>` |
 | `ios-bench` | `LAB_SIM_TAG=ffi sh tools/platform-spikes/ffi-bench/run.sh ios-sim <os>` as it is (H-165) |
-| `android-r30` | `sh tools/ffi-android/build.sh` with NDK r30 `30.0.16138531`, and its `sizes.json` next to the sandbox sizes (R-17) |
+| `android-r30` | The Android Rust targets (added when missing) and `cargo fetch --locked`, then `sh tools/ffi-android/build.sh` with NDK r30 `30.0.16138531`, and its `sizes.json` next to the sandbox sizes (R-17) |
 
 ### xcframework
 
@@ -158,8 +158,12 @@ Environment: `RQ_BENCH_QUICK=1` (a short benchmark), `RQ_IOS_SIM_OS`,
 missing Rust target; the step fails), `RQ_IOS_HOST_ONLY`,
 `RQ_IOS_SMOKE_TIMEOUT`. The file header of `run.sh` lists them.
 
-A step that needs a missing tool (`cargo` for `xcframework`, `ios-bench` and
-`android-r30`; `cargo`, `java`, `kotlinc` and `swiftc` for `macos-host`) fails
+Each step checks and prepares only what it needs, so it does not depend on
+the step `toolchain`. A missing `kotlinc` fails only `toolchain` and
+`macos-host`. `cargo fetch --locked` runs one time in a run, before the first
+`--offline` build. A step that needs a missing tool (`rustup`, `cargo` and
+`rustc` for `xcframework` and `android-r30`; `cargo` for `ios-bench`;
+`cargo`, `java`, `kotlinc` and `swiftc` for `macos-host`) fails
 at once with the line of that tool. A step that needs a simulator
 (`toolchain`, `ios-smoke`, `ios-bench`) fails when there is no available iOS
 runtime.
@@ -217,7 +221,7 @@ the repository but not below `out/`.
    and runs the smoke checks.
 
 <Badge type="tip" text="FACT" /> Measured on 2026-12-20 in the sandbox (Linux
-arm64, Rust 1.99.1, Swift 6.4 for Linux): `lib/test.sh` 69 cases pass (2026-12-21, with a fake git that fails any call, fake runtimes for the simulator version and a `PATH` without the tools);
+arm64, Rust 1.99.1, Swift 6.4 for Linux): `lib/test.sh` 71 cases pass (2026-12-22, with a fake git that fails any call, fake runtimes for the simulator version, a `PATH` without the tools, and a fake cargo whose `--offline` build fails before `cargo fetch`);
 `lib/host-smoke.sh` 11 checks pass. With the engine kept alive by a test
 change, `engine_release_during_read_gives_closed` fails (read `OK` after the
 release), so the check finds a broken H-183.

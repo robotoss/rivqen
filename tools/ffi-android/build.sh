@@ -27,6 +27,11 @@
 #                          the repository must be below out/ (the root .gitignore
 #                          has /out/)
 #
+# Size budget (H-190): after sizes.json is written, the stripped size of each
+# build must be at most the budget of its ABI in tools/ffi-mobile/size-budget.json
+# (RQ_SIZE_BUDGET: another file, a test seam). A size above the budget, or an
+# ABI without an entry, fails the run with one line per build.
+#
 # build.sh never calls git (H-187). The commit id in sizes.json is the line of
 # <repository>/out/commit.txt, else "unknown" with a warning.
 #
@@ -40,6 +45,8 @@ repo=$(cd "$here/../.." && pwd)
 . "$here/lib/toolchain.sh"
 RQ_WHO=ffi-android
 . "$here/lib/repo.sh"
+. "$repo/tools/ffi-mobile/lib/budget.sh"
+budget=${RQ_SIZE_BUDGET:-$repo/tools/ffi-mobile/size-budget.json}
 
 fail() {
     echo "ffi-android: $*" >&2
@@ -94,6 +101,8 @@ commit=$(rq_commit "$repo")
 command -v cargo >/dev/null 2>&1 || fail "missing tool: cargo"
 command -v rustc >/dev/null 2>&1 || fail "missing tool: rustc"
 command -v gzip >/dev/null 2>&1 || fail "missing tool: gzip"
+command -v plutil >/dev/null 2>&1 || command -v python3 >/dev/null 2>&1 ||
+    fail "missing tool: python3 (it reads the size budget $budget)"
 nm=$(rq_find_llvm llvm-nm)
 objcopy=$(rq_find_llvm llvm-objcopy)
 objdump=$(rq_find_llvm llvm-objdump)
@@ -133,6 +142,7 @@ size_of() {
 
 entries=""
 table=""
+measured=""
 compiler_version=""
 for abi in $abis; do
     case "$abi" in
@@ -190,6 +200,7 @@ for abi in $abis; do
         size_s=$(size_of "$stripped")
         size_g=$(gzip -9 -n -c "$stripped" | wc -c | tr -d ' ')
         exports=$(grep -c . "$build/exports-$variant-$abi.txt")
+        measured="$measured $abi:$variant:$size_s"
         entry=$(printf '    {"abi": "%s", "target": "%s", "variant": "%s", "features": "%s", "unstripped": %s, "stripped": %s, "gzip_stripped": %s, "exports": %s}' \
             "$abi" "$triple" "$variant" "$features" "$size_u" "$size_s" "$size_g" "$exports")
         if [ -z "$entries" ]; then entries=$entry; else entries="$entries,
@@ -216,4 +227,17 @@ done
 
 printf '%-10s %-8s %11s %11s %11s\n' ABI variant unstripped stripped gzip
 printf '%s' "$table"
-echo "ffi-android: all checks pass; sizes in $build/sizes.json"
+
+# The size budget (H-190), after sizes.json: a failed run keeps its sizes.
+over=0
+for m in $measured; do
+    abi=${m%%:*}
+    size_s=${m##*:}
+    line=$(rq_size_check "$budget" android "$abi" "$size_s") || {
+        variant=${m#*:}
+        echo "ffi-android: build ${variant%%:*}: $line" >&2
+        over=1
+    }
+done
+[ "$over" = 0 ] || fail "the size budget failed; sizes in $build/sizes.json"
+echo "ffi-android: all checks pass; every stripped size is within the budget $budget; sizes in $build/sizes.json"

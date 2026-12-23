@@ -663,8 +663,22 @@ setup
 expect_exit run_nm_skips_llvm_bitcode 0 ios --only xcframework &&
     { [ "$(grep -c '^xcrun nm -gU --no-llvm-bc ' "$st/calls")" = 2 ] &&
         ok run_nm_skips_llvm_bitcode || bad run_nm_skips_llvm_bitcode "$(grep 'xcrun nm' "$st/calls")"; }
+# budget_file <ios-arm64 budget or -> <ios-arm64-simulator budget or ->
+# [<schema>]: $st/budget.json (- leaves out the entry).
+budget_file() {
+    python3 - "$st/budget.json" "$1" "$2" "${3:-rivqen-ffi-size-budget/1}" "${4:-ios-arm64-simulator}" <<'PY2'
+import json, sys
+b = {}
+for name, v in (("ios-arm64", sys.argv[2]), (sys.argv[5], sys.argv[3])):
+    if v != "-":
+        b[name] = {"budget": int(v), "base": 1, "date": "2026-12-23", "source": "test"}
+json.dump({"schema": sys.argv[4], "ios": {"builds": b}}, open(sys.argv[1], "w"))
+PY2
+}
 setup
 export FAKE_XCF_SIM_ID=ios-arm64_x86_64-simulator
+budget_file 9000 9000 rivqen-ffi-size-budget/1 ios-arm64_x86_64-simulator
+export RQ_SIZE_BUDGET=$st/budget.json
 if expect_exit run_slices_come_from_info_plist 0 ios --only xcframework --only ios-smoke; then
     has_call "^xcrun nm -gU --no-llvm-bc $st/build/RivqenFFI.xcframework/ios-arm64_x86_64-simulator/librivqen_ffi.a\$" &&
         grep '^xcrun --sdk iphonesimulator swiftc .*-o .*/ios-smoke/RivqenSmoke.app/RivqenSmoke' "$st/calls" |
@@ -672,7 +686,45 @@ if expect_exit run_slices_come_from_info_plist 0 ios --only xcframework --only i
         grep -q '"slice": "ios-arm64_x86_64-simulator", "target": "arm64-apple-ios18.0-simulator"' "$(report_dir)/report.json" &&
         ok run_slices_come_from_info_plist || bad run_slices_come_from_info_plist "paths"
 fi
-unset FAKE_XCF_SIM_ID
+unset FAKE_XCF_SIM_ID RQ_SIZE_BUDGET
+
+# --- run.sh: the size budget (H-190) ----------------------------------------------------
+# The fake swiftc gives 5000 bytes with the library and 1000 without: the
+# linked_delta of each slice is 4000.
+budget_line() { # budget_line <case> <want status> <reason or ""> <budget_file args...>
+    name=$1 want_status=$2 want_reason=$3
+    shift 3
+    setup
+    budget_file "$@"
+    want_exit=0
+    [ "$want_status" = pass ] || want_exit=1
+    RQ_SIZE_BUDGET=$st/budget.json
+    export RQ_SIZE_BUDGET
+    expect_exit "$name" "$want_exit" ios --only xcframework &&
+        { [ "$(step_status xcframework)" = "$want_status" ] &&
+            json_ok "$(report_dir)/data/xcframework.json" &&
+            { [ -z "$want_reason" ] || { grep -qxF "xcframework  fail     $want_reason" "$(report_dir)/summary.txt" &&
+                grep -qxF "ffi-ios: $want_reason" "$st/out.txt"; }; } &&
+            ok "$name" || bad "$name" "$(cat "$(report_dir)/summary.txt")"; }
+    unset RQ_SIZE_BUDGET
+}
+budget_line run_budget_under_passes pass "" 4001 4001
+grep -q '^ios-arm64-simulator: linked_delta 4000 bytes is within the budget$' "$(report_dir)/xcframework.log" &&
+    ok run_budget_under_is_in_the_log || bad run_budget_under_is_in_the_log "log"
+budget_line run_budget_equal_passes pass "" 4000 4000
+budget_line run_budget_above_fails fail \
+    "ios-arm64 4000 bytes is above the budget 3999 bytes (tools/ffi-mobile/size-budget.json, H-190)" 3999 4000
+budget_line run_budget_missing_entry_fails fail \
+    "ios-arm64-simulator has no budget entry (ios.builds.ios-arm64-simulator.budget in tools/ffi-mobile/size-budget.json, H-190)" 4000 -
+budget_line run_budget_wrong_schema_fails fail \
+    "ios-arm64 has no budget: $st/budget.json is not a rivqen-ffi-size-budget/1 file (tools/ffi-mobile/size-budget.json, H-190)" 4000 4000 other/1
+setup
+RQ_SIZE_BUDGET=$st/no-such.json
+export RQ_SIZE_BUDGET
+expect_exit run_budget_missing_file_fails 1 ios --only xcframework &&
+    { grep -qF "ios-arm64 has no budget: the file $st/no-such.json is missing" "$(report_dir)/summary.txt" &&
+        ok run_budget_missing_file_fails || bad run_budget_missing_file_fails "$(cat "$(report_dir)/summary.txt")"; }
+unset RQ_SIZE_BUDGET
 setup
 export FAKE_RUNTIMES="27.1" FAKE_DEVICE_TYPES="iPhone-15 iPad-Air-13 iPhone-Duo iPad-Pro-M9"
 if expect_exit run_device_type_is_the_newest_iphone_of_the_runtime 0 ios --only xcframework --only ios-smoke --only ios-bench; then
@@ -889,7 +941,8 @@ expect_exit mac_argument_is_usage_error 2 mac --all && ok mac_argument_is_usage_
 # A copy of the scripts in a small tree: its out/commit.txt and its directories
 # are not those of this checkout. The fake git of $bin is first on PATH.
 tree=$work/tree
-mkdir -p "$tree/tools/ffi-ios" "$tree/tools/ffi-android/lib" "$tree/tools/platform-spikes" "$tree/tools/ffi-mobile"
+mkdir -p "$tree/tools/ffi-ios" "$tree/tools/ffi-android/lib" "$tree/tools/platform-spikes" "$tree/tools/ffi-mobile/lib"
+cp "$repo/tools/ffi-mobile/lib/budget.sh" "$tree/tools/ffi-mobile/lib/"
 cp "$repo/tools/ffi-ios/run.sh" "$tree/tools/ffi-ios/"
 cp "$repo/tools/ffi-mobile/mac.sh" "$tree/tools/ffi-mobile/"
 cp "$repo/tools/ffi-android/lib/repo.sh" "$tree/tools/ffi-android/lib/"

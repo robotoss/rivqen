@@ -42,11 +42,33 @@ The script stops with exit status 1 at the first build that fails a check.
 3. **Sizes.** The script writes `sizes.json`: for each ABI and variant, the
    size of the unstripped file, of the stripped file (`llvm-objcopy
    --strip-all`) and of the stripped file after `gzip -9 -n`, in bytes.
+4. **Size budget (H-190).** After `sizes.json` is written, the stripped size
+   of each build must be at most the budget of its ABI in
+   `tools/ffi-mobile/size-budget.json`. The script reads the file with
+   `plutil` when it is on `PATH` (macOS), else with `python3`. A build above
+   its budget, or an ABI without an entry, gives one line and exit status 1,
+   for example:
+
+   ```text
+   ffi-android: build legacy: x86_64 4400000 bytes is above the budget 4341000 bytes (tools/ffi-mobile/size-budget.json, H-190)
+   ```
+
+   `sizes.json` stays, so you can see all sizes. `RQ_SIZE_BUDGET` names
+   another budget file (a test seam).
+
+<Badge type="tip" text="FACT" /> The budget (H-190) is the measured size of
+the legacy build (the largest) + 10 %: `arm64-v8a` 4,093,000 bytes (base
+3,721,048), `x86_64` 4,341,000 bytes (base 3,946,144). Base measured on
+2026-12-23 in the sandbox with NDK r31 beta. The file holds each base, its date
+and its source.
 
 `lib/test.sh` tests the two checkers on the fixture lists in `lib/fixtures/`
 and on names from the real header and `jni.rs`. It also tests `lib/repo.sh`,
 alone and through `build.sh` and `kit.sh`: `out/commit.txt` present, missing
-and malformed, and the directory rule. A fake git on `PATH` fails the test
+and malformed, and the directory rule. It runs `build.sh` with a fake build
+toolchain (`cargo`, `rustc`, the LLVM tools and the compiler) against a test
+budget: under, equal, above and a missing entry. A case checks the numbers of
+`tools/ffi-mobile/size-budget.json`. A fake git on `PATH` fails the test
 when a script calls it. A case checks that the root `.gitignore` has the line
 `/out/`. It needs no compiler.
 

@@ -522,6 +522,9 @@ app_build() {
 }
 
 step_xcframework() {
+    # First, before any check: a failed step leaves no XCFramework or bindings
+    # of an earlier run that ios-smoke could use.
+    rm -rf "$build/RivqenFFI.xcframework" "$build/bindings" "$build/headers"
     need_tools rustup cargo rustc || return 1
     # shellcheck disable=SC2046
     rust_prepare $(rust_targets) || return 1
@@ -684,6 +687,20 @@ step_ios_smoke() {
     # from simctl) and is not empty here, so the name always passes; the check
     # guards a later change of SIM_TAG or of the name form.
     own_sim "$sim_name" || { why "refusing the simulator name $sim_name (only rivqen-p2-$SIM_TAG-<version>)"; return 1; }
+    # The XCFramework of this run only: when the step xcframework ran and
+    # failed, an XCFramework of an earlier run is not used. When the step was
+    # not selected (--only ios-smoke, --skip xcframework), the one in the build
+    # directory is used with a warning and the report says so.
+    case "$xcf_state" in
+        pass) xcf_earlier=false ;;
+        "")
+            xcf_earlier=true
+            ;;
+        *)
+            why "the step xcframework failed in this run: ios-smoke does not use an XCFramework of an earlier run"
+            return 1
+            ;;
+    esac
     sim_lib=""
     if [ -f "$build/RivqenFFI.xcframework/Info.plist" ]; then
         while read -r id path variant; do
@@ -696,6 +713,8 @@ EOF
         why "no XCFramework in $build: run the step xcframework first"
         return 1
     fi
+    [ "$xcf_earlier" = false ] ||
+        tell "warning: the step xcframework did not run: the XCFramework and the bindings in $build come from an earlier run"
     app=$build/ios-smoke/RivqenSmoke.app
     rm -rf "$app"
     mkdir -p "$app"
@@ -748,10 +767,13 @@ EOF
     passed=$(grep -v '"check":"summary"' "$report/ios-smoke.jsonl" | grep -c '"ok":true' || true)
     failed=$(grep -v '"check":"summary"' "$report/ios-smoke.jsonl" | grep -c '"ok":false' || true)
     runtime=$(xcrun simctl list runtimes | grep "^iOS $sim_os " | head -n 1)
-    device_type=$(lab_value LAB_SIM_DEVICE_TYPE)
+    # The type that the simulator was made with (sim_device_type above), not
+    # the default of lab-env.sh.
+    device_type=$sim_device_type
     {
         echo "{"
         echo "  \"device\": {\"name\": \"$sim_name\", \"type\": $(json_str "${device_type##*.}"), \"runtime\": $(json_str "$runtime")},"
+        echo "  \"xcframework_from_earlier_run\": $xcf_earlier,"
         echo "  \"status\": $(json_str "$status"), \"passed\": $passed, \"failed\": $failed,"
         echo '  "checks": ['
         sed 's/^/    /' "$report/ios-smoke.jsonl" | sed '$!s/$/,/'
@@ -843,6 +865,9 @@ selected() {
 
 say "report: $report"
 say "build $build"
+# The status of the step xcframework in this run: "" (not selected), pass or fail.
+xcf_state=""
+xcf_earlier=false
 for step in $STEPS; do
     if ! selected "$step"; then
         record "$step" skipped 0 "not selected (--only/--skip)"
@@ -859,6 +884,7 @@ for step in $STEPS; do
     sim_cleanup >>"$report/$step.log" 2>&1
     current=""
     record "$step" "$status" $(($(date +%s) - t0)) "$reason"
+    [ "$step" != xcframework ] || xcf_state=$status
     say "$step: $status${reason:+ ($reason)}"
 done
 

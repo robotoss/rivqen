@@ -1661,3 +1661,71 @@ fn meta_open_directory_that_is_a_link_is_unavailable() {
     assert_eq!(error.op(), "meta.open");
     assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
 }
+
+/// A victim directory with a file that is not a database at the place of
+/// `meta.sqlite` (an open gives `Corrupted`, so a reset would empty it),
+/// and a link `<test>/app -> victim`.
+#[cfg(unix)]
+fn linked_victim(dir: &TestDir) -> (PathBuf, PathBuf) {
+    let victim = dir.path().join("victim");
+    fs::create_dir(&victim).unwrap();
+    fs::write(victim.join(DB_FILE), vec![0x42; 4096]).unwrap();
+    fs::write(victim.join("keep"), b"keep").unwrap();
+    let link = dir.path().join("app");
+    std::os::unix::fs::symlink(&victim, &link).unwrap();
+    (victim, link)
+}
+
+#[cfg(unix)]
+#[test]
+fn meta_open_m1_last_component_link_is_never_resolved() {
+    // `app/.` and `app/` name the link target when the last component is
+    // resolved: the open must refuse them as it refuses `app`, and the
+    // reset must not empty the target (security review M-1).
+    let dir = TestDir::new("open_m1_last_component_link");
+    let (victim, link) = linked_victim(&dir);
+    let spellings = [
+        link.join("."),
+        PathBuf::from(format!("{}/", link.display())),
+    ];
+    for path in &spellings {
+        let error = MetaDb::open(path).expect_err("a link");
+        assert_eq!(
+            (error.kind(), error.op()),
+            (StoreErrorKind::Unavailable, "meta.open"),
+            "{}",
+            path.display()
+        );
+        let error = MetaDb::open_or_reset(path, &mut |buf| {
+            buf.fill(7);
+            Ok(())
+        })
+        .expect_err("a link");
+        assert_eq!(
+            (error.kind(), error.op()),
+            (StoreErrorKind::Unavailable, "meta.open"),
+            "{}",
+            path.display()
+        );
+    }
+    assert_eq!(fs::read(victim.join("keep")).unwrap(), b"keep");
+    assert_eq!(fs::read(victim.join(DB_FILE)).unwrap(), vec![0x42; 4096]);
+    assert_eq!(fs::read_dir(&victim).unwrap().count(), 2);
+}
+
+#[test]
+fn meta_open_m1_directory_named_dot_dot_is_unavailable() {
+    let dir = TestDir::new("open_m1_dot_dot");
+    let inner = dir.path().join("inner");
+    fs::create_dir(&inner).unwrap();
+    for path in [inner.join(".."), PathBuf::from(".."), PathBuf::new()] {
+        let error = MetaDb::open(&path).expect_err("not a normal name");
+        assert_eq!(
+            (error.kind(), error.op()),
+            (StoreErrorKind::Unavailable, "meta.open"),
+            "{}",
+            path.display()
+        );
+    }
+    assert!(!dir.path().join(DB_FILE).exists());
+}

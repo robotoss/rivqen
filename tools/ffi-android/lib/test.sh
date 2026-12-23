@@ -364,5 +364,41 @@ for section, builds in want.items():
         assert e["date"] == day and e["source"], (name, e)
 EOF
 
+# rq_size_check itself (review I-7): a budget or a size that is not a plain
+# non-negative integer of at most 12 digits fails closed with one line.
+raw_budget() { # raw_budget <JSON text of the arm64-v8a budget>: $work/raw.json
+    printf '{"schema": "rivqen-ffi-size-budget/1", "android": {"builds": {"arm64-v8a": {"budget": %s}}}}\n' "$1" >"$work/raw.json"
+}
+check_size() { # check_size <size>: rq_size_check of $work/raw.json
+    sh -c '. "$1"; rq_size_check "$2" android arm64-v8a "$3"' sh "$repo/tools/ffi-mobile/lib/budget.sh" "$work/raw.json" "$1"
+}
+# The value text in a line depends on the reader (plutil prints 4000.500000 and
+# true, python3 4000.5 and True): <want> is a pattern.
+size_case() { # size_case <case> <JSON budget> <size> <want exit> <want pattern or "">
+    raw_budget "$2"
+    if out=$(check_size "$3"); then got=0; else got=$?; fi
+    # shellcheck disable=SC2254 # $5 is a pattern
+    if [ "$got" = "$4" ] && case "$out" in $5) true ;; *) false ;; esac; then
+        echo "PASS $1"
+        passed=$((passed + 1))
+    else
+        echo "FAIL $1: exit $got, output '$out'"
+        failed=$((failed + 1))
+    fi
+}
+not_plain="has a budget that is not a plain integer of at most 12 digits"
+size_case budget_12_digits_passes 999999999999 5 0 ""
+size_case budget_13_digits_fails_closed_also_for_size_0 1000000000000 0 1 "arm64-v8a $not_plain: *"
+size_case budget_13_digits_fails 1000000000000 5 1 "arm64-v8a $not_plain: '1000000000000' (tools/ffi-mobile/size-budget.json, H-190)"
+size_case budget_negative_fails -1 5 1 "arm64-v8a $not_plain: '-1' (tools/ffi-mobile/size-budget.json, H-190)"
+size_case budget_fraction_fails 4000.5 5 1 "arm64-v8a $not_plain: '4000.5*' (tools/ffi-mobile/size-budget.json, H-190)"
+size_case budget_exponent_fails 4e6 5 1 "arm64-v8a $not_plain: '4000000.0*' (tools/ffi-mobile/size-budget.json, H-190)"
+size_case budget_boolean_fails true 5 1 "arm64-v8a $not_plain: '[Tt]rue' (tools/ffi-mobile/size-budget.json, H-190)"
+size_case budget_zero_passes_size_zero 0 0 0 ""
+size_case size_13_digits_fails 4000 1234567890123 1 \
+    "arm64-v8a has a measured size that is not a plain integer of at most 12 digits: '1234567890123' (tools/ffi-mobile/size-budget.json, H-190)"
+size_case size_with_a_sign_fails 4000 +5 1 \
+    "arm64-v8a has a measured size that is not a plain integer of at most 12 digits: '+5' (tools/ffi-mobile/size-budget.json, H-190)"
+
 echo "ffi-android lib tests: $passed passed, $failed failed"
 [ "$failed" -eq 0 ]

@@ -82,10 +82,11 @@ else
 fi
 
 # --- names in device commands (before any adb call) ------------------------------
-# Every name that goes into a command on the device matches [A-Za-z0-9._-]+.
+# Every name that goes into a command on the device matches [A-Za-z0-9._-]+,
+# is not "." or "..", and does not start with "-" (no option of a device command).
 safe_name() {
     case "$1" in
-        "" | *[!A-Za-z0-9._-]*) return 1 ;;
+        "" | . | .. | -* | *[!A-Za-z0-9._-]*) return 1 ;;
         *) return 0 ;;
     esac
 }
@@ -93,11 +94,11 @@ for top in lib tests; do
     [ -d "$kit/$top" ] || fail "the kit has no $top/ directory"
     for abi_dir in "$kit/$top"/*; do
         [ -d "$abi_dir" ] || fail "the kit has a file where an ABI directory must be: $abi_dir"
-        safe_name "$(basename "$abi_dir")" || fail "refused kit path: $abi_dir (names must match [A-Za-z0-9._-]+)"
+        safe_name "$(basename "$abi_dir")" || fail "refused kit path: $abi_dir (names must match [A-Za-z0-9._-]+, not . or .., no leading -)"
         for f in "$abi_dir"/* "$abi_dir"/.[!.]*; do
             [ -e "$f" ] || continue
             [ -f "$f" ] && [ ! -L "$f" ] || fail "refused kit path: $f (only plain files)"
-            safe_name "$(basename "$f")" || fail "refused kit path: $f (names must match [A-Za-z0-9._-]+)"
+            safe_name "$(basename "$f")" || fail "refused kit path: $f (names must match [A-Za-z0-9._-]+, not . or .., no leading -)"
         done
     done
 done
@@ -105,7 +106,7 @@ for list in "$kit"/tests/*/list.txt; do
     [ -f "$list" ] || continue
     while IFS= read -r name; do
         [ -n "$name" ] || continue
-        safe_name "$name" || fail "refused test binary name '$name' in $list (names must match [A-Za-z0-9._-]+)"
+        safe_name "$name" || fail "refused test binary name '$name' in $list (names must match [A-Za-z0-9._-]+, not . or .., no leading -)"
         [ -f "$(dirname "$list")/$name" ] || fail "$list names $name, which is not in the kit"
     done <"$list"
 done
@@ -133,11 +134,11 @@ chosen=explicit
 if [ -z "$serial" ]; then
     # The candidates: every online device except emulator-5554, which is never
     # used (DL-275) and may belong to another project.
-    candidates=$(printf '%s\n' "$online" | grep -vx 'emulator-5554' || true)
+    candidates=$(printf '%s\n' "$online" | grep -Fvx 'emulator-5554' || true)
     count=$(printf '%s' "$candidates" | grep -c . || true)
     case "$count" in
         0)
-            if printf '%s\n' "$online" | grep -qx 'emulator-5554'; then
+            if printf '%s\n' "$online" | grep -Fqx 'emulator-5554'; then
                 fail "only emulator-5554 is online, and emulator-5554 is never used (DL-275): connect a phone on USB or start emulator-5600"
             fi
             fail "no device: connect a phone on USB or start emulator-5600, then run again"
@@ -152,7 +153,7 @@ fi
 case "$serial" in
     emulator-5554) fail "emulator-5554 is never used (DL-275): give another device" ;;
 esac
-printf '%s\n' "$online" | grep -qx -- "$serial" || fail "the device $serial is not online (adb devices); give --serial with a serial that adb devices shows"
+printf '%s\n' "$online" | grep -Fqx -- "$serial" || fail "the device $serial is not online (adb devices); give --serial with a serial that adb devices shows"
 shown=$(mask "$serial")
 
 # Every adb call reads /dev/null: `adb shell` forwards its standard input to
@@ -161,21 +162,30 @@ adb_s() {
     # shellcheck disable=SC2086
     $ADB -s "$serial" "$@" </dev/null
 }
-# One shell command on the device. The last line of the output is the exit
-# status; no such line means the connection was lost.
+# Device text (properties, load) in the terminal, the report and the merge
+# command: without control characters (an escape sequence of a device cannot
+# reach the terminal). Newlines stay.
+clean() {
+    tr -d '\000-\011\013-\037\177'
+}
+# One shell command on the device. The last line of the output must be
+# RQ_EXIT=<status>; any other last line (or none) means the connection was lost.
 lost=0
 run_device() { # run_device <log file> <command>: the exit status of the command, 255 when lost
     adb_s shell "$2; echo RQ_EXIT=\$?" >"$1" 2>&1
-    status=$(sed -n 's/^RQ_EXIT=\([0-9]*\).*/\1/p' "$1" | tail -n 1)
-    if [ -z "$status" ]; then
-        lost=1
-        return 255
-    fi
-    sed -i.bak '/^RQ_EXIT=/d' "$1" && rm -f "$1.bak"
+    last=$(tail -n 1 "$1" | tr -d '\r')
+    case "$last" in
+        RQ_EXIT=[0-9] | RQ_EXIT=[0-9][0-9] | RQ_EXIT=[0-9][0-9][0-9]) status=${last#RQ_EXIT=} ;;
+        *)
+            lost=1
+            return 255
+            ;;
+    esac
+    sed -i.bak '$d' "$1" && rm -f "$1.bak"
     return "$status"
 }
 prop() {
-    adb_s shell getprop "$1" 2>/dev/null | tr -d '\r'
+    adb_s shell getprop "$1" 2>/dev/null | tr -d '\r' | clean
 }
 
 model=$(prop ro.product.model)
@@ -198,7 +208,7 @@ for abi in $(echo "$abilist" | tr ',' ' '); do
 done
 say "device $shown: $model, Android $release (API $sdk_level), ABIs $abilist"
 if [ "$chosen" = auto ]; then
-    if printf '%s\n' "$online" | grep -qx 'emulator-5554'; then
+    if printf '%s\n' "$online" | grep -Fqx 'emulator-5554'; then
         say "selected $model ($shown): the only online device other than emulator-5554 (never used); give --serial to select a device"
     else
         say "selected $model ($shown): the only online device; give --serial to select a device"
@@ -213,10 +223,9 @@ fi
 
 # --- the files to push: each one listed in kit.json with its SHA-256 -------------
 # kit.json has one line per file: {"path": "<path>", "size": <n>, "sha256": "<hex>"}
-sed -n 's/^ *{"path": "\([^"]*\)", "size": [0-9]*, "sha256": "\([0-9a-f]*\)"}.*/\2 \1/p' \
-    "$kit/kit.json" >"${TMPDIR:-/tmp}/rq-kit-sums.$$" || fail "cannot read $kit/kit.json"
-sums=$(cat "${TMPDIR:-/tmp}/rq-kit-sums.$$")
-rm -f "${TMPDIR:-/tmp}/rq-kit-sums.$$"
+# No temporary file: the list goes into a variable.
+sums=$(sed -n 's/^ *{"path": "\([^"]*\)", "size": [0-9]*, "sha256": "\([0-9a-f]*\)"}.*/\2 \1/p' "$kit/kit.json") ||
+    fail "cannot read $kit/kit.json"
 [ -n "$sums" ] || fail "kit.json lists no file"
 push_lib=$(cd "$kit" && ls "lib/$kit_abi")
 push_tests=""
@@ -312,18 +321,26 @@ mkdirs="$dir/tmp $dir/work $dir/lib"
 [ -z "$push_tests" ] || mkdirs="$mkdirs $dir/tests"
 run_device "$report/mkdir.log" "mkdir $mkdirs" || fail "cannot make the directories in $dir"
 # Only the verified files, one list per directory (adb push of the files, not of a directory).
-# shellcheck disable=SC2046
-adb_s push $(for f in $push_lib; do printf '%s ' "$kit/lib/$kit_abi/$f"; done) "$dir/lib/" >"$report/push.log" 2>&1 ||
+# The list is built as arguments, so a kit path with a space stays one argument
+# (the names are safe_name names: the loop over $push_lib splits only there).
+set --
+for f in $push_lib; do set -- "$@" "$kit/lib/$kit_abi/$f"; done
+adb_s push "$@" "$dir/lib/" >"$report/push.log" 2>&1 ||
     fail "adb push of lib failed (see $report/push.log)"
 if [ -n "$push_tests" ]; then
-    # shellcheck disable=SC2046
-    adb_s push $(for f in $push_tests; do printf '%s ' "$kit/tests/$kit_abi/$f"; done) "$dir/tests/" >>"$report/push.log" 2>&1 ||
+    set --
+    for f in $push_tests; do set -- "$@" "$kit/tests/$kit_abi/$f"; done
+    adb_s push "$@" "$dir/tests/" >>"$report/push.log" 2>&1 ||
         fail "adb push of tests failed"
     run_device "$report/mkdir.log" "chmod 755 $dir/tests/*" || fail "cannot make the test binaries executable"
 fi
 adb_s push "$kit/smoke.dex" "$kit/bench.dex" "$kit/page.html" "$dir/" >>"$report/push.log" 2>&1 ||
     fail "adb push of the dex files failed"
 
+# sq <text>: <text> as one shell word in single quotes (a ' becomes '\'').
+sq() {
+    printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
 json_str() {
     printf '"%s"' "$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr -d '\n\r')"
 }
@@ -336,7 +353,7 @@ write_report() {
     case_list=""
     sep=""
     for f in $bench_cases; do
-        case_list="$case_list$sep\"bench/$(basename "$f")\""
+        case_list="$case_list$sep\"bench/$f.json\""
         sep=", "
     done
     {
@@ -451,9 +468,9 @@ if [ "$mode" = all ] || [ "$mode" = bench ]; then
     if [ "${RQ_BENCH_QUICK:-0}" = 1 ]; then warmup=5 docs=20; else warmup=200 docs=1000; fi
     harness="cd $dir && CLASSPATH=$dir/bench.dex app_process -Djna.boot.library.path=$dir/lib -Djna.nounpack=true -Djava.io.tmpdir=$dir/tmp /system/bin dev.rivqen.spikes.ffi.MainKt --lib $dir/lib/libffi_bench.so"
     loadavg() {
-        adb_s shell cat /proc/loadavg 2>/dev/null | tr -d '\r' | awk '{ print $1, $2, $3 }'
+        adb_s shell cat /proc/loadavg 2>/dev/null | tr -d '\r' | clean | awk '{ print $1, $2, $3 }'
     }
-    cpus=$(adb_s shell getconf _NPROCESSORS_ONLN 2>/dev/null | tr -d '\r')
+    cpus=$(adb_s shell getconf _NPROCESSORS_ONLN 2>/dev/null | tr -d '\r' | clean)
     load_start=$(loadavg)
     say "bench: load at start $load_start ($cpus CPUs)"
     if [ -n "$cpus" ] && [ -n "$load_start" ] &&
@@ -474,7 +491,7 @@ if [ "$mode" = all ] || [ "$mode" = bench ]; then
                     say "bench $case_name"
                     if run_device "$report/bench/$case_name.log" "rm -f $dir/case.json && $harness --path $path --direction $direction --size 1048576 --chunk $chunk --warmup $warmup --docs $docs --out $dir/case.json && cat $dir/case.json"; then
                         grep '^{' "$report/bench/$case_name.log" | tr -d '\r' >"$report/bench/$case_name.json"
-                        bench_cases="$bench_cases $report/bench/$case_name.json"
+                        bench_cases="$bench_cases $case_name"
                     else
                         need_online
                         bench_ok=0
@@ -491,15 +508,20 @@ if [ "$mode" = all ] || [ "$mode" = bench ]; then
     if [ "$bench_ok" = 1 ]; then bench_state=pass; else result=fail; fi
     # The result form of the other ffi-bench targets (merge.mjs; CONTRACT.md section 10).
     if [ "$bench_state" = pass ]; then
-        merge_cmd="node tools/platform-spikes/ffi-bench/merge.mjs --target android-device --date $(date -u +%Y-%m-%d) --machine '$model' --os 'Android $release (API $sdk_level), $kit_abi' --toolchain-file $report/bench/versions.json --load-start '$load_start' --load-end '$load_end' --out $report/bench/android-device.json$bench_cases"
-        echo "$merge_cmd" >"$report/bench/merge-command.txt"
+        # Each value is shell-quoted: a model or a load text with a quote stays
+        # text when the command is pasted (review L-3).
+        day=$(date -u +%Y-%m-%d)
+        set -- --target android-device --date "$day" --machine "$model" \
+            --os "Android $release (API $sdk_level), $kit_abi" \
+            --toolchain-file "$report/bench/versions.json" \
+            --load-start "$load_start" --load-end "$load_end" \
+            --out "$report/bench/android-device.json"
+        for c in $bench_cases; do set -- "$@" "$report/bench/$c.json"; done
+        merge_cmd="node tools/platform-spikes/ffi-bench/merge.mjs"
+        for a in "$@"; do merge_cmd="$merge_cmd $(sq "$a")"; done
+        printf '%s\n' "$merge_cmd" >"$report/bench/merge-command.txt"
         if command -v node >/dev/null 2>&1; then
-            (cd "$repo" && node tools/platform-spikes/ffi-bench/merge.mjs --target android-device \
-                --date "$(date -u +%Y-%m-%d)" --machine "$model" \
-                --os "Android $release (API $sdk_level), $kit_abi" \
-                --toolchain-file "$report/bench/versions.json" \
-                --load-start "$load_start" --load-end "$load_end" \
-                --out "$report/bench/android-device.json" $bench_cases) >"$report/bench/merge.log" 2>&1 ||
+            (cd "$repo" && node tools/platform-spikes/ffi-bench/merge.mjs "$@") >"$report/bench/merge.log" 2>&1 ||
                 { bench_state=fail; result=fail; say "FAIL bench merge; log $report/bench/merge.log"; }
         else
             say "node not found: merge the cases later with the command in $report/bench/merge-command.txt"

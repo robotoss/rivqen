@@ -27,9 +27,20 @@ here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 RQ_WHO=ffi-mobile
 . "$repo/tools/ffi-android/lib/repo.sh"
-# Test seams (tools/ffi-ios/lib/test.sh).
-DEVICE=${RQ_MOBILE_DEVICE:-sh $repo/tools/ffi-android/device.sh}
-IOS=${RQ_MOBILE_IOS:-sh $repo/tools/ffi-ios/run.sh}
+# Test seams (tools/ffi-ios/lib/test.sh). Without a seam, the script of the
+# repository runs as sh "<repository>/<path>", so a repository path with a
+# space stays one argument.
+# seam <seam command or ""> <path in the repository> [args...]
+seam() {
+    seam_cmd=$1 seam_path=$2
+    shift 2
+    if [ -n "$seam_cmd" ]; then
+        # shellcheck disable=SC2086 # a test seam is a command with arguments
+        $seam_cmd "$@"
+    else
+        sh "$repo/$seam_path" "$@"
+    fi
+}
 
 say() {
     echo "ffi-mobile: $*"
@@ -108,8 +119,7 @@ if [ -n "$android_reason" ]; then
     say "android-device: skipped ($android_reason)"
 else
     say "android-device: sh tools/ffi-android/device.sh (log $logs/android-device.log)"
-    # shellcheck disable=SC2086
-    RQ_ADB=$adb_cmd RQ_ANDROID_SERIAL=$serial $DEVICE </dev/null 2>&1 | tee "$logs/android-device.log"
+    RQ_ADB=$adb_cmd RQ_ANDROID_SERIAL=$serial seam "${RQ_MOBILE_DEVICE:-}" tools/ffi-android/device.sh </dev/null 2>&1 | tee "$logs/android-device.log"
     # The status of device.sh, not of tee: device.sh prints PASS or FAIL last.
     if grep -q '^ffi-android device: PASS' "$logs/android-device.log"; then st=pass; else st=fail; fi
     path=$(report_of "$logs/android-device.log")
@@ -118,8 +128,7 @@ fi
 
 # --- 2. iOS and the Mac steps --------------------------------------------------
 say "ios: sh tools/ffi-ios/run.sh (log $logs/ios.log)"
-# shellcheck disable=SC2086
-$IOS </dev/null >"$logs/ios.log" 2>&1
+seam "${RQ_MOBILE_IOS:-}" tools/ffi-ios/run.sh </dev/null >"$logs/ios.log" 2>&1
 code=$?
 cat "$logs/ios.log"
 path=$(report_of "$logs/ios.log")

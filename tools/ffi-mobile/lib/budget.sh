@@ -31,6 +31,14 @@ PY
     fi
 }
 
+# rq_bytes_ok <value>: exit 0 when <value> is 1 to 12 digits and nothing else.
+rq_bytes_ok() {
+    case "$1" in
+        "" | *[!0-9]*) return 1 ;;
+    esac
+    [ "${#1}" -le 12 ]
+}
+
 # rq_size_check <file> <section: android or ios> <name: ABI or slice> <size>:
 # exit 0 when <size> is at most the budget of <name>. Otherwise prints one line
 # and exits 1: the size above the budget, no entry for <name>, or a file that
@@ -46,22 +54,16 @@ rq_size_check() {
         return 1
     fi
     limit=$(rq_budget_value "$1" "$2.builds.$3.budget") || limit=""
-    case "$limit" in
-        "")
-            echo "$3 has no budget entry ($2.builds.$3.budget in $RQ_BUDGET_NAME)"
-            return 1
-            ;;
-        *[!0-9]*)
-            echo "$3 has a budget that is not a number of bytes: '$limit' ($RQ_BUDGET_NAME)"
-            return 1
-            ;;
-    esac
-    case "$4" in
-        "" | *[!0-9]*)
-            echo "$3 has no measured size: '$4' ($RQ_BUDGET_NAME)"
-            return 1
-            ;;
-    esac
+    if [ -z "$limit" ]; then
+        echo "$3 has no budget entry ($2.builds.$3.budget in $RQ_BUDGET_NAME)"
+        return 1
+    fi
+    # Fail closed: only a plain non-negative integer of at most 12 digits (no
+    # sign, point, exponent, space or other text) goes into the test below.
+    rq_bytes_ok "$limit" ||
+        { echo "$3 has a budget that is not a plain integer of at most 12 digits: '$limit' ($RQ_BUDGET_NAME)"; return 1; }
+    rq_bytes_ok "$4" ||
+        { echo "$3 has a measured size that is not a plain integer of at most 12 digits: '$4' ($RQ_BUDGET_NAME)"; return 1; }
     if [ "$4" -gt "$limit" ]; then
         echo "$3 $4 bytes is above the budget $limit bytes ($RQ_BUDGET_NAME)"
         return 1

@@ -68,6 +68,20 @@ iOS and Mac check of the FFI library in one command. It runs only on macOS.
      (`linked_delta`) and the `__TEXT` and `__DATA` sizes (`size`). The
      difference also holds the bindings, `RivqenStream.swift` and the smoke
      code.
+   - Size budget (H-190): after `xcframework.json` is written, the
+     `linked_delta` of each slice must be at most its budget in
+     `tools/ffi-mobile/size-budget.json` (read with `plutil`). A slice above
+     its budget, or a slice without an entry, fails the step with one line,
+     for example `ios-arm64 4600000 bytes is above the budget 4541000 bytes
+     (tools/ffi-mobile/size-budget.json, H-190)`. The file has entries for
+     `ios-arm64` and `ios-arm64-simulator` only, so the simulator slice of an
+     Intel Mac (`ios-arm64_x86_64-simulator`) fails until it gets an entry.
+     `RQ_SIZE_BUDGET` names another budget file (a test seam).
+
+     <Badge type="tip" text="FACT" /> The budget is the `linked_delta`
+     measured on the Mac with Xcode 27.3 on 2026-12-23 + 10 %: `ios-arm64`
+     4,541,000 bytes (base 4,127,896), `ios-arm64-simulator` 4,593,000 bytes
+     (base 4,175,360).
 
 ### macos-host
 
@@ -235,14 +249,16 @@ the repository but not below `out/`.
    the directory rule, the choice of the simulator version (fake runtimes:
    newest available, none, an explicit version that is not installed), the
    missing tools (a `PATH` without them; `cargo` in `~/.cargo/bin`; an old
-   `java`) and the variables that `mac.sh` passes through. The fake `git`
+   `java`), the variables that `mac.sh` passes through, and the size budget
+   (a test budget file: under, equal, above, a missing entry, a missing file,
+   another schema). The fake `git`
    fails each case in which a script calls it. It needs `python3` to read `report.json`.
 2. Run `sh tools/ffi-ios/lib/host-smoke.sh`. It compiles `smoke/*.swift` with
    the host Swift against the host build of `rivqen-ffi` (feature `legacy`)
    and runs the smoke checks.
 
 <Badge type="tip" text="FACT" /> Measured on 2026-12-20 in the sandbox (Linux
-arm64, Rust 1.99.1, Swift 6.4 for Linux): `lib/test.sh` 78 cases pass (2026-12-22, with a fake git that fails any call, fake runtimes for the simulator version and the device types (JSON), a `PATH` without the tools, a fake cargo whose `--offline` build fails before `cargo fetch`, a fake `nm` that fails with a message, and a fake `plutil` that reads `Info.plist` and JSON);
+arm64, Rust 1.99.1, Swift 6.4 for Linux): `lib/test.sh` 85 cases pass (2026-12-23, with a fake git that fails any call, fake runtimes for the simulator version and the device types (JSON), a `PATH` without the tools, a fake cargo whose `--offline` build fails before `cargo fetch`, a fake `nm` that fails with a message, and a fake `plutil` that reads `Info.plist` and JSON);
 `lib/host-smoke.sh` 11 checks pass. With the engine kept alive by a test
 change, `engine_release_during_read_gives_closed` fails (read `OK` after the
 release), so the check finds a broken H-183.

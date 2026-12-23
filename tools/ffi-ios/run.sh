@@ -14,7 +14,9 @@
 #                need the step toolchain), then the static library (feature legacy) for aarch64-apple-ios and
 #                aarch64-apple-ios-sim (and x86_64-apple-ios on an Intel Mac),
 #                the UniFFI Swift bindings and headers, the XCFramework, the
-#                symbol check and the sizes
+#                symbol check, the sizes and the size budget (H-190: the
+#                linked_delta of each slice at most its budget in
+#                tools/ffi-mobile/size-budget.json; no entry also fails)
 #   macos-host   tools/ffi-host/run.sh (Swift and Kotlin host suites) and the
 #                H-181/H-182 text form cases of the Swift suite on macOS
 #   ios-smoke    the Swift smoke test (tools/ffi-ios/smoke) as an app on a
@@ -41,6 +43,8 @@
 #   RQ_IOS_NO_INSTALL=1 never add a Rust target (the step fails instead)
 #   RQ_IOS_HOST_ONLY    swift or kotlin: run one host language (FFI_HOST_ONLY)
 #   RQ_IOS_SMOKE_TIMEOUT  seconds to wait for the smoke app (default 300)
+#   RQ_SIZE_BUDGET      the size budget file (default tools/ffi-mobile/size-budget.json;
+#                       a test seam)
 #
 # Report: <RQ_REPORT_ROOT>/ffi-ios-report-<YYYYMMDD-HHMM>/report.json, summary.txt
 # and one log per step. The simulator of ios-smoke is created by the run and
@@ -58,6 +62,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 RQ_WHO=ffi-ios
 . "$repo/tools/ffi-android/lib/repo.sh"
+. "$repo/tools/ffi-mobile/lib/budget.sh"
+budget=${RQ_SIZE_BUDGET:-$repo/tools/ffi-mobile/size-budget.json}
 
 STEPS="toolchain xcframework macos-host ios-smoke ios-bench android-r30"
 NDK_R30=30.0.16138531
@@ -554,6 +560,7 @@ step_xcframework() {
     echo "== symbols and sizes"
     entries=""
     sep=""
+    measured=""
     xcf_libraries "$xcf" >"$build/xcframework-libraries.txt" || { why "cannot read $xcf/Info.plist"; return 1; }
     cat "$build/xcframework-libraries.txt"
     # Descriptor 4: the commands in the loop (xcrun) do not read the list.
@@ -602,6 +609,7 @@ step_xcframework() {
         entries="$entries$sep    {\"slice\": \"$sname\", \"target\": \"$swift_target\", \"raw\": $raw, \"stripped_debug\": $stripped, \"gzip_stripped\": $gz, \"app_with_library\": $with, \"app_without_library\": $without, \"linked_delta\": $((with - without)), \"app_text\": $1, \"app_data\": $2, \"symbols\": $(json_str "$check")}"
         sep=",
 "
+        measured="$measured $sname:$((with - without))"
     done 4<"$build/xcframework-libraries.txt"
     [ -n "$entries" ] || { why "the XCFramework has no slice"; return 1; }
     {
@@ -617,6 +625,18 @@ step_xcframework() {
         echo "}"
     } >"$report/data/xcframework.json"
     cp "$report/data/xcframework.json" "$build/sizes.json"
+    # The size budget (H-190), after the sizes are written: a failed step keeps them.
+    echo "== size budget ($budget)"
+    over=""
+    for m in $measured; do
+        if line=$(rq_size_check "$budget" ios "${m%%:*}" "${m##*:}"); then
+            echo "${m%%:*}: linked_delta ${m##*:} bytes is within the budget"
+        else
+            tell "$line"
+            [ -n "$over" ] || over=$line
+        fi
+    done
+    [ -z "$over" ] || { why "$over"; return 1; }
     why "XCFramework $xcf"
 }
 

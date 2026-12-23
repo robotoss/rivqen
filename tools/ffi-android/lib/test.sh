@@ -154,7 +154,9 @@ no_git() { # no_git <case name>: fails the case when a script called git
 tree=$work/tree
 mkdir -p "$tree/tools/ffi-android/lib"
 cp "$repo/tools/ffi-android/build.sh" "$repo/tools/ffi-android/kit.sh" "$tree/tools/ffi-android/"
-cp "$here/toolchain.sh" "$here/repo.sh" "$tree/tools/ffi-android/lib/"
+cp "$here/toolchain.sh" "$here/repo.sh" "$here/check-exports.sh" "$here/check-elf.sh" "$tree/tools/ffi-android/lib/"
+mkdir -p "$tree/tools/ffi-mobile/lib"
+cp "$repo/tools/ffi-mobile/lib/budget.sh" "$tree/tools/ffi-mobile/lib/"
 t=$tree/tools/ffi-android
 in_tree() { # in_tree [NAME=value]... sh <script> [args]: with the fake tools (RQ_JNA_AAR stops kit.sh before a download)
     env PATH="$fake:$PATH" RQ_ANDROID_CLANG_DIR="$fake/clang" RQ_ANDROID_LLVM_DIR="$fake" \
@@ -259,6 +261,107 @@ expect dir_target_refused 1 "" allowed /r /r/target/ffi-android
 expect dir_outside_named_like_out_refused 1 "" allowed /r /r/outside
 expect dir_sibling_with_repository_prefix_allowed 0 "" allowed /r /r2/out
 expect gitignore_ignores_out 0 "" grep -qx '/out/' "$repo/.gitignore"
+
+# --- build.sh: the size budget (H-190) -------------------------------------
+# A fake build toolchain (first on PATH): cargo writes a library of
+# FAKE_SO_<arch> + 100 bytes, llvm-objcopy removes 100 bytes (the stripped
+# size is FAKE_SO_<arch>),
+# llvm-nm and llvm-objdump print the fixture lists; the header and jni.rs of
+# the tree are the fixtures.
+fb=$work/fake-build
+mkdir -p "$fb/clang" "$fb/sysroot/lib/rustlib/aarch64-linux-android" "$fb/sysroot/lib/rustlib/x86_64-linux-android"
+cat >"$fb/cargo" <<'EOF'
+#!/bin/sh
+target=""
+while [ $# -gt 0 ]; do
+    [ "$1" != --target ] || target=$2
+    shift
+done
+mkdir -p "$CARGO_TARGET_DIR/$target/release"
+case "$target" in
+    aarch64-*) n=$FAKE_SO_aarch64 ;;
+    *) n=$FAKE_SO_x86_64 ;;
+esac
+head -c "$((n + 100))" /dev/zero >"$CARGO_TARGET_DIR/$target/release/librivqen_ffi.so"
+EOF
+cat >"$fb/rustc" <<EOF
+#!/bin/sh
+case "\$*" in
+    "--print sysroot") echo "$fb/sysroot" ;;
+    *) echo "rustc 1.99.1 (fake)" ;;
+esac
+EOF
+printf '#!/bin/sh\n[ "$1" != --strip-all ] || head -c "$(($(wc -c <"$2") - 100))" "$2" >"$3"\n' >"$fb/llvm-objcopy"
+printf '#!/bin/sh\n[ "$1" = --version ] || cat "%s"\n' "$fx/exports-good.txt" >"$fb/llvm-nm"
+printf '#!/bin/sh\n[ "$1" = --version ] || cat "%s"\n' "$fx/objdump-good.txt" >"$fb/llvm-objdump"
+printf '#!/bin/sh\necho fake llvm-ar\n' >"$fb/llvm-ar"
+for triple in aarch64-linux-android x86_64-linux-android; do
+    printf '#!/bin/sh\necho "Android clang 21 (fake)"\n' >"$fb/clang/${triple}26-clang"
+done
+chmod +x "$fb"/* "$fb"/clang/*
+mkdir -p "$tree/crates/rivqen-ffi/include" "$tree/crates/rivqen-ffi/src/abi"
+cp "$fx/header.h" "$tree/crates/rivqen-ffi/include/rivqen_stream.h"
+cp "$fx/jni.rs" "$tree/crates/rivqen-ffi/src/abi/jni.rs"
+# budget_file <arm64-v8a budget or -> <x86_64 budget or ->: $work/budget.json
+budget_file() {
+    python3 - "$work/budget.json" "$1" "$2" <<'EOF'
+import json, sys
+b = {abi: {"budget": int(v), "base": 1, "date": "2026-12-23", "source": "test"}
+     for abi, v in (("arm64-v8a", sys.argv[2]), ("x86_64", sys.argv[3])) if v != "-"}
+json.dump({"schema": "rivqen-ffi-size-budget/1", "android": {"builds": b}}, open(sys.argv[1], "w"))
+EOF
+}
+built() { # built [NAME=value]...: build.sh of the tree with the fake build toolchain; stripped arm64 3000, x86_64 5000 bytes
+    env PATH="$fb:$fake:$PATH" RQ_ANDROID_CLANG_DIR="$fb/clang" RQ_ANDROID_LLVM_DIR="$fb" \
+        RQ_ANDROID_BUILD_DIR="$work/budget-build" RQ_SIZE_BUDGET="$work/budget.json" \
+        FAKE_SO_aarch64=3000 FAKE_SO_x86_64=5000 "$@" sh "$t/build.sh"
+}
+sizes_kept() { # sizes_kept <case>: sizes.json is valid JSON with four builds
+    if python3 -c 'import json, sys; assert len(json.load(open(sys.argv[1]))["builds"]) == 4' "$work/budget-build/sizes.json"; then
+        echo "PASS $1"
+        passed=$((passed + 1))
+    else
+        echo "FAIL $1"
+        failed=$((failed + 1))
+    fi
+}
+budget_file 3001 5001
+expect build_budget_under_passes 0 "" built
+grep -q '^ffi-android: all checks pass; every stripped size is within the budget ' "$work/out" ||
+    { echo "FAIL build_budget_under_pass_line: $(tail -n 1 "$work/out")"; failed=$((failed + 1)); }
+budget_file 3000 5000
+expect build_budget_equal_passes 0 "" built
+budget_file 3000 4999
+expect build_budget_above_fails 1 \
+    "ffi-android: build legacy: x86_64 5000 bytes is above the budget 4999 bytes (tools/ffi-mobile/size-budget.json, H-190)" built
+has build_budget_above_names_each_build \
+    "ffi-android: build default: x86_64 5000 bytes is above the budget 4999 bytes (tools/ffi-mobile/size-budget.json, H-190)"
+hasnt build_budget_above_only_the_abi_above "arm64-v8a 3000 bytes"
+sizes_kept build_budget_above_keeps_sizes
+budget_file 3000 -
+expect build_budget_missing_entry_fails 1 \
+    "ffi-android: build legacy: x86_64 has no budget entry (android.builds.x86_64.budget in tools/ffi-mobile/size-budget.json, H-190)" built
+budget_file 3000 4999
+expect build_budget_only_listed_abis 0 "" built RQ_ANDROID_ABIS=arm64-v8a
+no_git build_budget_no_git
+
+# The budget file of the repository: H-190 numbers, each above its base and at
+# most the base + 10 % rounded up to 1000 bytes.
+expect budget_file_of_the_repository 0 "" python3 - "$repo/tools/ffi-mobile/size-budget.json" <<'EOF'
+import json, math, sys
+d = json.load(open(sys.argv[1]))
+assert d["schema"] == "rivqen-ffi-size-budget/1", d["schema"]
+want = {"android": {"arm64-v8a": (4093000, 3721048), "x86_64": (4341000, 3946144)},
+        "ios": {"ios-arm64": (4541000, 4127896), "ios-arm64-simulator": (4593000, 4175360)}}
+for section, builds in want.items():
+    got = d[section]["builds"]
+    assert set(got) == set(builds), (section, sorted(got))
+    for name, (budget, base) in builds.items():
+        e = got[name]
+        assert (e["budget"], e["base"]) == (budget, base), (name, e)
+        assert e["base"] < budget <= math.ceil(e["base"] * 1.1 / 1000) * 1000, (name, e)
+        assert e["date"] == "2026-12-23" and e["source"], (name, e)
+EOF
 
 echo "ffi-android lib tests: $passed passed, $failed failed"
 [ "$failed" -eq 0 ]

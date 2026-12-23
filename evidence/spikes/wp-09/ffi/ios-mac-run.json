@@ -1,0 +1,207 @@
+{
+  "schema": "rivqen-ffi-ios-report/1",
+  "result": "fail",
+  "started": "2026-12-23T19:46:24Z",
+  "finished": "2026-12-23T19:58:01Z",
+  "host": {"os": "macOS 27.3", "arch": "arm64", "xcode": "Xcode 27.3"},
+  "simulator": {"name": "rivqen-p2-ffi3-27.1", "os": "27.1"},
+  "bench_quick": false,
+  "build_dir": "<repo>/out/lab/ffi-ios-build",
+  "steps": [
+    {"name": "toolchain", "status": "pass", "seconds": 2, "reason": "Xcode 27.3, iOS 27.1 runtime, rustc 1.99.1 (58cf8f9c3 2026-10-13)", "log": "toolchain.log", "data": {
+        "xcode_select": "/Applications/Xcode.app/Contents/Developer",
+        "xcode": "Xcode 27.3 Build version 27C47 ",
+        "iphonesimulator_sdk": "27.3",
+        "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+        "swift": "swift-driver version: 1.168.6 Apple Swift version 6.4.4 (swiftlang-6.4.4.3.6 clang-2100.5.3.3)",
+        "rust_targets_added": "",
+        "ios_runtimes": "iOS 27.1 (27.1 - 24A94401) - com.apple.CoreSimulator.SimRuntime.iOS-27-1;"
+      }},
+    {"name": "xcframework", "status": "pass", "seconds": 133, "reason": "XCFramework <repo>/out/lab/ffi-ios-build/RivqenFFI.xcframework", "log": "xcframework.log", "data": {
+        "xcframework": "<repo>/out/lab/ffi-ios-build/RivqenFFI.xcframework",
+        "features": "legacy",
+        "deployment_target": "18.0",
+        "native_libs": "-liconv -lSystem -lc -lm",
+        "note": "linked_delta: the smoke app (bindings, RivqenStream.swift, smoke code, library; -dead_strip) minus a one-line app with the same flags",
+        "slices": [
+          {"slice": "ios-arm64", "target": "arm64-apple-ios18.0", "raw": 25530952, "stripped_debug": 9031296, "gzip_stripped": 2906440, "app_with_library": 4194424, "app_without_library": 66504, "linked_delta": 4127920, "app_text": 3227648, "app_data": 49152, "symbols": "archive ok: 4 C ABI, 117 UniFFI functions, no Java_ symbol"},
+          {"slice": "ios-arm64-simulator", "target": "arm64-apple-ios18.0-simulator", "raw": 25539288, "stripped_debug": 9044448, "gzip_stripped": 2921802, "app_with_library": 4226064, "app_without_library": 50688, "linked_delta": 4175376, "app_text": 3227648, "app_data": 49152, "symbols": "archive ok: 4 C ABI, 117 UniFFI functions, no Java_ symbol"}
+        ]
+      }},
+    {"name": "macos-host", "status": "pass", "seconds": 31, "reason": "host suites pass; H-181 text form cases pass on macOS", "log": "macos-host.log", "data": {"swift_text_form_cases_passed": ["marker_scan_finds_a_planted_marker", "marker_scan_records_and_enums", "marker_scan_engine_output", "redacted_text_is_exact", "dump_shows_the_fields"], "only": ""}},
+    {"name": "ios-smoke", "status": "pass", "seconds": 138, "reason": "11 checks passed on rivqen-p2-ffi3-27.1", "log": "ios-smoke.log", "data": {
+        "device": {"name": "rivqen-p2-ffi3-27.1", "type": "iPhone-16-Pro", "runtime": "iOS 27.1 (27.1 - 24A94401) - com.apple.CoreSimulator.SimRuntime.iOS-27-1"},
+        "status": "ok", "passed": 11, "failed": 0,
+        "checks": [
+          {"check":"sha256_known_answers","ok":true,"detail":"FIPS 180-4 examples"},
+          {"check":"page_sha256","ok":true,"detail":"served page 296 bytes"},
+          {"check":"load_library","ok":true,"detail":"static library in the app"},
+          {"check":"abi_version","ok":true,"detail":"0x80000001"},
+          {"check":"store_open","ok":true,"detail":"run directory"},
+          {"check":"first_navigation_stores_the_page","ok":true,"detail":"commits [RivqenSmoke.FfiCommitOutcome.applied], document close 0"},
+          {"check":"stored_navigation","ok":true,"detail":"request fields [\"accept-diff\", \"if-none-match\", \"template-tag\"], document 296"},
+          {"check":"document_sha256_c_abi","ok":true,"detail":"status 1, 296 bytes, sha256 a974949d36cafc9bb38082274d0e18e2aa815b94a30815778b8cd6b7741c15bb, close 0"},
+          {"check":"document_read_started","ok":true,"detail":"first read (status: 0, value: 8)"},
+          {"check":"engine_release_during_read_gives_closed","ok":true,"detail":"first (status: 0, value: 8), read after release (status: -1, value: 0), available (status: -1, value: 0), close -1"},
+          {"check":"store_shutdown","ok":true,"detail":"closed"},
+          {"check":"summary","ok":true,"passed":11,"failed":0}
+        ]
+      }},
+    {"name": "ios-bench", "status": "pass", "seconds": 392, "reason": "result <repo>/evidence/spikes/wp-09/ffi/ios-sim-27.1.json (200 warm-up, 1000 measured documents)", "log": "ios-bench.log", "data": {
+        "target": "ios-sim-27.1",
+        "date": "2026-12-23",
+        "machine": "Apple M4 Pro (iOS simulator, iPhone-Duo)",
+        "os": "iOS 27.1 (24A94401) simulator",
+        "toolchain": {
+          "rust": "1.99.1",
+          "swift": "6.4.4",
+          "uniffi": "0.32.2",
+          "xcode": "27.3"
+        },
+        "indicative": true,
+        "load": {
+          "start": [
+            485.62,
+            260.67,
+            144.51
+          ],
+          "end": [
+            568.52,
+            396.37,
+            221.01
+          ]
+        },
+        "cases": [
+          {
+            "path": "uniffi-swift",
+            "direction": "read",
+            "size": 1048576,
+            "chunk": 16384,
+            "docs": 1000,
+            "median_ns": 2267248,
+            "p95_ns": 2483669,
+            "chunk_median_ns": 34084,
+            "copied_bytes": 4194304,
+            "rust_copied_bytes": 1048576,
+            "glue_copied_bytes": 3145728,
+            "copies_per_byte": 4,
+            "rss_delta_kib": 368,
+            "sha256_ok": true
+          },
+          {
+            "path": "uniffi-swift",
+            "direction": "read",
+            "size": 1048576,
+            "chunk": 65536,
+            "docs": 1000,
+            "median_ns": 1592835,
+            "p95_ns": 1715418,
+            "chunk_median_ns": 98916,
+            "copied_bytes": 4194304,
+            "rust_copied_bytes": 1048576,
+            "glue_copied_bytes": 3145728,
+            "copies_per_byte": 4,
+            "rss_delta_kib": 496,
+            "sha256_ok": true
+          },
+          {
+            "path": "c-swift",
+            "direction": "read",
+            "size": 1048576,
+            "chunk": 16384,
+            "docs": 1000,
+            "median_ns": 22998,
+            "p95_ns": 24707,
+            "chunk_median_ns": 375,
+            "copied_bytes": 1048576,
+            "rust_copied_bytes": 1048576,
+            "glue_copied_bytes": 0,
+            "copies_per_byte": 1,
+            "rss_delta_kib": 64,
+            "sha256_ok": true
+          },
+          {
+            "path": "c-swift",
+            "direction": "read",
+            "size": 1048576,
+            "chunk": 65536,
+            "docs": 1000,
+            "median_ns": 28624,
+            "p95_ns": 30832,
+            "chunk_median_ns": 1750,
+            "copied_bytes": 1048576,
+            "rust_copied_bytes": 1048576,
+            "glue_copied_bytes": 0,
+            "copies_per_byte": 1,
+            "rss_delta_kib": 64,
+            "sha256_ok": true
+          },
+          {
+            "path": "uniffi-swift",
+            "direction": "write",
+            "size": 1048576,
+            "chunk": 16384,
+            "docs": 1000,
+            "median_ns": 27088,
+            "p95_ns": 30791,
+            "chunk_median_ns": 375,
+            "copied_bytes": 1048576,
+            "rust_copied_bytes": 1048576,
+            "glue_copied_bytes": 0,
+            "copies_per_byte": 1,
+            "rss_delta_kib": 160,
+            "sha256_ok": true
+          },
+          {
+            "path": "uniffi-swift",
+            "direction": "write",
+            "size": 1048576,
+            "chunk": 65536,
+            "docs": 1000,
+            "median_ns": 61002,
+            "p95_ns": 66122,
+            "chunk_median_ns": 2959,
+            "copied_bytes": 1048576,
+            "rust_copied_bytes": 1048576,
+            "glue_copied_bytes": 0,
+            "copies_per_byte": 1,
+            "rss_delta_kib": 192,
+            "sha256_ok": true
+          },
+          {
+            "path": "c-swift",
+            "direction": "write",
+            "size": 1048576,
+            "chunk": 16384,
+            "docs": 1000,
+            "median_ns": 25333,
+            "p95_ns": 31002,
+            "chunk_median_ns": 333,
+            "copied_bytes": 1048576,
+            "rust_copied_bytes": 1048576,
+            "glue_copied_bytes": 0,
+            "copies_per_byte": 1,
+            "rss_delta_kib": 80,
+            "sha256_ok": true
+          },
+          {
+            "path": "c-swift",
+            "direction": "write",
+            "size": 1048576,
+            "chunk": 65536,
+            "docs": 1000,
+            "median_ns": 44459,
+            "p95_ns": 52544,
+            "chunk_median_ns": 1750,
+            "copied_bytes": 1048576,
+            "rust_copied_bytes": 1048576,
+            "glue_copied_bytes": 0,
+            "copies_per_byte": 1,
+            "rss_delta_kib": 128,
+            "sha256_ok": true
+          }
+        ]
+      }},
+    {"name": "android-r30", "status": "fail", "seconds": 1, "reason": "no NDK 30.0.16138531 in ANDROID_HOME (~/Library/Android/sdk) or ~/Library/Android/sdk: install it with sdkmanager \"ndk;30.0.16138531\"", "log": "android-r30.log", "data": null}
+  ]
+}

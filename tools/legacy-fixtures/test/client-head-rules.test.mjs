@@ -16,14 +16,21 @@ import {
 import { run } from '../src/client-model.mjs';
 import { ENV, ROOT } from './client-helpers.mjs';
 
-const RUST = readFileSync(join(ROOT, 'crates/rivqen-proto-legacy/src/fields.rs'), 'utf8');
+// The legacy codec re-exports the shared lists of rivqen-proto (CL-21 filter shared by both
+// protocols): fields.rs names them, page.rs holds the literals.
+const LEGACY_FIELDS = readFileSync(join(ROOT, 'crates/rivqen-proto-legacy/src/fields.rs'), 'utf8');
+const RUST = readFileSync(join(ROOT, 'crates/rivqen-proto/src/fields/page.rs'), 'utf8');
+const RUST_NAMES = { NOT_PAGE_FIELDS: 'CL21_FIELDS', PROTECTED_FIELDS: 'PROTECTED_FIELDS' };
+assert.match(LEGACY_FIELDS, /CL21_FIELDS as NOT_PAGE_FIELDS/, 'fields.rs re-exports CL21_FIELDS as NOT_PAGE_FIELDS');
+assert.match(LEGACY_FIELDS, /\bPROTECTED_FIELDS\b/, 'fields.rs re-exports PROTECTED_FIELDS');
 
-/** The string literals of `pub const NAME: ... = [ ... ];` in fields.rs, with the named constants resolved. */
-function rustList(name) {
+/** The string literals of `pub const NAME: ... = [ ... ];` in page.rs, with the named constants resolved. */
+function rustList(legacyName) {
+  const name = RUST_NAMES[legacyName];
   const m = new RegExp(`pub const ${name}: [^=]*= \\[([\\s\\S]*?)\\];`).exec(RUST);
-  assert.ok(m, `${name} not found in fields.rs`);
+  assert.ok(m, `${name} not found in page.rs`);
   const consts = { CONNECTION: 'connection', SONIC_ETAG_KEY: 'sonic-etag-key', TEMPLATE_TAG: 'template-tag', TEMPLATE_CHANGE: 'template-change', CACHE_OFFLINE: 'cache-offline' };
-  return m[1].split(',').map((x) => x.trim()).filter((x) => x !== '').map((x) => (x.startsWith('"') ? x.slice(1, -1) : consts[x]));
+  return m[1].replace(/\/\/[^\n]*/g, '').split(',').map((x) => x.trim()).filter((x) => x !== '').map((x) => (x.startsWith('"') ? x.slice(1, -1) : consts[x]));
 }
 
 const HTML = ['content-type', 'text/html; charset=utf-8'];

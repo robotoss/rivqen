@@ -5,8 +5,8 @@
   "android": {
     "measure": "stripped librivqen_ffi.so (llvm-objcopy --strip-all) per ABI; the base is the legacy build (features legacy,jni), the largest; tools/ffi-android/build.sh checks every variant",
     "builds": {
-      "arm64-v8a": {"budget": 4093000, "base": 3721048, "date": "2026-12-23", "source": "sandbox NDK r31 beta"},
-      "x86_64": {"budget": 4341000, "base": 3946144, "date": "2026-12-23", "source": "sandbox NDK r31 beta"}
+      "arm64-v8a": {"budget": 4094000, "base": 3721048, "date": "2026-12-18", "source": "sandbox NDK r31 beta"},
+      "x86_64": {"budget": 4341000, "base": 3946144, "date": "2026-12-18", "source": "sandbox NDK r31 beta"}
     }
   },
   "ios": {

@@ -351,7 +351,7 @@ expect budget_file_of_the_repository 0 "" python3 - "$repo/tools/ffi-mobile/size
 import json, math, sys
 d = json.load(open(sys.argv[1]))
 assert d["schema"] == "rivqen-ffi-size-budget/1", d["schema"]
-want = {"android": {"arm64-v8a": (4093000, 3721048), "x86_64": (4341000, 3946144)},
+want = {"android": {"arm64-v8a": (4094000, 3721048), "x86_64": (4341000, 3946144)},
         "ios": {"ios-arm64": (4541000, 4127896), "ios-arm64-simulator": (4593000, 4175360)}}
 for section, builds in want.items():
     got = d[section]["builds"]
@@ -360,7 +360,8 @@ for section, builds in want.items():
         e = got[name]
         assert (e["budget"], e["base"]) == (budget, base), (name, e)
         assert e["base"] < budget <= math.ceil(e["base"] * 1.1 / 1000) * 1000, (name, e)
-        assert e["date"] == "2026-12-23" and e["source"], (name, e)
+        day = "2026-12-18" if section == "android" else "2026-12-23"
+        assert e["date"] == day and e["source"], (name, e)
 EOF
 
 echo "ffi-android lib tests: $passed passed, $failed failed"

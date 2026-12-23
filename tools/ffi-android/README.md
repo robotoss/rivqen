@@ -57,7 +57,7 @@ The script stops with exit status 1 at the first build that fails a check.
    another budget file (a test seam).
 
 <Badge type="tip" text="FACT" /> The budget (H-190) is the measured size of
-the legacy build (the largest) + 10 %: `arm64-v8a` 4,093,000 bytes (base
+the legacy build (the largest) + 10 %: `arm64-v8a` 4,094,000 bytes (base
 3,721,048), `x86_64` 4,341,000 bytes (base 3,946,144). Base measured on
 2026-12-23 in the sandbox with NDK r31 beta. The file holds each base, its date
 and its source.

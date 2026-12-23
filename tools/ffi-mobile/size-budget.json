@@ -12,8 +12,8 @@
   "ios": {
     "measure": "linked_delta per XCFramework slice (feature legacy): the smoke app with the library minus a one-line app, -dead_strip; tools/ffi-ios/run.sh step xcframework",
     "builds": {
-      "ios-arm64": {"budget": 4541000, "base": 4127896, "date": "2026-12-23", "source": "Mac Xcode 27.3"},
-      "ios-arm64-simulator": {"budget": 4593000, "base": 4175360, "date": "2026-12-23", "source": "Mac Xcode 27.3"}
+      "ios-arm64": {"budget": 4541000, "base": 4127920, "date": "2026-12-23", "source": "Mac Xcode 27.3"},
+      "ios-arm64-simulator": {"budget": 4593000, "base": 4175376, "date": "2026-12-23", "source": "Mac Xcode 27.3"}
     }
   }
 }

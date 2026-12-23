@@ -84,8 +84,8 @@ an earlier run.
 
      <Badge type="tip" text="FACT" /> The budget is the `linked_delta`
      measured on the Mac with Xcode 27.3 on 2026-12-23 + 10 %: `ios-arm64`
-     4,541,000 bytes (base 4,127,896), `ios-arm64-simulator` 4,593,000 bytes
-     (base 4,175,360).
+     4,541,000 bytes (base 4,127,920), `ios-arm64-simulator` 4,593,000 bytes
+     (base 4,175,376).
 
 ### macos-host
 
@@ -254,9 +254,10 @@ it prints a warning and writes `commit unknown`. A build or report directory
 in the repository must be below `out/` (the root `.gitignore` has `/out/`).
 See [No git](../ffi-android/README.md#no-git).
 
-The exit status is 0 only when each selected step passed. It is 2 for a
-usage error, on another OS than macOS, and for a build or report directory in
-the repository but not below `out/`.
+The exit status is 0 only when each selected step passed. It is 1 when a step
+failed or a directory cannot be made; 2 for a usage error, on another OS than
+macOS, and for a build or report directory in the repository but not below
+`out/`; 130 after Ctrl-C.
 
 ## Tests without a Mac
 

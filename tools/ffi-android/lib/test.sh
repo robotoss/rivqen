@@ -352,7 +352,7 @@ import json, math, sys
 d = json.load(open(sys.argv[1]))
 assert d["schema"] == "rivqen-ffi-size-budget/1", d["schema"]
 want = {"android": {"arm64-v8a": (4094000, 3721048), "x86_64": (4341000, 3946144)},
-        "ios": {"ios-arm64": (4541000, 4127896), "ios-arm64-simulator": (4593000, 4175360)}}
+        "ios": {"ios-arm64": (4541000, 4127920), "ios-arm64-simulator": (4593000, 4175376)}}
 for section, builds in want.items():
     got = d[section]["builds"]
     assert set(got) == set(builds), (section, sorted(got))

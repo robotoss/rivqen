@@ -332,11 +332,39 @@ impl MetaDb {
         random: &mut dyn FnMut(&mut [u8]) -> Result<(), StoreError>,
     ) -> Result<(Self, Opened), StoreError> {
         let dir = canonical_dir(dir, OP_OPEN)?;
-        let opened = fresh_dir(&dir).and_then(|fresh| Self::open_checked(&dir, fresh));
+        Self::open_or_reset_at(&dir, random)
+    }
+
+    /// [`Self::open_or_reset`] for the driver, whose `dir` is already the
+    /// schema directory under its canonical root: `dir` is not resolved
+    /// again. A second resolve could give another directory than the one
+    /// of `files/` and `tmp/` when the root is swapped for a link between
+    /// the two (code review of FX-12). `dir` must be a directory and not a
+    /// link (lstat); `SQLITE_OPEN_NOFOLLOW` refuses a link in any component
+    /// of the database path.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open_or_reset`].
+    pub(crate) fn open_or_reset_resolved(
+        dir: &Path,
+        random: &mut dyn FnMut(&mut [u8]) -> Result<(), StoreError>,
+    ) -> Result<(Self, Opened), StoreError> {
+        plain_dir(dir, OP_OPEN)?;
+        Self::open_or_reset_at(dir, random)
+    }
+
+    /// The common part of [`Self::open_or_reset`] and
+    /// [`Self::open_or_reset_resolved`]: `dir` was checked.
+    fn open_or_reset_at(
+        dir: &Path,
+        random: &mut dyn FnMut(&mut [u8]) -> Result<(), StoreError>,
+    ) -> Result<(Self, Opened), StoreError> {
+        let opened = fresh_dir(dir).and_then(|fresh| Self::open_checked(dir, fresh));
         match opened {
             Ok(db) => Ok((db, Opened::Kept)),
             Err(error) if error.kind() == StoreErrorKind::Corrupted => {
-                Self::reset(&dir, random).map(|db| (db, Opened::Reset))
+                Self::reset(dir, random).map(|db| (db, Opened::Reset))
             }
             Err(error) => Err(error),
         }
@@ -574,8 +602,16 @@ pub(crate) fn canonical_dir(dir: &Path, op: &'static str) -> Result<PathBuf, Sto
     let canonical = fs::canonicalize(parent)
         .map_err(|_| unavailable(op))?
         .join(name);
-    match fs::symlink_metadata(&canonical) {
-        Ok(meta) if meta.is_dir() => Ok(canonical),
+    plain_dir(&canonical, op)?;
+    Ok(canonical)
+}
+
+/// Fails with `Unavailable` (`op`) unless `dir` is a directory and not a
+/// symbolic link (lstat: the last component is not followed). `dir` is not
+/// resolved.
+fn plain_dir(dir: &Path, op: &'static str) -> Result<(), StoreError> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.is_dir() => Ok(()),
         Ok(_) | Err(_) => Err(unavailable(op)),
     }
 }
@@ -795,5 +831,76 @@ fn sqlite_code(error: &rusqlite::Error) -> Option<ErrorCode> {
     match error {
         rusqlite::Error::SqlInputError { error, .. } => Some(error.code),
         other => other.sqlite_error_code(),
+    }
+}
+
+#[cfg(all(test, unix, not(miri)))]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    //! The driver path of the database open: no second resolve.
+
+    use super::*;
+
+    /// `<base>/real/schema` and the link `<base>/via -> <base>/real`;
+    /// removed on drop.
+    struct Base(std::path::PathBuf);
+
+    impl Base {
+        fn new(name: &str) -> Self {
+            let base = std::env::temp_dir().join(format!(
+                "rivqen-store-meta-unit-{name}-{}",
+                std::process::id()
+            ));
+            drop(fs::remove_dir_all(&base));
+            fs::create_dir_all(base.join("real").join("schema")).unwrap();
+            std::os::unix::fs::symlink(base.join("real"), base.join("via")).unwrap();
+            Self(base)
+        }
+    }
+
+    impl Drop for Base {
+        fn drop(&mut self) {
+            drop(fs::remove_dir_all(&self.0));
+        }
+    }
+
+    fn no_random(_: &mut [u8]) -> Result<(), StoreError> {
+        Err(unavailable("test.random"))
+    }
+
+    #[test]
+    fn meta_open_or_reset_resolved_opens_a_canonical_dir() {
+        let base = Base::new("canonical");
+        let dir = fs::canonicalize(base.0.join("real").join("schema")).unwrap();
+        let (_, opened) = MetaDb::open_or_reset_resolved(&dir, &mut no_random).unwrap();
+        assert_eq!(opened, Opened::Kept);
+        assert!(dir.join(DB_FILE).is_file());
+    }
+
+    #[test]
+    fn meta_open_or_reset_resolved_does_not_resolve_the_path() {
+        // The public open resolves `via`; the driver variant does not, so
+        // SQLite (NOFOLLOW) refuses the link above the database.
+        let base = Base::new("no_resolve");
+        let dir = base.0.join("via").join("schema");
+        let error = MetaDb::open_or_reset_resolved(&dir, &mut no_random).expect_err("a link");
+        assert_eq!(
+            (error.kind(), error.op()),
+            (StoreErrorKind::Unavailable, OP_OPEN)
+        );
+        assert!(MetaDb::open_or_reset(&dir, &mut no_random).is_ok());
+    }
+
+    #[test]
+    fn meta_open_or_reset_resolved_refuses_a_link_as_the_last_component() {
+        let base = Base::new("last_link");
+        let link = base.0.join("link");
+        std::os::unix::fs::symlink(base.0.join("real").join("schema"), &link).unwrap();
+        let error = MetaDb::open_or_reset_resolved(&link, &mut no_random).expect_err("a link");
+        assert_eq!(
+            (error.kind(), error.op()),
+            (StoreErrorKind::Unavailable, OP_OPEN)
+        );
+        assert!(!base.0.join("real").join("schema").join(DB_FILE).exists());
     }
 }

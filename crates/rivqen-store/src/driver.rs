@@ -272,8 +272,12 @@ impl<P: KeyProvider> FileStore<P> {
         ensure_dir(&self.layout.root, OP_OPEN)?;
         ensure_dir(&self.layout.schema, OP_OPEN)?;
         let keys = &mut self.keys;
-        let (db, _) = MetaDb::open_or_reset(&self.layout.schema, &mut |buf| keys.random(buf))
-            .map_err(as_unavailable)?;
+        // The schema path is under the canonical root of the open: it is
+        // not resolved again, so the database, `files/` and `tmp/` are in
+        // one directory (code review of FX-12).
+        let (db, _) =
+            MetaDb::open_or_reset_resolved(&self.layout.schema, &mut |buf| keys.random(buf))
+                .map_err(as_unavailable)?;
         // After the database: a reset removes the content of the schema
         // directory, `files/` and `tmp/` too.
         ensure_dir(&self.layout.files, OP_OPEN)?;

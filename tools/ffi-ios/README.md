@@ -22,6 +22,10 @@ iOS and Mac check of the FFI library in one command. It runs only on macOS.
 
 ### xcframework
 
+First, before any check, the step removes `RivqenFFI.xcframework`, `bindings/`
+and `headers/` from the build directory, so a failed step leaves no output of
+an earlier run.
+
 1. For each Rust target the step runs:
 
    ```sh
@@ -132,6 +136,18 @@ app also writes the lines to `Documents/smoke.jsonl` and then `ok` or
 
 The step does these steps:
 
+Before step 1, the step checks where the XCFramework comes from:
+
+- The step `xcframework` passed in this run: the step uses its XCFramework and
+  bindings.
+- The step `xcframework` failed in this run: the step fails with `the step
+  xcframework failed in this run: ios-smoke does not use an XCFramework of an
+  earlier run`.
+- The step `xcframework` was not selected (`--only ios-smoke`, `--skip
+  xcframework`): the step uses the XCFramework in the build directory, prints
+  a warning that it comes from an earlier run, and writes
+  `"xcframework_from_earlier_run": true` to `data/ios-smoke.json`.
+
 1. It compiles the app with `xcrun --sdk iphonesimulator swiftc` for
    `<arch>-apple-ios18.0-simulator` against the simulator slice of the
    XCFramework. It copies `Info.plist`, the page and its SHA-256 into the
@@ -139,7 +155,8 @@ The step does these steps:
 2. It chooses the device type: `RQ_IOS_SIM_DEVICE_TYPE` when set, else the
    newest iPhone that the runtime supports (the last iPhone of
    `supportedDeviceTypes` in `xcrun simctl list runtimes --json`; simctl
-   lists the types from the oldest to the newest). It prints the type.
+   lists the types from the oldest to the newest). It prints the type, and
+   `data/ios-smoke.json` records it (`device.type`).
    <Badge type="tip" text="FACT" /> Mac run 4: the iOS 27.1 runtime refused
    `iPhone-16-Pro` ("Incompatible device", code 403).
 3. It deletes `rivqen-p2-ffi3-<os>` if an earlier run left it, then creates
@@ -266,7 +283,7 @@ the repository but not below `out/`.
    and runs the smoke checks.
 
 <Badge type="tip" text="FACT" /> Measured on 2026-12-20 in the sandbox (Linux
-arm64, Rust 1.99.1, Swift 6.4 for Linux): `lib/test.sh` 87 cases pass (2026-12-23, with a copy of the scripts in a path with a space, a fake git that fails any call, fake runtimes for the simulator version and the device types (JSON), a `PATH` without the tools, a fake cargo whose `--offline` build fails before `cargo fetch`, a fake `nm` that fails with a message, and a fake `plutil` that reads `Info.plist` and JSON);
+arm64, Rust 1.99.1, Swift 6.4 for Linux): `lib/test.sh` 91 cases pass (2026-12-23, with a copy of the scripts in a path with a space, a fake git that fails any call, fake runtimes for the simulator version and the device types (JSON), a `PATH` without the tools, a fake cargo whose `--offline` build fails before `cargo fetch`, a fake `nm` that fails with a message, and a fake `plutil` that reads `Info.plist` and JSON);
 `lib/host-smoke.sh` 11 checks pass. With the engine kept alive by a test
 change, `engine_release_during_read_gives_closed` fails (read `OK` after the
 release), so the check finds a broken H-183.

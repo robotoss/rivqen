@@ -734,6 +734,15 @@ if expect_exit run_device_type_is_the_newest_iphone_of_the_runtime 0 ios --only 
         has_call 'sim LAB_SIM_TAG=ffi3 create 27.1' &&
         ok run_device_type_is_the_newest_iphone_of_the_runtime || bad run_device_type_is_the_newest_iphone_of_the_runtime "$(cat "$st/sim-device-type" "$st/bench-device-type")"
 fi
+# Review (code review, sprint close): data/ios-smoke.json has the type that the
+# simulator was made with, not the default of lab-env.sh (iPhone-16-Pro).
+smoke_field() { # smoke_field <python expression on d>: from data/ios-smoke.json
+    python3 -I -c 'import json, sys; d = json.load(open(sys.argv[1])); print(eval(sys.argv[2]))' \
+        "$(report_dir)/data/ios-smoke.json" "$1" 2>>"$st/err.txt"
+}
+[ "$(smoke_field 'd["device"]["type"], d["xcframework_from_earlier_run"]')" = "('iPhone-Duo', False)" ] &&
+    ok run_smoke_report_has_the_type_of_the_simulator ||
+    bad run_smoke_report_has_the_type_of_the_simulator "$(smoke_field 'd["device"]')"
 setup
 export RQ_IOS_SIM_DEVICE_TYPE=com.apple.CoreSimulator.SimDeviceType.iPhone-15
 expect_exit run_device_type_from_the_environment 0 ios --only ios-bench &&
@@ -747,6 +756,45 @@ expect_exit run_runtime_without_iphone_fails 1 ios --only xcframework --only ios
         ! has_call 'sim LAB_SIM_TAG=ffi3 create' && ! has_call '^bench' &&
         ok run_runtime_without_iphone_fails || bad run_runtime_without_iphone_fails "$(cat "$(report_dir)/summary.txt")"; }
 unset FAKE_RUNTIMES FAKE_DEVICE_TYPES
+
+# --- review (code review, sprint close): no XCFramework of an earlier run -----------
+# next_run: a new report directory and call log for a second run in the same
+# build directory.
+next_run() {
+    rm -rf "$st/out"
+    mkdir -p "$st/out"
+    : >"$st/calls"
+}
+setup
+if expect_exit run_xcframework_for_the_stale_cases 0 ios --only xcframework; then
+    next_run
+    FAKE_NM_FAIL="bad" expect_exit run_failed_xcframework_stops_smoke 1 ios --only xcframework --only ios-smoke &&
+        { grep -qx 'ios-smoke    fail     the step xcframework failed in this run: ios-smoke does not use an XCFramework of an earlier run' \
+            "$(report_dir)/summary.txt" &&
+            ! has_call 'sim LAB_SIM_TAG=ffi3 create' &&
+            ok run_failed_xcframework_stops_smoke || bad run_failed_xcframework_stops_smoke "$(cat "$(report_dir)/summary.txt")"; }
+fi
+setup
+if expect_exit run_xcframework_before_only_smoke 0 ios --only xcframework; then
+    next_run
+    if expect_exit run_only_smoke_warns_about_an_earlier_xcframework 0 ios --only ios-smoke; then
+        grep -qF "ffi-ios: warning: the step xcframework did not run: the XCFramework and the bindings in $st/build come from an earlier run" "$st/out.txt" &&
+            [ "$(smoke_field 'd["xcframework_from_earlier_run"]')" = True ] &&
+            ok run_only_smoke_warns_about_an_earlier_xcframework ||
+            bad run_only_smoke_warns_about_an_earlier_xcframework "warning or report field"
+    fi
+fi
+setup
+mkdir -p "$st/build/RivqenFFI.xcframework" "$st/build/bindings/swift"
+: >"$st/build/RivqenFFI.xcframework/Info.plist"
+: >"$st/build/bindings/swift/rivqen_ffi.swift"
+# An early failure (a missing Rust target, no install) still removes them.
+export FAKE_TARGETS="aarch64-apple-ios" RQ_IOS_NO_INSTALL=1
+expect_exit run_xcframework_removes_old_output_first 1 ios --only xcframework &&
+    { grep -q '^xcframework  fail .*missing Rust targets' "$(report_dir)/summary.txt" &&
+        [ ! -e "$st/build/RivqenFFI.xcframework" ] && [ ! -e "$st/build/bindings" ] &&
+        ok run_xcframework_removes_old_output_first || bad run_xcframework_removes_old_output_first "$(cat "$(report_dir)/summary.txt")"; }
+unset FAKE_TARGETS RQ_IOS_NO_INSTALL
 
 # --- run.sh: the simulator version -----------------------------------------------------
 setup

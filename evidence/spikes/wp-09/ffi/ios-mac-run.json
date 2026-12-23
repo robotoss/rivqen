@@ -30,7 +30,7 @@
       }},
     {"name": "macos-host", "status": "pass", "seconds": 31, "reason": "host suites pass; H-181 text form cases pass on macOS", "log": "macos-host.log", "data": {"swift_text_form_cases_passed": ["marker_scan_finds_a_planted_marker", "marker_scan_records_and_enums", "marker_scan_engine_output", "redacted_text_is_exact", "dump_shows_the_fields"], "only": ""}},
     {"name": "ios-smoke", "status": "pass", "seconds": 138, "reason": "11 checks passed on rivqen-p2-ffi3-27.1", "log": "ios-smoke.log", "data": {
-        "device": {"name": "rivqen-p2-ffi3-27.1", "type": "iPhone-16-Pro", "runtime": "iOS 27.1 (27.1 - 24A94401) - com.apple.CoreSimulator.SimRuntime.iOS-27-1"},
+        "device": {"name": "rivqen-p2-ffi3-27.1", "type": "iPhone-Duo", "type_note": "corrected by the architect from the run output (the runner wrote the lab-env default; code review 2026-12-23)", "runtime": "iOS 27.1 (27.1 - 24A94401) - com.apple.CoreSimulator.SimRuntime.iOS-27-1"},
         "status": "ok", "passed": 11, "failed": 0,
         "checks": [
           {"check":"sha256_known_answers","ok":true,"detail":"FIPS 180-4 examples"},

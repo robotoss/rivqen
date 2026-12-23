@@ -2082,3 +2082,41 @@ fn driver_open_schema_directory_that_is_a_link_under_a_linked_ancestor_is_unavai
     assert_eq!(error.op(), "driver.open");
     assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
 }
+
+#[cfg(unix)]
+#[test]
+fn driver_open_m1_root_whose_last_component_is_a_link_is_unavailable() {
+    // `<root>/.` and `<root>/` with `<root>` a link: the last component is
+    // never resolved, so the root stays refused (security review M-1).
+    let dir = TestDir::new("root_m1_last_component_link");
+    let real = dir.0.join("real");
+    fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, dir.root()).unwrap();
+    let spellings = [
+        dir.root().join("."),
+        PathBuf::from(format!("{}/", dir.root().display())),
+    ];
+    for path in &spellings {
+        let error = FileStore::open(path, HostKeys::new().unwrap()).expect_err("a link");
+        assert_eq!(
+            (error.kind(), error.op()),
+            (StoreErrorKind::Unavailable, "driver.open"),
+            "{}",
+            path.display()
+        );
+    }
+    assert_eq!(fs::read_dir(&real).unwrap().count(), 0);
+}
+
+#[test]
+fn driver_open_m1_root_named_dot_dot_is_unavailable() {
+    let dir = TestDir::new("root_m1_dot_dot");
+    let inner = dir.0.join("inner");
+    fs::create_dir(&inner).unwrap();
+    let error = FileStore::open(&inner.join(".."), HostKeys::new().unwrap()).expect_err("..");
+    assert_eq!(
+        (error.kind(), error.op()),
+        (StoreErrorKind::Unavailable, "driver.open"),
+    );
+    assert!(!schema_dir(&dir.0).exists());
+}

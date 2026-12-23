@@ -114,7 +114,7 @@ mod txn;
 use std::fmt;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use rivqen_cache::driver::{StoreError, StoreErrorKind};
@@ -545,20 +545,37 @@ pub(crate) const fn stored_time(time: UnixTime) -> UnixTime {
     if time.0 > max { UnixTime(max) } else { time }
 }
 
-/// The canonical path of the directory `dir` (H-188): `dir` itself must
-/// be a directory and not a symbolic link (lstat), but a link in a
-/// component above it is resolved. Every later file operation of the store
-/// uses the canonical path, so `SQLITE_OPEN_NOFOLLOW`, `create_new` and the
-/// lstat checks refuse only links inside the store. On macOS and iOS the
-/// app directories are under `/var -> /private/var`.
+/// The canonical path of the directory `dir` (H-188): the parent of `dir`
+/// is resolved (`fs::canonicalize`), so a link in a component above `dir`
+/// is accepted, and the last component is joined to it as it is, never
+/// resolved (security review M-1). The result must then be a directory and
+/// not a symbolic link (lstat). Every later file operation of the store
+/// uses this path, so `SQLITE_OPEN_NOFOLLOW`, `create_new` and the lstat
+/// checks still refuse a link in the last component and inside the store.
+/// On macOS and iOS the app directories are under `/var -> /private/var`.
 ///
 /// # Errors
 ///
-/// `Unavailable` with `op` when `dir` does not exist, is not a directory,
-/// is a link, or cannot be resolved. No path is in the error.
+/// `Unavailable` with `op` when the last component of `dir` is not a
+/// normal name (`dir` is empty, `/`, or ends in `..`), when the parent
+/// cannot be resolved, or when the result does not exist, is not a
+/// directory or is a link. No path is in the error.
 pub(crate) fn canonical_dir(dir: &Path, op: &'static str) -> Result<PathBuf, StoreError> {
-    match fs::symlink_metadata(dir) {
-        Ok(meta) if meta.is_dir() => fs::canonicalize(dir).map_err(|_| unavailable(op)),
+    let Some(Component::Normal(name)) = dir.components().next_back() else {
+        return Err(unavailable(op));
+    };
+    // Invariant: a path whose last component is a normal name has a
+    // parent; it is empty for a relative path of one component, which
+    // names a directory in the current directory.
+    let parent = dir
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let canonical = fs::canonicalize(parent)
+        .map_err(|_| unavailable(op))?
+        .join(name);
+    match fs::symlink_metadata(&canonical) {
+        Ok(meta) if meta.is_dir() => Ok(canonical),
         Ok(_) | Err(_) => Err(unavailable(op)),
     }
 }

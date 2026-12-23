@@ -24,10 +24,11 @@ A file id is 16 random bytes. A file name has no partition, no key and no host. 
 
 <Badge type="tip" text="FACT" /> The rules for symbolic links (H-188, WP-09 S3 FX-12):
 
-- A link in a component above `<root>` is accepted. At open, the driver resolves `<root>` once with `fs::canonicalize` and uses the canonical path for every later file operation: the database, the reset, the entry files, `tmp/` and recovery. On macOS the temporary directories and on iOS the app containers are under `/var`, which is a link to `/private/var`.
-- `<root>` itself must not be a link. The driver reads it with `lstat` before it resolves it and gives `Unavailable` (`driver.open`) for a link. A missing `<root>` is created when its parent exists.
+- A link in a component above `<root>` is accepted. At open, the driver resolves the parent of `<root>` once with `fs::canonicalize`, joins the last component of `<root>` to it without resolving it (security review M-1), and uses that path for every later file operation: the database, the reset, the entry files, `tmp/` and recovery. On macOS the temporary directories and on iOS the app containers are under `/var`, which is a link to `/private/var`.
+- `<root>` itself must not be a link, also when it is given as `<root>/.` or `<root>/`. The driver reads it with `lstat` before and after it resolves the parent and gives `Unavailable` (`driver.open`) for a link. A `<root>` whose last component is not a normal name (`..`, `/`, an empty path) is `Unavailable` too. A missing `<root>` is created when its parent exists.
 - A link inside the store is refused, as before: `schema-1/`, `files/` and `tmp/` (`Unavailable` at open), `meta.sqlite` and its `-wal` and `-shm` files (`SQLITE_OPEN_NOFOLLOW`, `create_new`), the reset marker, and entry files (a read gives `Corrupted`; recovery removes the link and never follows it).
 - `MetaDb::open(dir)` and `MetaDb::open_or_reset(dir, random)` apply the same rule to `dir`: a link above `dir` is accepted, `dir` itself must not be a link (`Unavailable`, `meta.open`).
+- These refusals hold when no other writer changes the store directory at the same time. The checks inside the store are path-based: the reset marker, the directory syncs, the removals of a reset, recovery and the commit use paths, so a directory link that another writer puts in after the check is followed. A handle-based design (`openat`, `unlinkat`) is an open follow-up (R-19).
 
 The driver resolves the root once. If another process replaces a component above the root with a link after the open, the store keeps the path that it resolved at open.
 

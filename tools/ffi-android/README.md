@@ -326,7 +326,8 @@ short benchmark (5 warm-up and 20 measured documents). In the sandbox, set
 
 1. Before any `adb` call, it checks the names: each test binary in
    `list.txt` and each file and ABI directory of `lib/` and `tests/` must
-   match `[A-Za-z0-9._-]+`. It refuses the kit when a name does not match.
+   match `[A-Za-z0-9._-]+`, must not be `.` or `..`, and must not start with
+   `-`. It refuses the kit when a name does not match.
 2. It picks the device: `--serial` (explicit), else `RQ_ANDROID_SERIAL`, else
    the only online device other than `emulator-5554`. It refuses
    `emulator-5554`, no device, and two or more devices (other than
@@ -335,15 +336,20 @@ short benchmark (5 warm-up and 20 measured documents). In the sandbox, set
    lines that tell you which `--serial` to give show the full serial. When it
    selects the only device, it prints a `selected <model> (<masked serial>)`
    line before the push; the line also says when `emulator-5554` was online
-   and left out.
+   and left out. It compares the serial with the `adb devices` list as a fixed
+   string (`grep -Fx`), not as a pattern.
 3. It reads only the model, the Android version, the API level, the ABI list,
-   the CPU count and the load. It picks the first ABI of the device that the
+   the CPU count and the load. It removes the control characters (other than
+   the newline) from this device text before it prints or writes it, so an
+   escape sequence of a device cannot reach the terminal. It picks the first ABI of the device that the
    kit has. With API 27 or lower, steps `all` and `smoke` stop before the
    push. Step `test` goes on.
 4. Before the push, it compares the SHA-256 of each file to push with
    `kit.json` (`sha256sum` on Linux, `shasum -a 256` on macOS). A changed
    file, a missing file, or a file that `kit.json` does not list stops the
-   run. It pushes only these files, file by file, not directories.
+   run. It pushes only these files, file by file, not directories. It keeps
+   the SHA-256 list in a variable (no temporary file), and gives each file
+   path to `adb push` as one argument, so a kit path with a space works.
 5. It makes the run directory `/data/local/tmp/rivqen-<run id>` with `mkdir`
    (without `-p`). If the directory exists, the run stops and the directory
    stays. The script removes only a directory of the form
@@ -367,8 +373,9 @@ the device, so it must never get the list that the test loop reads. The loop
 reads the list on descriptor 3, and the run fails when fewer binaries ran than
 the kit lists (`binaries_listed` in `report.json`).
 
-Each shell command on the device ends with its exit status. If that line is
-missing, the connection is lost: the script writes the report so far, tries to
+Each shell command on the device ends with its exit status. The line
+`RQ_EXIT=<status>` must be the last line of the output. If it is missing, or
+another line comes after it, the connection is lost: the script writes the report so far, tries to
 remove the run directory, and stops with exit status 1. It reads no logcat.
 
 ### The report
@@ -382,7 +389,7 @@ The report directory is `out/ffi-android-report-<model>-<YYYYMMDD-HHMM>/`
 | `tests/<name>.log` | The output of each test binary |
 | `smoke.log`, `smoke.jsonl` | The smoke output and its JSON lines |
 | `bench/<direction>-<path>-<chunk>.json`, `.log` | Each benchmark case |
-| `bench/android-device.json` | The cases in the form of the other `ffi-bench` targets (`merge.mjs`), when `node` is on `PATH`; else `bench/merge-command.txt` has the command |
+| `bench/android-device.json` | The cases in the form of the other `ffi-bench` targets (`merge.mjs`), when `node` is on `PATH`. `bench/merge-command.txt` always has the command; each value in it is in single quotes (a `'` becomes `'\''`), so a model name or a load text with a quote stays text when you paste the command |
 | `push.log` | The output of `adb push` |
 
 The exit status is 0 only when each test binary, each smoke check and each
@@ -394,7 +401,11 @@ and the result to `evidence/wp-09/`.
 
 1. Run `sh tools/ffi-android/lib/device-test.sh`. It runs `device.sh` with a
    fake `adb` that records each call and gives fixed output. It needs
-   `python3` to read `report.json`.
+   `python3` to read `report.json`. The cases of the security review: the
+   names `.`, `..` and `-rf`, a serial with a `.`, a kit path with a space, a
+   model with a quote in the pasted merge command, a model with control
+   characters, a line after the status line, and no temporary file in
+   `TMPDIR`.
 2. After `kit.sh`, run `sh tools/ffi-android/lib/host-smoke.sh`. It runs the
    smoke sources and the benchmark harness on the host JVM with the host
    builds of the libraries.

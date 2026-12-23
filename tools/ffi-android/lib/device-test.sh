@@ -70,6 +70,11 @@ variant() {
 # FAKE_SDK           ro.build.version.sdk (default 36)
 # FAKE_DIR_EXISTS=1  the run directory exists on the device (mkdir fails)
 # FAKE_LOST=<step>   test, smoke or bench: the device is gone from that step on
+# FAKE_MODEL         ro.product.model (default "Fake Phone 9")
+# FAKE_TRAILING=<step>  test, smoke or bench: a line after the RQ_EXIT line
+#                    (the status line is not the last line)
+# A push fails unless every source file exists; its arguments go one per line
+# to $FAKE_LOG.push.
 # FAKE_INT_ON_PUSH=1 the first push sends SIGTERM to the pid in FAKE_PIDFILE (a
 #                    background job of a non-interactive shell ignores SIGINT,
 #                    so the test sends the other signal that the script traps)
@@ -86,6 +91,12 @@ lost() { echo "error: device offline"; exit 1; }
 if [ -n "${FAKE_LOST:-}" ] && [ -f "$FAKE_LOG.lost" ]; then lost; fi
 case "$1" in
     push)
+        shift
+        while [ $# -gt 1 ]; do
+            echo "$1" >>"$FAKE_LOG.push"
+            [ -f "$1" ] || { echo "fake adb: no file $1" >&2; exit 1; }
+            shift
+        done
         if [ "${FAKE_INT_ON_PUSH:-0}" = 1 ] && [ ! -f "$FAKE_LOG.int" ]; then
             : >"$FAKE_LOG.int"
             n=0
@@ -114,7 +125,7 @@ if [ -n "$step" ] && [ "${FAKE_LOST:-}" = "$step" ]; then
     lost
 fi
 case "$cmd" in
-    "getprop ro.product.model") echo "Fake Phone 9" ;;
+    "getprop ro.product.model") printf '%s\n' "${FAKE_MODEL:-Fake Phone 9}" ;;
     "getprop ro.build.version.release") echo "16" ;;
     "getprop ro.build.version.sdk") echo "${FAKE_SDK:-36}" ;;
     "getprop ro.product.cpu.abilist") echo "${FAKE_ABIS:-arm64-v8a}" ;;
@@ -177,6 +188,9 @@ case "$cmd" in
         ;;
     *) echo "fake adb: unknown shell command: $cmd" >&2; echo "RQ_EXIT=127" ;;
 esac
+if [ -n "$step" ] && [ "${FAKE_TRAILING:-}" = "$step" ]; then
+    echo "error: closed"
+fi
 EOF
 chmod 755 "$tmp/adb"
 
@@ -473,6 +487,94 @@ if expect 143 "terminated"; then
     else
         ok
     fi
+fi
+
+# --- security review of the sprint close (L-2, L-3, I-1 to I-5) ------------------
+# I-1: ".", ".." and a name with a leading "-" are refused before any adb call.
+for bad_name in . .. -rf; do
+    k=$(variant "name$bad_name")
+    printf 'ffi-legacy-lib\n%s\n' "$bad_name" >"$k/tests/arm64-v8a/list.txt"
+    kit_json "$k"
+    run "test_name_${bad_name}_is_refused_before_adb" -- --kit "$k" test
+    if expect 1 "refused test binary name '$bad_name'"; then
+        [ -s "$log" ] && bad "adb was called: $(cat "$log")" || ok
+    fi
+done
+k=$(variant dashfile)
+echo x >"$k/lib/arm64-v8a/-x.so"
+kit_json "$k"
+run kit_file_with_a_leading_dash_is_refused -- --kit "$k" check
+if expect 1 "refused kit path: $k/lib/arm64-v8a/-x.so"; then
+    [ -s "$log" ] && bad "adb was called: $(cat "$log")" || ok
+fi
+
+# I-2: the serial is a fixed string, not a pattern ("." does not match "-").
+run serial_is_not_a_pattern -- --serial 'emulator.5600' check
+if expect 1 "the device emulator.5600 is not online"; then
+    grep -q -- '-s emulator' "$log" && bad "a device call ran" || ok
+fi
+
+# I-3: a kit path with a space; each pushed file is one argument.
+mkdir -p "$tmp/with space"
+rm -rf "$tmp/with space/kit"
+cp -R "$kit" "$tmp/with space/kit"
+k="$tmp/with space/kit"
+run kit_path_with_a_space_works RQ_BENCH_QUICK=1 -- --kit "$k" all
+if expect 0 "PASS tests 3/3"; then
+    grep -qxF "$k/lib/arm64-v8a/librivqen_ffi.so" "$log.push" &&
+        grep -qxF "$k/tests/arm64-v8a/stream-stream_rules" "$log.push" &&
+        grep -qxF "$k/page.html" "$log.push" && ok || bad "push arguments: $(cat "$log.push")"
+fi
+
+# L-3: the merge command keeps device text as text when it is pasted.
+mkdir -p "$tmp/fake-node"
+printf '#!/bin/sh\nfor a in "$@"; do printf "%%s\\n" "$a"; done >"$FAKE_ARGS"\n' >"$tmp/fake-node/node"
+chmod 755 "$tmp/fake-node/node"
+# Without quoting, the pasted line would run: node ... 'Phone'; touch PWNED; echo '' ...
+evil="Phone'; touch $tmp/PWNED; echo '"
+FAKE_MODEL=$evil run merge_command_quotes_device_text RQ_BENCH_QUICK=1 -- bench
+if expect 0 "bench pass"; then
+    r=$(report)
+    m=$(dirname "$r")/bench/merge-command.txt
+    rm -f "$tmp/PWNED" "$tmp/args"
+    (cd "$tmp" && PATH="$tmp/fake-node:$PATH" FAKE_ARGS="$tmp/args" sh "$m")
+    if [ -e "$tmp/PWNED" ]; then
+        bad "the pasted command ran device text"
+    elif [ "$(sed -n '/^--machine$/{n;p;}' "$tmp/args")" != "$evil" ]; then
+        bad "--machine is not the model: $(cat "$tmp/args")"
+    elif [ "$(sed -n '/^--load-start$/{n;p;}' "$tmp/args")" != "0.25 0.50 0.75" ]; then
+        bad "--load-start: $(cat "$tmp/args")"
+    elif [ "$(grep -c '/bench/[a-z]*-[a-z-]*-[0-9]*\.json$' "$tmp/args")" != 12 ]; then
+        bad "the case files: $(cat "$tmp/args")"
+    else
+        ok
+    fi
+fi
+
+# I-4: control characters of device text do not reach the terminal or the report.
+esc=$(printf '\033')
+bel=$(printf '\007')
+FAKE_MODEL="Bad${esc}[2JPhone${bel}" run device_text_without_control_characters -- smoke
+if expect 0 "device emul…5600: Bad[2JPhone, Android 16"; then
+    r=$(report)
+    case "$out" in
+        *"$esc"* | *"$bel"*) bad "a control character in the output" ;;
+        *) [ "$(field "$r" 'r["device"]["model"]')" = "Bad[2JPhone" ] && ok || bad "report model: $(field "$r" 'r["device"]["model"]')" ;;
+    esac
+fi
+
+# I-5: the status line must be the last line, else the connection counts as lost.
+FAKE_TRAILING=smoke run status_line_not_last_is_a_lost_connection -- smoke
+if expect 1 "the connection to emul…5600 was lost"; then
+    r=$(report)
+    [ "$(field "$r" 'r["connection_lost"]')" = True ] && ok || bad "connection_lost is not true"
+fi
+
+# L-2: no temporary file in TMPDIR.
+mkdir -p "$tmp/own-tmp"
+TMPDIR=$tmp/own-tmp run no_temporary_file -- check
+if expect 0 "check passed"; then
+    [ -z "$(ls -A "$tmp/own-tmp")" ] && ! grep -q 'rq-kit-sums' "$device" && ok || bad "files in TMPDIR: $(ls -A "$tmp/own-tmp")"
 fi
 
 echo "device-test: $passed passed, $failed failed"

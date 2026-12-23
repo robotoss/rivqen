@@ -1015,5 +1015,45 @@ expect_exit mac_skip_line_names_the_lab_emulator 0 mac &&
     { grep -q 'LAB_PORT=5600 sh tools/platform-spikes/lab/emulator.sh start 37' "$(summary_file)" &&
         ok mac_skip_line_names_the_lab_emulator || bad mac_skip_line_names_the_lab_emulator "$(grep android "$(summary_file)")"; }
 
+# --- a repository path with a space (review I-3) ---------------------------------
+# A copy of the scripts below "with space", with the fakes at the default paths
+# of the other scripts: no RQ_IOS_* or RQ_MOBILE_* seam is set, so run.sh and
+# mac.sh call sh "<repository>/<path>".
+sp="$work/with space/tree"
+rm -rf "$work/with space"
+mkdir -p "$sp/tools/ffi-android/lib" "$sp/tools/platform-spikes/lab" "$sp/tools/platform-spikes/ffi-bench" \
+    "$sp/tools/ffi-host" "$sp/tools/ffi-mobile/lib"
+cp -R "$repo/tools/ffi-ios" "$sp/tools/"
+cp "$repo/tools/ffi-mobile/mac.sh" "$repo/tools/ffi-mobile/size-budget.json" "$sp/tools/ffi-mobile/"
+cp "$repo/tools/ffi-mobile/lib/budget.sh" "$sp/tools/ffi-mobile/lib/"
+cp "$repo/tools/ffi-android/lib/repo.sh" "$sp/tools/ffi-android/lib/"
+cp "$repo/tools/platform-spikes/lab-env.sh" "$sp/tools/platform-spikes/"
+cp "$bin/fake-sim" "$sp/tools/platform-spikes/lab/sim.sh"
+cp "$bin/fake-bench" "$sp/tools/platform-spikes/ffi-bench/run.sh"
+cp "$bin/fake-host" "$sp/tools/ffi-host/run.sh"
+cp "$bin/fake-android-build" "$sp/tools/ffi-android/build.sh"
+cp "$bin/fake-device" "$sp/tools/ffi-android/device.sh"
+space_run() { # space_run <script in the tree> [args]
+    s_script=$1
+    shift
+    env -u RQ_IOS_SIM -u RQ_IOS_BENCH -u RQ_IOS_HOST -u RQ_IOS_ANDROID_BUILD -u RQ_MOBILE_DEVICE -u RQ_MOBILE_IOS \
+        PATH="$bin:$PATH" FAKE_STATE="$st" FAKE_NM="$work/nm-good.txt" LAB_HOME="$st/vol/lab" \
+        ANDROID_HOME="$st/sdk" RQ_REPORT_ROOT="$st/out" RQ_IOS_BUILD_DIR="$st/build" \
+        RQ_IOS_BINDGEN="$bin/fake-bindgen" sh "$sp/$s_script" "$@" >"$st/out.txt" 2>"$st/err.txt"
+}
+setup
+if expect_exit run_repository_path_with_a_space 0 space_run tools/ffi-ios/run.sh --only macos-host --only ios-bench --only android-r30; then
+    has_call '^host FFI_HOST_ONLY=' && has_call '^bench LAB_SIM_TAG=ffi ' && has_call '^android ANDROID_NDK_HOME=' &&
+        [ "$(step_status macos-host) $(step_status ios-bench) $(step_status android-r30)" = "pass pass pass" ] &&
+        ok run_repository_path_with_a_space || bad run_repository_path_with_a_space "$(cat "$st/calls")"
+fi
+setup
+# mac.sh: the fake device.sh and a fake run.sh at the default paths.
+cp "$bin/fake-ios" "$sp/tools/ffi-ios/run.sh"
+if FAKE_ADB_DEVICES=emulator-5600 expect_exit mac_repository_path_with_a_space 0 space_run tools/ffi-mobile/mac.sh; then
+    has_call '^device RQ_ADB=adb ' && has_call '^ios ' && grep -q '^android-device  pass' "$(summary_file)" &&
+        ok mac_repository_path_with_a_space || bad mac_repository_path_with_a_space "$(cat "$st/calls")"
+fi
+
 echo "ffi-ios tests: $passed passed, $failed failed"
 [ "$failed" -eq 0 ]

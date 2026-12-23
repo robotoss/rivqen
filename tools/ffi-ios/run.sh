@@ -21,7 +21,9 @@
 #                H-181/H-182 text form cases of the Swift suite on macOS
 #   ios-smoke    the Swift smoke test (tools/ffi-ios/smoke) as an app on a
 #                temporary simulator rivqen-p2-ffi3-<os>
-#   ios-bench    tools/platform-spikes/ffi-bench/run.sh ios-sim (H-165)
+#   ios-bench    tools/platform-spikes/ffi-bench/run.sh ios-sim (H-165); ffi-bench
+#                makes, boots and deletes its own simulator rivqen-p2-ffi-<os>
+#                (LAB_SIM_TAG=ffi), not the one of ios-smoke
 #   android-r30  the Android Rust targets, then tools/ffi-android/build.sh with
 #                NDK r30 30.0.16138531 (R-17)
 # Each step checks only the tools that it needs: a missing kotlinc fails
@@ -49,7 +51,11 @@
 # Report: <RQ_REPORT_ROOT>/ffi-ios-report-<YYYYMMDD-HHMM>/report.json, summary.txt
 # and one log per step. The simulator of ios-smoke is created by the run and
 # deleted at the end, also after a failure or Ctrl-C. No other simulator is
-# booted, changed or deleted. Signing is ad hoc (no identity). Nothing is
+# booted, changed or deleted (ffi-bench manages rivqen-p2-ffi-<os> itself).
+# Two runs at the same time on one Mac are not supported: both use the names
+# rivqen-p2-ffi3-<os> and rivqen-p2-ffi-<os>, and a run deletes an old
+# rivqen-p2-ffi3-<os> before it makes its own.
+# Signing is ad hoc (no identity). Nothing is
 # downloaded except a missing Rust target (rustup), the crates of Cargo.lock
 # (cargo fetch --locked, checksums pinned) and what the called scripts fetch
 # when their cache is empty (tools/ffi-host/run.sh: the JNA jar, SHA-256
@@ -71,11 +77,20 @@ DEPLOYMENT=18.0
 SIM_TAG=ffi3
 BUNDLE=dev.rivqen.ffi.smoke
 # Test seams (tools/ffi-ios/lib/test.sh): the commands of the other scripts.
-SIM=${RQ_IOS_SIM:-sh $repo/tools/platform-spikes/lab/sim.sh}
-BENCH=${RQ_IOS_BENCH:-sh $repo/tools/platform-spikes/ffi-bench/run.sh}
-HOST=${RQ_IOS_HOST:-sh $repo/tools/ffi-host/run.sh}
-ANDROID_BUILD=${RQ_IOS_ANDROID_BUILD:-sh $repo/tools/ffi-android/build.sh}
+# Without a seam, the script of the repository runs as sh "<repository>/<path>",
+# so a repository path with a space stays one argument.
 BINDGEN=${RQ_IOS_BINDGEN:-$repo/tools/ffi-bindgen/target/debug/ffi-bindgen}
+# seam <seam command or ""> <path in the repository> [args...]
+seam() {
+    seam_cmd=$1 seam_path=$2
+    shift 2
+    if [ -n "$seam_cmd" ]; then
+        # shellcheck disable=SC2086 # a test seam is a command with arguments
+        $seam_cmd "$@"
+    else
+        sh "$repo/$seam_path" "$@"
+    fi
+}
 
 usage() {
     echo "usage: sh tools/ffi-ios/run.sh [--only <step>]... [--skip <step>]... [--sim-os <version>]" >&2
@@ -211,8 +226,8 @@ own_sim() {
     esac
 }
 sim() {
-    # shellcheck disable=SC2086 # SIM is a command with arguments
-    LAB_SIM_TAG=$SIM_TAG LAB_SIM_DEVICE_TYPE=${sim_device_type:-${LAB_SIM_DEVICE_TYPE:-}} $SIM "$@"
+    LAB_SIM_TAG=$SIM_TAG LAB_SIM_DEVICE_TYPE=${sim_device_type:-${LAB_SIM_DEVICE_TYPE:-}} \
+        seam "${RQ_IOS_SIM:-}" tools/platform-spikes/lab/sim.sh "$@"
 }
 sim_udid() {
     sim list | awk -v n="$sim_name" '$2 == n { print $1; exit }'
@@ -643,8 +658,7 @@ step_xcframework() {
 step_macos_host() {
     # shellcheck disable=SC2046
     need_tools $(host_tools) || return 1
-    # shellcheck disable=SC2086
-    FFI_HOST_ONLY=${RQ_IOS_HOST_ONLY:-} $HOST
+    FFI_HOST_ONLY=${RQ_IOS_HOST_ONLY:-} seam "${RQ_IOS_HOST:-}" tools/ffi-host/run.sh
     code=$?
     [ "$code" = 0 ] || { why "tools/ffi-host/run.sh failed (exit $code)"; return 1; }
     [ "${RQ_IOS_HOST_ONLY:-}" != kotlin ] || { why "Kotlin only (RQ_IOS_HOST_ONLY=kotlin): the H-181 Swift cases did not run"; return 1; }
@@ -775,7 +789,8 @@ step_ios_bench() {
     fi
     # shellcheck disable=SC2086
     sim_device_type "$sim_os" || return 1
-    LAB_SIM_TAG=ffi LAB_SIM_DEVICE_TYPE=$sim_device_type RQ_FFI_WARMUP=$warmup RQ_FFI_DOCS=$docs $BENCH ios-sim "$sim_os"
+    LAB_SIM_TAG=ffi LAB_SIM_DEVICE_TYPE=$sim_device_type RQ_FFI_WARMUP=$warmup RQ_FFI_DOCS=$docs \
+        seam "${RQ_IOS_BENCH:-}" tools/platform-spikes/ffi-bench/run.sh ios-sim "$sim_os"
     code=$?
     [ "$code" = 0 ] || { why "ffi-bench run.sh ios-sim failed (exit $code)"; return 1; }
     dir=$(sed -n 's/^== done: //p' "$report/ios-bench.log" | tail -n 1)
@@ -803,7 +818,7 @@ step_android_r30() {
     out=$build/android-r30
     # shellcheck disable=SC2086
     (unset RQ_ANDROID_CLANG_DIR RQ_ANDROID_LLVM_DIR CARGO_TARGET_DIR
-        ANDROID_NDK_HOME=$ndk RQ_ANDROID_BUILD_DIR=$out $ANDROID_BUILD)
+        ANDROID_NDK_HOME=$ndk RQ_ANDROID_BUILD_DIR=$out seam "${RQ_IOS_ANDROID_BUILD:-}" tools/ffi-android/build.sh)
     code=$?
     [ "$code" = 0 ] || { why "tools/ffi-android/build.sh failed with NDK r30 (exit $code)"; return 1; }
     [ -f "$out/sizes.json" ] || { why "no $out/sizes.json"; return 1; }

@@ -153,7 +153,13 @@ The step does these steps:
 
 The script acts only on the simulator `rivqen-p2-ffi3-<os>`. It never boots,
 changes or deletes another simulator. `sim.sh` looks up each device by its
-exact name.
+exact name. The step `ios-bench` does not use this simulator: `ffi-bench`
+makes, boots and deletes its own simulator `rivqen-p2-ffi-<os>`
+(`LAB_SIM_TAG=ffi`).
+
+Do not start two runs at the same time on one Mac. They use the same
+simulator names, and a run deletes an old `rivqen-p2-ffi3-<os>` before it
+makes its own, also when another run uses it.
 
 ### ios-bench and android-r30
 
@@ -242,7 +248,9 @@ the repository but not below `out/`.
    `xcode-select`, `rustup`, `cargo`, `java`, `kotlinc`, `swiftc`, `node`,
    `codesign`, `plutil`, `adb` and `git`, and
    fake `sim.sh`, `ffi-bench`, `ffi-host`, `ffi-bindgen`, Android build and
-   `device.sh` (the `RQ_IOS_*` and `RQ_MOBILE_*` test seams). The cases cover
+   `device.sh` (the `RQ_IOS_*` and `RQ_MOBILE_*` test seams; without a seam,
+   `run.sh` and `mac.sh` run the script of the repository as
+   `sh "<repository>/<path>"`, so a repository path with a space works). The cases cover
    the arguments, the refusal of another OS, the simulator name rule, the
    cleanup after a failure, a time-out and a signal, the report form, the
    summary of `mac.sh`, `out/commit.txt` present, missing and malformed, and
@@ -258,7 +266,7 @@ the repository but not below `out/`.
    and runs the smoke checks.
 
 <Badge type="tip" text="FACT" /> Measured on 2026-12-20 in the sandbox (Linux
-arm64, Rust 1.99.1, Swift 6.4 for Linux): `lib/test.sh` 85 cases pass (2026-12-23, with a fake git that fails any call, fake runtimes for the simulator version and the device types (JSON), a `PATH` without the tools, a fake cargo whose `--offline` build fails before `cargo fetch`, a fake `nm` that fails with a message, and a fake `plutil` that reads `Info.plist` and JSON);
+arm64, Rust 1.99.1, Swift 6.4 for Linux): `lib/test.sh` 87 cases pass (2026-12-23, with a copy of the scripts in a path with a space, a fake git that fails any call, fake runtimes for the simulator version and the device types (JSON), a `PATH` without the tools, a fake cargo whose `--offline` build fails before `cargo fetch`, a fake `nm` that fails with a message, and a fake `plutil` that reads `Info.plist` and JSON);
 `lib/host-smoke.sh` 11 checks pass. With the engine kept alive by a test
 change, `engine_release_during_read_gives_closed` fails (read `OK` after the
 release), so the check finds a broken H-183.

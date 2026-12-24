@@ -20,10 +20,21 @@
 //!
 //! The engine gives the web view a complete document as UTF-8 bytes
 //! ([`RqpEffect::Show`]): the full document F, the patched snapshot P or the
-//! stored snapshot S after a `304`. A normal page (no RQP for this
-//! navigation) is [`RqpEffect::LoadUrl`]: the web view loads the URL itself.
-//! The engine buffers the body up to the document limit; streaming is
+//! stored snapshot S after a `304`, each with its page fields (H-169,
+//! [`super::fields`]): F the filtered fields of its response, P the fields
+//! of S, S its stored fields updated by name with the `304`. The cache
+//! entry stores the same fields. A normal page (no RQP for this navigation)
+//! is [`RqpEffect::LoadUrl`]: the web view loads the URL itself. The engine
+//! buffers the body up to the F limit of H-158 (DL-253); streaming is
 //! WP-09. The bridge patch to a page that already shows S is not in S4.
+//!
+//! # Reload and memory (WP-09 S2)
+//!
+//! [`RqpEngine::reload`] ends a session with no effect and opens a new one
+//! for the same navigation with the nonce of the reload (H-177; DL-063: the
+//! nonce of the old session is never used again).
+//! [`RqpEngine::is_buffering`] tells the facade which sessions hold a body
+//! buffer, for the stop at memory pressure (DL-238 L-3).
 //!
 //! # Deadlines (FSM-05)
 //!
@@ -37,6 +48,11 @@
 //! # Effects of a session (session FSM section 6)
 //!
 //! - The open: `Lookup` and `ScheduleTimer` of the lookup deadline.
+//! - A failed lookup (`LookupFailed`, H-179, DL-266) while the session
+//!   waits for it: `Send` of the request as a miss (no S, no delta offer)
+//!   and `ScheduleTimer`. From then on the session gives no `Cache` effect,
+//!   and a later lookup answer gives no effect. In the network state a
+//!   failed lookup gives no effect.
 //! - The lookup answer: `Send` of the request (also for a fresh S,
 //!   DL-234 (b)) and `ScheduleTimer` of its head deadline.
 //! - The first head of the current exchange: `ScheduleTimer` of its total
@@ -49,11 +65,19 @@
 //!   parses to the U of the request and of the session and the response
 //!   did not come through a redirect (DL-238 M-1); else `LoadUrl`, and the
 //!   web view follows the redirect itself. The result does not change.
-//! - A failure (transport, deadline, the document limit, the lookup
+//! - The page fields of a shown document over the head gate (only the merge
+//!   of a `304` can be; `rqp::fields::within_head_limits`): `LoadUrl` in
+//!   place of `Show`, and the write of the decision is the removal of S
+//!   (H-169, fail closed). The result does not change.
+//! - A failure (transport, deadline, the F limit, the lookup
 //!   deadline): `LoadUrl`,
 //!   `Result` with the code, `Closed`. A stop (a partition change, a later
-//!   lookup with other epochs, DL-229 (a)): `LoadUrl` when nothing was
-//!   shown, `Result` with `AUTH_PARTITION_CHANGED`, `Closed`, no write.
+//!   lookup with other epochs, DL-229 (a), or [`RqpEngine::stop`]):
+//!   `LoadUrl` when nothing was shown, `Result` with
+//!   `AUTH_PARTITION_CHANGED` (or the code of the stop call), `Closed`, no
+//!   write.
+//! - `Result` has `replaced` true only for the outcome `Stored` when the
+//!   opening lookup gave an S that reads back (DL-238 CR-3).
 //! - `Destroy`: `Result` (outcome `Normal`, no code) when the session gave
 //!   none, then `Closed`.
 //!
@@ -65,8 +89,10 @@
 //! once. A session holds its URL, its platform fields, S (at most the size
 //! that the store gives) and the metadata of its stored entry (the page of
 //! S once, DL-238 L-3), the head of its current exchange and its body, at
-//! most `max_document_bytes` (the check is before the copy, with checked
-//! arithmetic). At most two exchanges per session. The document of `Show`
+//! most `TemplateLimits::max_full_bytes` of the navigation limits (the F
+//! limit of H-158, DL-253; the check is before the copy, with checked
+//! arithmetic). The page fields of a `Show` are at most the head gate (64
+//! KiB for one line, 256 KiB for all lines). At most two exchanges per session. The document of `Show`
 //! moves out of the session (the body of F, P of the decision, the page of
 //! S): no copy. The refresh after a `304` copies the page of S once into
 //! its `NewSnapshot` (`record::commit` copies it once more into the
@@ -101,10 +127,13 @@ use session::{Fate, NewSession, Session};
 pub struct RqpEngineConfig {
     /// The configuration of the navigation (allowlist, build, `public`,
     /// consent, limits).
+    ///
+    /// The engine buffers a body up to the F limit of H-158,
+    /// `navigation.limits.template().max_full_bytes()` (`maxDocumentBytes`,
+    /// capped at the M-01 input limit, plus the largest manifest element;
+    /// DL-253); a larger body ends the navigation with a web view load and
+    /// `DOCUMENT_TOO_LARGE`.
     pub navigation: RqpConfig,
-    /// The largest body that the engine buffers (`maxDocumentBytes`); a
-    /// larger body ends the navigation with a web view load.
-    pub max_document_bytes: usize,
     /// The largest number of open sessions (`maxActiveSessions`); an open
     /// over it gives a web view load and no session.
     pub max_sessions: usize,
@@ -209,6 +238,10 @@ impl fmt::Debug for RqpResponseHead {
 pub enum RqpInput {
     /// The answer to [`RqpEffect::Lookup`].
     Lookup(Box<RqpLookup>),
+    /// The read of [`RqpEffect::Lookup`] failed (H-179): the storage gave
+    /// an error, not an answer. A session that waits for its lookup sends
+    /// its request at once as a miss and blocks data writes (DL-266, H-185).
+    LookupFailed,
     /// The status and the field lines of a response.
     ResponseHead(Box<RqpResponseHead>),
     /// Body bytes of a response, in order.
@@ -240,6 +273,7 @@ impl fmt::Debug for RqpInput {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Lookup(lookup) => f.debug_tuple("Lookup").field(lookup).finish(),
+            Self::LookupFailed => f.write_str("LookupFailed"),
             Self::ResponseHead(head) => f.debug_tuple("ResponseHead").field(head).finish(),
             Self::BodyChunk { exchange, bytes } => f
                 .debug_struct("BodyChunk")
@@ -300,10 +334,19 @@ pub enum RqpEffect {
     Send(RqpRequest),
     /// Give this complete document to the web view as `text/html` with the
     /// encoding `utf-8` and the URL of the session as its base URL (H-66,
-    /// DL-040).
+    /// DL-040), with the response fields `fields` (H-169).
     Show {
         /// The document bytes (a leading UTF-8 byte order mark stays).
         document: Vec<u8>,
+        /// The page fields of the document (`rqp::fields`: the filter of
+        /// legacy CL-21 without `Content-Type`, names in lower case, in a
+        /// stable order by name): of the response of F, of S updated by
+        /// name with the delta for P (DL-256), of S updated by name with
+        /// the `304` for S. The cache entry of the decision stores the same
+        /// lines (`record::entry_fields`). A response or stored line that
+        /// is not a valid field line gives `LoadUrl` in place of `Show`
+        /// (DL-257).
+        fields: Vec<FieldLine>,
     },
     /// The web view loads the URL of the session itself (a normal load,
     /// FSM-06).
@@ -323,6 +366,12 @@ pub enum RqpEffect {
         outcome: RqpOutcome,
         /// The catalog code of a rejected response or a failure.
         error: Option<ErrorCode>,
+        /// The new document replaces a usable S (DL-238 CR-3): true only
+        /// when `outcome` is [`RqpOutcome::Stored`] and the opening lookup
+        /// gave an S that `record::stored_snapshot` read back. False for
+        /// every other outcome, and for `Stored` without such an S (no
+        /// entry, or an entry that does not read back).
+        replaced: bool,
     },
     /// The session is closed: no later effect names it.
     Closed,
@@ -337,18 +386,24 @@ impl fmt::Debug for RqpEffect {
                 .field("public", public)
                 .finish(),
             Self::Send(request) => f.debug_tuple("Send").field(request).finish(),
-            Self::Show { document } => f
+            Self::Show { document, fields } => f
                 .debug_struct("Show")
                 .field("len", &document.len())
+                .field("fields", &fields.len())
                 .finish(),
             Self::LoadUrl => f.write_str("LoadUrl"),
             Self::Cache(_) => f.write_str("Cache(..)"),
             Self::Metric(code) => f.debug_tuple("Metric").field(code).finish(),
             Self::ScheduleTimer(at) => f.debug_tuple("ScheduleTimer").field(at).finish(),
-            Self::Result { outcome, error } => f
+            Self::Result {
+                outcome,
+                error,
+                replaced,
+            } => f
                 .debug_struct("Result")
                 .field("outcome", outcome)
                 .field("error", error)
+                .field("replaced", replaced)
                 .finish(),
             Self::Closed => f.write_str("Closed"),
         }
@@ -444,28 +499,86 @@ impl RqpEngine {
         out
     }
 
+    /// Stops the session `session` with the catalog code `code` (DL-238,
+    /// DL-246: the public stop of one session).
+    ///
+    /// The effects are [`RqpEffect::LoadUrl`] when the session showed no
+    /// document, [`RqpEffect::Result`] (`Rejected`, `code`, not replaced)
+    /// and [`RqpEffect::Closed`]. The stop gives no cache effect (FSM-07)
+    /// and no `Show`; the session is dropped. An unknown or closed session
+    /// gives no effect, so a second stop gives an empty list.
+    pub fn stop(&mut self, now: Now, session: SessionId, code: ErrorCode) -> Vec<RqpEffect> {
+        let _ = now; // the stop reads no time
+        let Some(state) = self.sessions.get_mut(&session) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        // Invariant: `Session::stop` always ends the session (it ends with
+        // `Session::end`, which gives `Closed` and `Fate::Ends`), so the
+        // session is dropped without a look at the fate.
+        let _fate = state.stop(code, &mut out);
+        self.sessions.remove(&session);
+        out
+    }
+
+    /// Reloads the session `session` (FSM-01, H-177): a new navigation to
+    /// the same URL, with the same partition, platform fields and `Vary`
+    /// key, and the nonce `nonce` for its first network attempt.
+    ///
+    /// The old session ends without an effect: it gives no write (a
+    /// session writes only at its decision, which ends it), and its result
+    /// and close belong to a generation that the caller replaces. The new
+    /// session opens as [`Self::open`] opens one: a new id, the lookup and
+    /// its deadline, or `LoadUrl` and `Closed` when it does not open (the
+    /// ids are used up). DL-063: the nonce of an opening is never used
+    /// again, so a `nonce` equal to the nonce of the old session is no
+    /// nonce (no delta offer, section 3.9).
+    ///
+    /// `None` for an unknown or closed session: nothing changes.
+    pub fn reload(
+        &mut self,
+        now: Now,
+        session: SessionId,
+        nonce: Option<Nonce>,
+    ) -> Option<(SessionId, Vec<RqpEffect>)> {
+        let old = self.sessions.remove(&session)?;
+        let used = old.nonce;
+        let open = RqpOpen {
+            url: old.url,
+            partition: old.partition,
+            nonce: nonce.filter(|nonce| used != Some(*nonce)),
+            platform_fields: old.platform_fields,
+            vary_key: old.vary_key,
+        };
+        Some(self.open(now, open))
+    }
+
+    /// The session `session` buffers a body (DL-238 L-3): it waits for the
+    /// network, so it holds the buffer of its exchange (up to the F limit)
+    /// and the S of its opening lookup. False for a session that waits for
+    /// its lookup, and for an unknown or closed session.
+    #[must_use]
+    pub fn is_buffering(&self, session: SessionId) -> bool {
+        self.sessions.get(&session).is_some_and(Session::buffers)
+    }
+
     /// The account of `partition` changed (cache identity rule 4): every
-    /// session of the partition stops (`AUTH_PARTITION_CHANGED`, a web view
-    /// load) and closes. Gives the effects per session, in id order.
+    /// session of the partition stops as [`Self::stop`] stops it, with
+    /// `AUTH_PARTITION_CHANGED`. Gives the effects per session, in id order.
     pub fn partition_changed(
         &mut self,
         now: Now,
         partition: PartitionId,
     ) -> Vec<(SessionId, Vec<RqpEffect>)> {
-        let _ = now; // the stop reads no time
-        let mut stopped = Vec::new();
-        for (id, session) in &mut self.sessions {
-            if session.partition != partition {
-                continue;
-            }
-            let mut effects = Vec::new();
-            // A stop always ends the session.
-            let _fate = session.stop(ErrorCode::AuthPartitionChanged, &mut effects);
-            stopped.push((*id, effects));
-        }
-        for (id, _) in &stopped {
-            self.sessions.remove(id);
-        }
-        stopped
+        // At most `max_sessions` ids.
+        let ids: Vec<SessionId> = self
+            .sessions
+            .iter()
+            .filter(|(_, session)| session.partition == partition)
+            .map(|(id, _)| *id)
+            .collect();
+        ids.into_iter()
+            .map(|id| (id, self.stop(now, id, ErrorCode::AuthPartitionChanged)))
+            .collect()
     }
 }

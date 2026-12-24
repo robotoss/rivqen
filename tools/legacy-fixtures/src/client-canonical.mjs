@@ -43,6 +43,9 @@ export const NOT_PAGE_FIELDS = Object.freeze([
 export const PROTECTED_FIELDS = Object.freeze([
   'content-security-policy', 'content-security-policy-report-only', 'x-frame-options', 'x-content-type-options',
   'permissions-policy', 'referrer-policy', 'strict-transport-security',
+  // DL-258, DL-260: the same 14 names as the Rust list of both protocols.
+  'feature-policy', 'origin-agent-cluster', 'document-policy', 'document-isolation-policy',
+  'integrity-policy', 'x-xss-protection', 'reporting-endpoints',
 ]);
 export const PROTECTED_FIELD_PREFIX = 'cross-origin-';
 

@@ -11,7 +11,7 @@ This page defines the main data structures of the Rust core. Adapters, fixtures 
 | Type | Format | Meaning | Rules |
 |---|---|---|---|
 | `SessionId` | 128-bit random, opaque | One navigation session | Never reused. Not derived from the URL. |
-| `Generation` | `u64`, monotonic per session | Version of the session state | Increments on reload, account change, cancel. Events with an old generation are ignored. |
+| `Generation` | `u64`, monotonic per session | Version of the session state | Only reload increments it (WP-09 S2, FSM-01: `cancel` and an account change end the session). Events with an old generation are ignored. |
 | `RequestId` | `u64`, monotonic per engine | One HTTP request or channel message | Correlates actions and events. Never reused in one engine. |
 | `NavigationId` | opaque string | One navigation as seen by the page | Sent to the web SDK in bridge messages. |
 | `PartitionId` | 256-bit keyed hash | Account / tenant / environment scope | Computed by the adapter from non-secret IDs and a device key. Never a token. |
@@ -19,7 +19,7 @@ This page defines the main data structures of the Rust core. Adapters, fixtures 
 | `Revision` | string, ≤ 128 bytes | Version of a page or template | legacy: opaque, derived from `etag` / `template-tag`. RQP: content-derived `t1.…` / `r1.…`, 46 ASCII characters ([manifest and patch §1.3](/engineering/protocol/manifest-patch#_1-3-hashes-and-revisions)); compared byte for byte. |
 | `V1SessionKey` | string | Upstream-compatible session/cache id derived from the URL | Only in legacy mode. See [legacy client behavior](/engineering/protocol/legacy-client). |
 
-<Badge type="tip" text="FACT" /> The core API names a session by `SessionHandle` (`rivqen-core`): a `u64` engine id and a `u32` generation. In WP-08 the generation is always the first one: there is no reload ([core API §2](/engineering/core/api#_2-the-event-loop-contract) rule 4). The `SessionId` of `rivqen-session` is a `u64` engine id. It is not the 128-bit id of the first row.
+<Badge type="tip" text="FACT" /> The core API names a session by `SessionHandle` (`rivqen-core`): a `u64` engine id and a `u32` generation. A new handle has the generation 0; only `Engine::reload` gives the next one, with the same id (WP-09 S2, H-177; [core API §2](/engineering/core/api#_2-the-event-loop-contract) rule 4). An event, a `cancel` or a `reload` with another generation than the current one gives no action. The `SessionId` of `rivqen-session` is a `u64` engine id. It is not the 128-bit id of the first row.
 
 ### 1.1 Implemented names (`rivqen-model`)
 
@@ -186,7 +186,7 @@ The core is an event-driven state machine. The adapter sends **events**. The cor
 | `PageRendered` | The page reported first useful render. |
 | `NavigationCancelled` | The user or app left the page. |
 | `PartitionChanged` | The account of this session changed (logout, switch): this session stops. The account change itself is `on_partition_changed`. |
-| `MemoryPressure(level)` | The OS asked to reduce memory. |
+| `MemoryPressure(level)` | The OS asked to reduce memory. <Badge type="tip" text="FACT" /> The event on one handle gives no session input; the adapter calls `Engine::on_memory_pressure`, which stops the sessions that buffer a body at `Critical` (WP-09 S2, DL-238 L-3). |
 | `Tick(Instant)` | Timer event from the adapter's clock. |
 
 | Action | The adapter must |
@@ -212,6 +212,7 @@ New events and changed payloads:
 | Event | Payload |
 |---|---|
 | `CacheResult(LookupResult)` | The request entry and the `public` entry (`Snapshot`, optional), `disabled` (legacy CL-08), the epochs of the request partition, of `public` and of the site clear at the read (DL-220). Replaces `CacheResult(snapshot?)` |
+| `CacheFailed` | No payload (WP-09 S2, H-179). The storage driver could not read the lookup (`LookupOutcome::Failed`). The session does not wait for the lookup deadline and allows only `Remove` and `DisableKey` until it ends (H-185). RQP: the request goes at once as a miss; a later `CacheResult` gives no action (DL-266). Legacy: a failed opening read works as a disabled key (CL-08); a failed refresh read (CL-35) works as a miss (DL-267). `Debug` text: `CacheFailed` |
 | `HttpResponseHead(ResponseMeta)` | `request`, `status`, the field lines, the final URL, `redirected` (H-67), `fields_visible` (H-64), `credentials` (H-62). `new` fails closed: no redirect, fields not visible, credentials unknown |
 | `HttpBodyChunk(BodyChunk)` | `request` and the decoded bytes |
 | `HttpCompleted(RequestId)` | The request whose body ended (was a unit variant) |
@@ -228,7 +229,7 @@ New actions and payloads:
 |---|---|
 | `SendHttpRequest(RequestSpec)` | `request` (the id of the answers), the protocol field lines, `fallback` (the one RQP fallback load). The request goes to the URL of the session |
 | `CacheLookup(LookupSpec)` | The key of the request partition and, for RQP with the setting on, the `public` key (DL-039) |
-| `LoadDocument(Document)` | `status`, the page fields (legacy CL-21; empty for RQP), the document bytes as `PageBytes`; the adapter gives them as `text/html`, `utf-8` (H-66) |
+| `LoadDocument(Document)` | `status`, the page fields, the document bytes as `PageBytes`; the adapter gives them as `text/html`, `utf-8` (H-66). The page fields: legacy CL-21; RQP (WP-09 S1, H-169) the filter of CL-21 without `Content-Type`, the same lines that the cache entry stores ([session state machine §6.3](/engineering/core/session-fsm#_6-3-contract-readings)) |
 | `LoadNormally(LoadUrl)` | `url`: the URL of the navigation as the adapter gave it |
 | `EmitMetric(Metric)` | `code`: the catalog code for the per-origin kill switch |
 | `Result(NavigationResult)` | `outcome`, `error`, `legacy` (the source and final codes) |

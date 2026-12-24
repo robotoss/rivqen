@@ -1976,3 +1976,147 @@ fn driver_list_removes_a_row_that_does_not_decode() {
     );
     assert!(page_of(&mut store, Partition::Scoped(A), K2).is_some());
 }
+
+// ------------------------------------------- the root under a link (H-188)
+
+/// `<test>/real/` and the link `<test>/via -> <test>/real`: a root under
+/// `via` has a symbolic link above it, as a root under `/var` on macOS
+/// (`/var -> /private/var`) and in an iOS app container.
+#[cfg(unix)]
+fn linked_ancestor(dir: &TestDir) -> PathBuf {
+    let real = dir.0.join("real");
+    fs::create_dir(&real).unwrap();
+    let via = dir.0.join("via");
+    std::os::unix::fs::symlink(&real, &via).unwrap();
+    via
+}
+
+#[cfg(unix)]
+#[test]
+fn driver_open_root_under_a_linked_ancestor_writes_reads_and_reloads() {
+    let dir = TestDir::new("root_under_a_linked_ancestor");
+    let root = linked_ancestor(&dir).join("store");
+    let mut store = FileStore::open(&root, HostKeys::new().unwrap()).unwrap();
+    assert_eq!(store.recover(NOW).unwrap(), RecoveryReport::default());
+    put(&mut store, Partition::Scoped(A), K1, "p0/a");
+    assert_eq!(
+        page_of(&mut store, Partition::Scoped(A), K1).unwrap(),
+        b"p0/a/page"
+    );
+    // The files are in the real directory, under the canonical root.
+    let real_root = dir.0.join("real").join("store");
+    assert_eq!(
+        files_under(&schema_dir(&real_root).join(FILES_DIR)).len(),
+        1
+    );
+    assert!(schema_dir(&real_root).join(DB_FILE).is_file());
+
+    // Restart, and a new driver through the same linked path, keep the entry.
+    store.restart().unwrap();
+    assert_eq!(store.recover(NOW).unwrap(), RecoveryReport::default());
+    assert_eq!(
+        page_of(&mut store, Partition::Scoped(A), K1).unwrap(),
+        b"p0/a/page"
+    );
+    let keys = store.into_keys();
+    let mut store = FileStore::open(&root, keys).unwrap();
+    assert_eq!(store.recover(NOW).unwrap(), RecoveryReport::default());
+    assert_eq!(
+        page_of(&mut store, Partition::Scoped(A), K1).unwrap(),
+        b"p0/a/page"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn driver_open_root_under_a_linked_ancestor_resets_a_database_that_is_not_a_database() {
+    let dir = TestDir::new("root_under_a_linked_ancestor_reset");
+    let root = linked_ancestor(&dir).join("store");
+    let mut store = FileStore::open(&root, HostKeys::new().unwrap()).unwrap();
+    assert_eq!(store.recover(NOW).unwrap(), RecoveryReport::default());
+    put(&mut store, Partition::Scoped(A), K1, "p0/a");
+    let keys = store.into_keys();
+    let schema = schema_dir(&root);
+    for name in ["meta.sqlite-wal", "meta.sqlite-shm"] {
+        drop(fs::remove_file(schema.join(name)));
+    }
+    fs::write(schema.join(DB_FILE), vec![0x42; 4096]).unwrap();
+
+    let mut store = FileStore::open(&root, keys).unwrap();
+    assert_eq!(store.recover(NOW).unwrap(), RecoveryReport::default());
+    assert_eq!(store.list().unwrap().len(), 0);
+    assert_ne!(store.site_epoch().unwrap().0, 0);
+    assert_eq!(files_under(&schema.join(FILES_DIR)), NO_FILES);
+    put(&mut store, Partition::Scoped(A), K2, "p0/b");
+    assert_eq!(files_under(&schema.join(FILES_DIR)).len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn driver_open_root_that_is_a_link_is_unavailable() {
+    // The root itself is a directory of the store, not an ancestor: a link
+    // there is refused, as before H-188 (`ensure_dir` reads it with lstat).
+    let dir = TestDir::new("root_that_is_a_link");
+    let real = dir.0.join("real");
+    fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, dir.root()).unwrap();
+    let result = FileStore::open(&dir.root(), HostKeys::new().unwrap());
+    let error = result.expect_err("a root that is a link");
+    assert_eq!(error.kind(), StoreErrorKind::Unavailable);
+    assert_eq!(error.op(), "driver.open");
+    assert_eq!(fs::read_dir(&real).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn driver_open_schema_directory_that_is_a_link_under_a_linked_ancestor_is_unavailable() {
+    // A link inside the store stays refused when the root is under a link.
+    let dir = TestDir::new("schema_link_under_a_linked_ancestor");
+    let root = linked_ancestor(&dir).join("store");
+    fs::create_dir(&root).unwrap();
+    let outside = dir.0.join("outside");
+    fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, schema_dir(&root)).unwrap();
+    let error = FileStore::open(&root, HostKeys::new().unwrap()).expect_err("a link");
+    assert_eq!(error.kind(), StoreErrorKind::Unavailable);
+    assert_eq!(error.op(), "driver.open");
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn driver_open_m1_root_whose_last_component_is_a_link_is_unavailable() {
+    // `<root>/.` and `<root>/` with `<root>` a link: the last component is
+    // never resolved, so the root stays refused (security review M-1).
+    let dir = TestDir::new("root_m1_last_component_link");
+    let real = dir.0.join("real");
+    fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, dir.root()).unwrap();
+    let spellings = [
+        dir.root().join("."),
+        PathBuf::from(format!("{}/", dir.root().display())),
+    ];
+    for path in &spellings {
+        let error = FileStore::open(path, HostKeys::new().unwrap()).expect_err("a link");
+        assert_eq!(
+            (error.kind(), error.op()),
+            (StoreErrorKind::Unavailable, "driver.open"),
+            "{}",
+            path.display()
+        );
+    }
+    assert_eq!(fs::read_dir(&real).unwrap().count(), 0);
+}
+
+#[test]
+fn driver_open_m1_root_named_dot_dot_is_unavailable() {
+    let dir = TestDir::new("root_m1_dot_dot");
+    let inner = dir.0.join("inner");
+    fs::create_dir(&inner).unwrap();
+    let error = FileStore::open(&inner.join(".."), HostKeys::new().unwrap()).expect_err("..");
+    assert_eq!(
+        (error.kind(), error.op()),
+        (StoreErrorKind::Unavailable, "driver.open"),
+    );
+    assert!(!schema_dir(&dir.0).exists());
+}

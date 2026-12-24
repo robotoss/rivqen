@@ -265,7 +265,7 @@ fn core_session_partition_gives_one_revoke_also_with_no_session() {
 }
 
 #[test]
-fn core_session_partition_memory_pressure_gives_no_action() {
+fn core_memory_pressure_with_no_session_gives_no_group() {
     let mut engine = rqp_engine();
     for level in [PressureLevel::Moderate, PressureLevel::Critical] {
         assert_eq!(engine.on_memory_pressure(now(0), level), Vec::new());
@@ -463,6 +463,88 @@ fn core_session_flow_rqp_rejected_delta_content_emits_the_metric() {
     );
 }
 
+/// One navigation of `inputs` through the facade with the entry of `store`
+/// at the lookup; `damage` changes the page of that entry first, so that it
+/// does not read back as S. The outcomes of the results, after every write
+/// of the navigation went to `store`.
+fn navigate_over_store(
+    engine: &mut Engine,
+    store: &mut FakeStore,
+    inputs: &rivqen_testkit::rqp_client::ClientInputs,
+    mono: u64,
+    damage: bool,
+) -> Vec<Outcome> {
+    let mut open = request(&inputs.url);
+    open.nonce = Some(inputs.nonce.0);
+    let (handle, actions) = engine.open(now(mono), open);
+    let [Action::CacheLookup(lookup), Action::ScheduleTimer(_)] = actions.as_slice() else {
+        panic!("{actions:?}");
+    };
+    let key = lookup.request;
+    let mut entry = store.read(key.partition, &key.key, UnixTime(WALL)).unwrap();
+    if damage {
+        let entry = entry.as_mut().expect("an entry to damage");
+        let mut page = entry.body.page.as_slice().to_vec();
+        page.extend_from_slice(b"<!-- changed -->");
+        entry.body.page = rivqen_model::safe::PageBytes::new(page);
+    }
+    let answer = LookupResult::new(
+        entry.map(Snapshot::new),
+        store.partition_epoch(key.partition).unwrap(),
+        store.site_epoch().unwrap(),
+    );
+    let actions = engine.handle(now(mono + 1), handle, Event::CacheResult(answer));
+    let Some(Action::SendHttpRequest(spec)) = actions.first() else {
+        panic!("{actions:?}");
+    };
+    let id = spec.request;
+    let mut head = ResponseMeta::new(
+        id,
+        inputs.status,
+        inputs.response_fields.clone(),
+        inputs.final_url.clone(),
+    );
+    head.fields_visible = true;
+    head.credentials = Credentials::Absent;
+    engine.handle(now(mono + 2), handle, Event::HttpResponseHead(head));
+    let chunk = BodyChunk::new(id, inputs.body.clone());
+    engine.handle(now(mono + 3), handle, Event::HttpBodyChunk(chunk));
+    let actions = engine.handle(now(mono + 4), handle, Event::HttpCompleted(id));
+    assert_eq!(actions.last(), Some(&Action::SessionClosed), "{actions:?}");
+    let mut outcomes = Vec::new();
+    for action in &actions {
+        match action {
+            Action::CommitCache(txn) => {
+                let outcome = store.apply(txn.clone().into_transaction()).unwrap();
+                assert!(matches!(outcome, TxnOutcome::Applied { .. }), "{outcome:?}");
+            }
+            Action::Result(result) => outcomes.push(result.outcome),
+            _ => {}
+        }
+    }
+    outcomes
+}
+
+#[test]
+fn core_session_rqp_template_changed_needs_usable_s() {
+    // DL-238 CR-3: a full document is `TemplateChanged` only when the
+    // opening lookup gave an S that reads back; an entry that does not read
+    // back is not S, so the full document is a `FirstLoad`.
+    let inputs = client_inputs(client_fixture("FX-RQ-C05-TYPE-UPPERCASE").unwrap()).unwrap();
+    let mut config = EngineConfig::default();
+    config.protocols.rqp_allowlist = inputs.allowlist.clone();
+    let mut engine = Engine::new(config).unwrap();
+    let mut store = FakeStore::new();
+    store.recover(UnixTime(WALL)).unwrap();
+
+    let first = navigate_over_store(&mut engine, &mut store, &inputs, 0, false);
+    assert_eq!(first, [Outcome::FirstLoad], "no entry");
+    let damaged = navigate_over_store(&mut engine, &mut store, &inputs, 100, true);
+    assert_eq!(damaged, [Outcome::FirstLoad], "an entry that is not S");
+    let over_s = navigate_over_store(&mut engine, &mut store, &inputs, 200, false);
+    assert_eq!(over_s, [Outcome::TemplateChanged], "a usable S");
+}
+
 /// Opens an RQP session for `url` and answers its lookup with nothing
 /// found: the handle and the id of its request.
 fn open_and_send(engine: &mut Engine, url: &str) -> (SessionHandle, RequestId) {
@@ -612,4 +694,272 @@ fn core_session_partition_event_stops_only_its_session() {
         shape(&goes_on).first(),
         Some(&load("https://shop.example.com/other"))
     );
+}
+
+// --- reload (FSM-01, H-177, DL-063) and memory pressure (DL-238 L-3) ---
+
+/// The actions without the timers.
+fn without_timers(actions: &[Action]) -> Vec<Action> {
+    actions
+        .iter()
+        .filter(|a| !matches!(a, Action::ScheduleTimer(_)))
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn core_reload_rqp_keeps_the_id_and_opens_a_new_navigation() {
+    let mut engine = rqp_engine();
+    let mut open = request(URL);
+    open.nonce = Some([1; 16]);
+    let (handle, opened) = engine.open(now(0), open);
+    let (next, actions) = engine.reload(now(5), handle, Some([2; 16]), true);
+    assert_eq!(next.id(), handle.id(), "the id stays");
+    assert_eq!(next.generation(), handle.generation() + 1);
+    // Only the open of the new navigation: the same lookup, its deadline;
+    // no result, no close of the old one.
+    let [Action::CacheLookup(lookup), Action::ScheduleTimer(_)] = actions.as_slice() else {
+        panic!("{actions:?}");
+    };
+    assert_eq!(Some(&Action::CacheLookup(*lookup)), opened.first());
+    // The old handle reaches nothing.
+    assert_no_action(&mut engine, handle);
+    assert_eq!(
+        engine.reload(now(6), handle, None, true),
+        (handle, Vec::new())
+    );
+    // The new one goes on: the lookup answer sends the request.
+    let answer = LookupResult::new(
+        None,
+        rivqen_cache::txn::Epoch(0),
+        rivqen_cache::txn::Epoch(0),
+    );
+    let actions = engine.handle(now(6), next, Event::CacheResult(answer));
+    assert!(
+        matches!(actions.first(), Some(Action::SendHttpRequest(_))),
+        "{actions:?}"
+    );
+}
+
+#[test]
+fn core_reload_rqp_old_request_ids_reach_nothing() {
+    let mut engine = rqp_engine();
+    let (handle, old_id) = open_and_send(&mut engine, URL);
+    let (next, _) = engine.reload(now(2), handle, Some([3; 16]), true);
+    for event in http_events(old_id) {
+        let what = format!("{event:?}");
+        assert_eq!(engine.handle(now(2), next, event), Vec::new(), "{what}");
+    }
+    let answer = LookupResult::new(
+        None,
+        rivqen_cache::txn::Epoch(0),
+        rivqen_cache::txn::Epoch(0),
+    );
+    let actions = engine.handle(now(3), next, Event::CacheResult(answer));
+    let Some(Action::SendHttpRequest(spec)) = actions.first() else {
+        panic!("{actions:?}");
+    };
+    assert_ne!(spec.request, old_id, "a new request id");
+    assert_own_id_reaches_the_session(&mut engine, next, spec.request);
+}
+
+#[test]
+fn core_reload_rqp_twice_gives_later_generations() {
+    let mut engine = rqp_engine();
+    let (mut handle, _) = engine.open(now(0), request(URL));
+    for round in 1..=5_u32 {
+        let (next, actions) = engine.reload(now(u64::from(round)), handle, None, true);
+        assert_eq!(next.generation(), round);
+        assert_eq!(without_timers(&actions).len(), 1, "{actions:?}");
+        handle = next;
+    }
+    assert_eq!(
+        engine.cancel(now(9), handle).last(),
+        Some(&Action::SessionClosed)
+    );
+}
+
+#[test]
+fn core_reload_closed_or_sessionless_handle_gives_no_action() {
+    let mut engine = rqp_engine();
+    // A navigation with no protocol: the handle names no session.
+    let (none, _) = engine.open(now(0), request("https://other.example.com/catalog"));
+    assert_eq!(
+        engine.reload(now(1), none, Some([1; 16]), true),
+        (none, Vec::new())
+    );
+    // A cancelled RQP session.
+    let (cancelled, _) = engine.open(now(0), request(URL));
+    engine.cancel(now(1), cancelled);
+    assert_eq!(
+        engine.reload(now(2), cancelled, None, true),
+        (cancelled, Vec::new())
+    );
+    // An RQP session that the partition event stopped.
+    let (stopped, _) = engine.open(now(0), request(URL));
+    let actions = engine.handle(now(1), stopped, Event::PartitionChanged);
+    assert_eq!(actions.last(), Some(&Action::SessionClosed));
+    assert_eq!(
+        engine.reload(now(2), stopped, None, true),
+        (stopped, Vec::new())
+    );
+}
+
+#[test]
+fn core_memory_pressure_stops_buffering_rqp_sessions_in_handle_order() {
+    let mut engine = rqp_engine();
+    let (first, first_id) = open_and_send(&mut engine, URL);
+    let (waiting, _) = engine.open(now(0), request(URL));
+    let (third, _) = open_and_send(&mut engine, URL);
+    assert!(first.id() < waiting.id() && waiting.id() < third.id());
+    assert_eq!(
+        engine.on_memory_pressure(now(2), PressureLevel::Moderate),
+        Vec::new(),
+        "Moderate stops none"
+    );
+    let groups = engine.on_memory_pressure(now(2), PressureLevel::Critical);
+    let handles: Vec<SessionHandle> = groups.iter().map(|(h, _)| *h).collect();
+    assert_eq!(handles, [first, third], "the buffering ones, in order");
+    let code = Some(rivqen_model::error::ErrorCode::MemoryBudgetExceeded);
+    for (_, actions) in &groups {
+        let [
+            Action::LoadNormally(load),
+            Action::Result(result),
+            Action::SessionClosed,
+        ] = actions.as_slice()
+        else {
+            panic!("{actions:?}");
+        };
+        assert_eq!(load.url, URL);
+        assert_eq!(result.error, code);
+        assert!(
+            matches!(result.outcome, Outcome::Fallback(reason) if reason.code == code),
+            "{result:?}"
+        );
+    }
+    // The stopped sessions are gone; the one that waits for its lookup
+    // goes on.
+    for event in http_events(first_id) {
+        assert_eq!(engine.handle(now(3), first, event), Vec::new());
+    }
+    assert_eq!(engine.cancel(now(3), third), Vec::new());
+    let answer = LookupResult::new(
+        None,
+        rivqen_cache::txn::Epoch(0),
+        rivqen_cache::txn::Epoch(0),
+    );
+    let actions = engine.handle(now(3), waiting, Event::CacheResult(answer));
+    assert!(matches!(actions.first(), Some(Action::SendHttpRequest(_))));
+    // Now it buffers too.
+    let groups = engine.on_memory_pressure(now(4), PressureLevel::Critical);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].0, waiting);
+}
+
+// --- a failed cache read (H-179, DL-266) ---
+
+/// The actions of a first visit of `FX-RQ-C24-PUBLIC-NO-CREDENTIALS` whose
+/// lookup gets `CacheFailed`: the actions of the failed read, and the
+/// actions of the end of the body.
+fn first_visit_after_a_failed_read() -> (Vec<Action>, Vec<Action>) {
+    let fixture = client_fixture("FX-RQ-C24-PUBLIC-NO-CREDENTIALS").unwrap();
+    let inputs = client_inputs(fixture).unwrap();
+    let mut config = EngineConfig::default();
+    config.protocols.rqp_allowlist.clone_from(&inputs.allowlist);
+    config.protocols.build = Some(if inputs.debug_build {
+        Build::Debug
+    } else {
+        Build::Release
+    });
+    config.protocols.allow_http = inputs.allow_http;
+    let mut engine = Engine::new(config).unwrap();
+    let mut open = request(&inputs.url);
+    open.nonce = Some(inputs.nonce.0);
+    let (handle, _) = engine.open(now(0), open);
+    let failed = engine.handle(now(1), handle, Event::CacheFailed);
+    let [Action::SendHttpRequest(spec), Action::ScheduleTimer(_)] = failed.as_slice() else {
+        panic!("{failed:?}");
+    };
+    assert_eq!(
+        spec.fields, inputs.request_fields,
+        "a miss of an empty store"
+    );
+    let id = spec.request;
+    // DL-266: a late lookup answer changes nothing.
+    let late = LookupResult::new(
+        None,
+        rivqen_cache::txn::Epoch(9),
+        rivqen_cache::txn::Epoch(9),
+    );
+    assert_eq!(
+        engine.handle(now(1), handle, Event::CacheResult(late)),
+        Vec::new()
+    );
+    let mut head = ResponseMeta::new(
+        id,
+        inputs.status,
+        inputs.response_fields.clone(),
+        inputs.final_url.clone(),
+    );
+    head.redirected = inputs.redirected;
+    head.fields_visible = inputs.fields_visible;
+    head.credentials = match inputs.credentials {
+        Some(true) => Credentials::Present,
+        Some(false) => Credentials::Absent,
+        None => Credentials::Unknown,
+    };
+    engine.handle(now(2), handle, Event::HttpResponseHead(head));
+    let chunk = BodyChunk::new(id, inputs.body.clone());
+    engine.handle(now(3), handle, Event::HttpBodyChunk(chunk));
+    let end = engine.handle(now(4), handle, Event::HttpCompleted(id));
+    (failed, end)
+}
+
+#[test]
+fn core_session_cache_failed_rqp_goes_to_the_network_at_once() {
+    let (failed, _) = first_visit_after_a_failed_read();
+    let [Action::SendHttpRequest(spec), Action::ScheduleTimer(_)] = failed.as_slice() else {
+        panic!("{failed:?}");
+    };
+    assert!(!spec.fallback);
+}
+
+#[test]
+fn core_session_cache_failed_rqp_shows_the_page_and_writes_nothing() {
+    let (_, end) = first_visit_after_a_failed_read();
+    assert!(
+        end.iter().any(|a| matches!(a, Action::LoadDocument(_))),
+        "{end:?}"
+    );
+    assert!(
+        !end.iter().any(|a| matches!(a, Action::CommitCache(_))),
+        "no write: {end:?}"
+    );
+    assert!(
+        end.iter()
+            .any(|a| matches!(a, Action::Result(r) if r.outcome == Outcome::FirstLoad)),
+        "{end:?}"
+    );
+    assert_eq!(end.last(), Some(&Action::SessionClosed));
+}
+
+#[test]
+fn core_session_cache_failed_old_generation_or_closed_handle_gives_no_action() {
+    let mut engine = rqp_engine();
+    let (handle, _) = engine.open(now(0), request(URL));
+    let (next, _) = engine.reload(now(1), handle, None, true);
+    assert_eq!(
+        engine.handle(now(2), handle, Event::CacheFailed),
+        Vec::new()
+    );
+    let actions = engine.handle(now(2), next, Event::CacheFailed);
+    assert!(
+        matches!(actions.first(), Some(Action::SendHttpRequest(_))),
+        "{actions:?}"
+    );
+    engine.cancel(now(3), next);
+    assert_eq!(engine.handle(now(4), next, Event::CacheFailed), Vec::new());
+    // A navigation with no session.
+    let (none, _) = engine.open(now(5), request("https://other.example.com/catalog"));
+    assert_eq!(engine.handle(now(5), none, Event::CacheFailed), Vec::new());
 }

@@ -22,6 +22,13 @@
 //!   also stops when a later lookup reports other epochs (DL-229 (a)). A
 //!   stopped session keeps its key until its `Destroy` (CL-07) and gives no
 //!   effect.
+//! - [`LegacyEngine::stop`] (DL-238, DL-246): the stop of CL-06 for one
+//!   session, without the revoke.
+//! - The reload of a session is [`Input::Refresh`] (CL-35, H-177): a new
+//!   generation of the same session with the network state of the reload.
+//! - [`LegacyEngine::is_buffering`] (DL-238 L-3): the session buffers a
+//!   body that did not end; the facade stops such a session under memory
+//!   pressure.
 //!
 //! # Bounds
 //!
@@ -199,29 +206,56 @@ impl LegacyEngine {
         out
     }
 
+    /// Stops the open session `session` as CL-06 stops each session of a
+    /// partition (DL-238, DL-246: the public stop of one session), without
+    /// the revoke of the partition.
+    ///
+    /// The effects are [`Effect::Result`] with the codes of the session,
+    /// [`Effect::AnswerNull`] for each waiting intercept,
+    /// [`Effect::StreamEnd`] with `complete: false` for each open stream,
+    /// then [`Effect::Closed`]. The stop writes nothing (FSM-07) and gives
+    /// no document. The session keeps its key until its `Destroy` (CL-07),
+    /// as after [`Self::partition_changed`]. A stopped, destroyed or unknown
+    /// session gives no effect, so a second stop gives an empty list.
+    pub fn stop(&mut self, now: Now, session: SessionId) -> Vec<Effect> {
+        let _ = now; // the stop reads no time
+        let Some(state) = self.sessions.get_mut(&session) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        state.close(&mut out);
+        hold(&mut self.sessions, &mut self.held, session);
+        out
+    }
+
+    /// The open session `session` buffers a body (DL-238 L-3): one of its
+    /// exchanges keeps its body in memory (a document or a data body,
+    /// CL-25, CL-27, CL-31) and that body did not end yet. False for a
+    /// stopped, destroyed or unknown session.
+    #[must_use]
+    pub fn is_buffering(&self, session: SessionId) -> bool {
+        self.sessions.get(&session).is_some_and(Session::buffers)
+    }
+
     /// The account changed (CL-06): every open session of `old` stops at
-    /// once, and the entries of `old` are removed. The effects name their
-    /// session; the revoke of the partition is one [`Effect::Cache`] of the
-    /// first session in the list, or of no session when none is open
-    /// (`None`).
+    /// once as [`Self::stop`] stops it, and the entries of `old` are
+    /// removed. The effects name their session; the revoke of the
+    /// partition is one [`Effect::Cache`] of the first session in the list,
+    /// or of no session when none is open (`None`).
     pub fn partition_changed(
         &mut self,
         now: Now,
         old: PartitionId,
     ) -> Vec<(Option<SessionId>, Effect)> {
-        let _ = now; // the stop reads no time
-        let mut stopped = Vec::new();
-        for (id, session) in &mut self.sessions {
-            if session.partition != old {
-                continue;
-            }
-            let mut effects = Vec::new();
-            session.close(&mut effects);
-            stopped.push((*id, effects));
-        }
-        for (id, _) in &stopped {
-            hold(&mut self.sessions, &mut self.held, *id);
-        }
+        // At most `MAX_SESSIONS` ids.
+        let ids: Vec<SessionId> = self
+            .sessions
+            .iter()
+            .filter(|(_, session)| session.partition == old)
+            .map(|(id, _)| *id)
+            .collect();
+        let stopped: Vec<(SessionId, Vec<Effect>)> =
+            ids.into_iter().map(|id| (id, self.stop(now, id))).collect();
         let first = stopped.first().map(|(id, _)| *id);
         let mut out = vec![(first, Effect::Cache(Box::new(revoke(old))))];
         for (id, effects) in stopped {

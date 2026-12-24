@@ -32,8 +32,6 @@ use crate::rqp_navigation_support::{P, URL, url};
 pub const HEAD_MS: u64 = 1_000;
 /// The total deadline of the tests.
 pub const TOTAL_MS: u64 = 5_000;
-/// The document limit of the tests.
-pub const MAX_DOCUMENT: usize = 1 << 20;
 /// The epochs of the opening lookup.
 pub const REQUEST_EPOCH: Epoch = Epoch(11);
 pub const PUBLIC_EPOCH: Epoch = Epoch(12);
@@ -47,11 +45,11 @@ pub const VERSION: EntryVersion = EntryVersion(7);
 pub fn engine_config(navigation: RqpConfig) -> RqpEngineConfig {
     RqpEngineConfig {
         navigation,
-        max_document_bytes: MAX_DOCUMENT,
         max_sessions: 4,
         deadlines: Deadlines {
             head_ms: HEAD_MS,
             total_ms: TOTAL_MS,
+            progress_ms: TOTAL_MS,
         },
     }
 }
@@ -127,7 +125,6 @@ pub fn entry_of(s: &StoredRqp, fields: &[FieldLine]) -> StoredEntry {
         &basis,
         &snapshot,
         "shop.example.com",
-        &[],
         freshness,
         &values,
         &vary_key(),
@@ -260,7 +257,7 @@ pub fn writes(effects: &[RqpEffect]) -> Vec<&CacheTransaction> {
 /// The document of the one `Show` effect, if any.
 pub fn shown(effects: &[RqpEffect]) -> Option<&[u8]> {
     effects.iter().find_map(|e| match e {
-        RqpEffect::Show { document } => Some(document.as_slice()),
+        RqpEffect::Show { document, .. } => Some(document.as_slice()),
         _ => None,
     })
 }
@@ -270,7 +267,7 @@ pub fn results(effects: &[RqpEffect]) -> Vec<(RqpOutcome, Option<rivqen_model::e
     effects
         .iter()
         .filter_map(|e| match e {
-            RqpEffect::Result { outcome, error } => Some((*outcome, *error)),
+            RqpEffect::Result { outcome, error, .. } => Some((*outcome, *error)),
             _ => None,
         })
         .collect()

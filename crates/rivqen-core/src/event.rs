@@ -260,6 +260,13 @@ pub enum Event {
     WebViewReady,
     /// The storage driver finished a lookup.
     CacheResult(LookupResult),
+    /// The storage driver could not read the lookup (H-179; the read gave
+    /// an error, `LookupOutcome::Failed`). The session does not wait for
+    /// the lookup deadline: RQP sends its request at once as a miss
+    /// (DL-266); a legacy session at its opening does not open, as for a
+    /// disabled key (CL-08), and at a refresh goes on as a miss (DL-267).
+    /// Until the session ends, only removal and disable can pass (H-185).
+    CacheFailed,
     /// Status and headers arrived.
     HttpResponseHead(ResponseMeta),
     /// A body chunk arrived.
@@ -285,7 +292,9 @@ pub enum Event {
     /// sessions come only from
     /// [`crate::config::Engine::on_partition_changed`].
     PartitionChanged,
-    /// The OS asked to reduce memory. No action for one session.
+    /// The OS asked to reduce memory. No action for one session: the
+    /// adapter calls [`crate::config::Engine::on_memory_pressure`], which
+    /// stops the sessions that buffer a body (DL-238 L-3).
     MemoryPressure(PressureLevel),
     /// A deadline of an [`crate::action::Action::ScheduleTimer`] passed
     /// (FSM-05). The time of the call (H-162) decides; the payload is the
@@ -338,6 +347,7 @@ mod tests {
                 Event::MemoryPressure(PressureLevel::Critical),
                 "MemoryPressure(Critical)",
             ),
+            (Event::CacheFailed, "CacheFailed"),
         ];
         for (event, want) in &events {
             assert_eq!(format!("{event:?}"), *want);

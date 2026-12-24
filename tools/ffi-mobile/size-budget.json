@@ -1,0 +1,19 @@
+{
+  "schema": "rivqen-ffi-size-budget/1",
+  "decision": "H-190",
+  "rule": "budget = the measured base + 10 %, in bytes; a build above its budget, or without an entry, fails",
+  "android": {
+    "measure": "stripped librivqen_ffi.so (llvm-objcopy --strip-all) per ABI; the base is the legacy build (features legacy,jni), the largest; tools/ffi-android/build.sh checks every variant",
+    "builds": {
+      "arm64-v8a": {"budget": 4094000, "base": 3721048, "date": "2026-12-18", "source": "sandbox NDK r31 beta"},
+      "x86_64": {"budget": 4341000, "base": 3946144, "date": "2026-12-18", "source": "sandbox NDK r31 beta"}
+    }
+  },
+  "ios": {
+    "measure": "linked_delta per XCFramework slice (feature legacy): the smoke app with the library minus a one-line app, -dead_strip; tools/ffi-ios/run.sh step xcframework",
+    "builds": {
+      "ios-arm64": {"budget": 4541000, "base": 4127920, "date": "2026-12-23", "source": "Mac Xcode 27.3"},
+      "ios-arm64-simulator": {"budget": 4593000, "base": 4175376, "date": "2026-12-23", "source": "Mac Xcode 27.3"}
+    }
+  }
+}

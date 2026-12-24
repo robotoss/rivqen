@@ -18,7 +18,12 @@
 //! A network wait has a deadline from the send of its request
 //! (`LegacyConfig::deadlines`): the head of the current request by
 //! `send + head_ms`, and the body of a buffered response (a page or a data
-//! body that an outcome or a stream still reads) by `send + total_ms`. At
+//! body that an outcome or a stream still reads) by `send + total_ms`. A
+//! body that streams to the web view (an open stream) also has a progress
+//! deadline (DL-254): the head or the last body byte that the buffer took,
+//! plus `progress_ms` (`timeoutFirstByte`); the earlier of the two counts.
+//! A stream that starts after such a gap gets a timer that already passed,
+//! so the next `Tick` ends it. At
 //! the end of each input the session gives [`Effect::ScheduleTimer`] for
 //! the earliest deadline when it is not the one already scheduled; with no
 //! wait it gives no timer. A [`Input::Tick`] at or after the deadline of a
@@ -32,7 +37,7 @@ use core::fmt;
 use std::collections::VecDeque;
 
 use rivqen_cache::key::Partition;
-use rivqen_cache::txn::{CacheTransaction, Epoch, Expect, StoredEntry};
+use rivqen_cache::txn::{CacheTransaction, Epoch, Expect, StoredEntry, TxnOp};
 use rivqen_diff::legacy::Rebuilt;
 use rivqen_model::http::FieldLine;
 use rivqen_model::ids::{CacheKey, PartitionId};
@@ -213,6 +218,9 @@ pub(crate) struct Session {
     // --- generation (CL-35) ---
     pub(super) generation: u64,
     pub(super) refreshed: bool,
+    /// A cache read failed (H-179, DL-267): the session stores no data
+    /// until it ends. [`Session::handle`] keeps removal and disable (H-185).
+    write_off: bool,
     pub(super) kind: Option<Kind>,
 
     // --- web view (CL-20) ---
@@ -323,6 +331,7 @@ impl Session {
             awaited_heads: VecDeque::new(),
             generation: 0,
             refreshed: false,
+            write_off: false,
             kind: None,
             bound: false,
             ready: false,
@@ -377,6 +386,14 @@ impl Session {
         id
     }
 
+    /// An exchange keeps a body in memory that did not end yet
+    /// (`LegacyEngine::is_buffering`).
+    pub(crate) fn buffers(&self) -> bool {
+        self.exchanges
+            .iter()
+            .any(|exchange| exchange.is_buffered() && !exchange.has_ended())
+    }
+
     /// The exchange `id`, if the session keeps it.
     pub(super) fn exchange(&self, id: ExchangeId) -> Option<&Exchange> {
         self.exchanges.iter().find(|exchange| exchange.id == id)
@@ -396,10 +413,38 @@ impl Session {
     }
 
     /// One input. The engine never calls it for a stopped session.
+    ///
+    /// The one point of the write switch (H-179): when a cache read of the
+    /// session failed, keep only `Remove` and `DisableKey` (H-185).
     pub(crate) fn handle(&mut self, env: &Env<'_>, input: Input, out: &mut Vec<Effect>) -> Fate {
+        let start = out.len();
+        let fate = self.route(env, input, out);
+        if self.write_off {
+            let mut tail = out.split_off(start);
+            // Invariant (H-185): only removal and disable pass; any other
+            // operation, also one added later, is cut (fail-closed).
+            tail.retain(|effect| match effect {
+                Effect::Cache(txn) => {
+                    matches!(txn.op, TxnOp::Remove { .. } | TxnOp::DisableKey { .. })
+                }
+                _ => true,
+            });
+            out.append(&mut tail);
+        }
+        fate
+    }
+
+    /// The input to its step (see [`Self::handle`]).
+    fn route(&mut self, env: &Env<'_>, input: Input, out: &mut Vec<Effect>) -> Fate {
         match input {
             Input::Lookup(result) => {
                 let fate = self.on_lookup(env, *result, out);
+                if fate != Fate::Stays {
+                    return fate;
+                }
+            }
+            Input::LookupFailed => {
+                let fate = self.on_lookup_failed(env, out);
                 if fate != Fate::Stays {
                     return fate;
                 }
@@ -410,7 +455,9 @@ impl Session {
                 status,
                 fields,
             } => self.on_head(env, exchange, status, fields, out),
-            Input::BodyChunk { exchange, bytes } => self.on_chunk(exchange, &bytes, out),
+            Input::BodyChunk { exchange, bytes } => {
+                self.on_chunk(env.now.mono, exchange, &bytes, out);
+            }
             Input::BodyEnd { exchange } => self.on_end(env, exchange, out),
             Input::TransportFailed { exchange, error } => {
                 self.on_failed(exchange, error, out);
@@ -448,7 +495,9 @@ impl Session {
 
     /// The deadline of the network wait of `exchange`, if it has one: the
     /// head of the request of the current generation, or the end of a
-    /// buffered body (an outcome or a stream reads it).
+    /// buffered body (an outcome or a stream reads it). A body with an open
+    /// stream also has the progress deadline of DL-254: the last progress
+    /// (`Exchange::progress_at`) plus `progress_ms`; the earlier one counts.
     fn deadline_of(&self, deadlines: Deadlines, exchange: &Exchange) -> Option<Instant> {
         if exchange.has_ended() {
             return None;
@@ -458,7 +507,14 @@ impl Session {
             Some(_) if exchange.is_buffered() => deadlines.total_ms,
             _ => return None,
         };
-        Some(Instant(exchange.sent_at.0.saturating_add(ms)))
+        let end = Instant(exchange.sent_at.0.saturating_add(ms));
+        // Only a body that has its head has a stream (an intercept waits
+        // for the first body byte), so `progress_at` is set from the head.
+        if exchange.streams.is_empty() {
+            return Some(end);
+        }
+        let progress = Instant(exchange.progress_at.0.saturating_add(deadlines.progress_ms));
+        Some(end.min(progress))
     }
 
     /// The timer of the earliest deadline, when it is not the one already
@@ -513,10 +569,7 @@ impl Session {
         };
         if opening {
             if result.disabled {
-                // CL-08: the session does not open; nothing else.
-                self.stopped = true;
-                out.push(Effect::Closed);
-                return Fate::Gone;
+                return self.not_opened(out); // CL-08
             }
             self.partition_epoch = result.partition_epoch;
             self.site_epoch = result.site_epoch;
@@ -526,15 +579,52 @@ impl Session {
             self.close(out);
             return Fate::Stopped;
         }
+        self.after_lookup(env, result.entry, out);
+        Fate::Stays
+    }
+
+    /// The failed read of the lookup (H-179, DL-267). At the opening the
+    /// session does not open, as for a disabled key (CL-08). At a refresh
+    /// (CL-35) it is a miss: the generation goes on with no entry, the
+    /// epochs of the opening stay, and the session stores no data until it
+    /// ends. Out of the lookup step it changes nothing.
+    fn on_lookup_failed(&mut self, env: &Env<'_>, out: &mut Vec<Effect>) -> Fate {
+        let Step::Lookup { opening } = self.step else {
+            return Fate::Stays;
+        };
+        if opening {
+            return self.not_opened(out);
+        }
+        self.write_off = true;
+        self.after_lookup(env, None, out);
+        Fate::Stays
+    }
+
+    /// The step after the lookup of a generation with the entry `entry`:
+    /// the cookie read (CL-11 item 1), or without a network the cached page
+    /// or a normal load (CL-10).
+    fn after_lookup(&mut self, env: &Env<'_>, entry: Option<StoredEntry>, out: &mut Vec<Effect>) {
         if self.network_valid {
             self.step = Step::Cookie {
-                stored: result.entry.map(Box::new),
+                stored: entry.map(Box::new),
             };
             out.push(Effect::ReadCookie);
         } else {
-            self.without_network(env, result.entry.as_ref(), out);
+            self.without_network(env, entry.as_ref(), out);
         }
-        Fate::Stays
+    }
+
+    /// The session does not open (CL-08 a disabled key, DL-267 a failed
+    /// opening read): each waiting intercept gets `AnswerNull` in arrival
+    /// order (DL-268), then `Closed`. No result, no write; the key is free
+    /// at once.
+    fn not_opened(&mut self, out: &mut Vec<Effect>) -> Fate {
+        for intercept in core::mem::take(&mut self.waiting) {
+            out.push(Effect::AnswerNull(intercept));
+        }
+        self.stopped = true;
+        out.push(Effect::Closed);
+        Fate::Gone
     }
 
     /// CL-10: no request and no cookie call; the cached page or a normal
@@ -708,14 +798,16 @@ impl Session {
             fields,
             time: env.now.wall,
         });
+        exchange.progress_at = env.now.mono;
         if let Some(kind) = kind {
             self.kind = Some(kind);
             self.on_kind(env, id, kind, out);
         }
     }
 
-    /// A body chunk.
-    fn on_chunk(&mut self, id: ExchangeId, bytes: &[u8], out: &mut Vec<Effect>) {
+    /// A body chunk at the monotonic time `now`. A chunk that the buffer
+    /// takes with at least one byte is progress (DL-254).
+    fn on_chunk(&mut self, now: Instant, id: ExchangeId, bytes: &[u8], out: &mut Vec<Effect>) {
         let fresh = self.is_fresh(id);
         let Some(exchange) = self.exchange_mut(id) else {
             return;
@@ -726,6 +818,9 @@ impl Session {
         match exchange.push(bytes) {
             super::exchange::Push::Ignored => {}
             super::exchange::Push::Stored => {
+                if !bytes.is_empty() {
+                    exchange.progress_at = now;
+                }
                 exchange.forward(out);
                 if self.doc_reads(id) && !self.waiting.is_empty() {
                     self.resolve_waiting(out);

@@ -1,6 +1,6 @@
 # ADR-009: Streaming ABI and buffer ownership
 
-- Status: **Proposed — decided in WP-09** (H-127)
+- Status: **Accepted** (human, 2026-12-01, H-171, with [ADR-019](/engineering/architecture/adr/ADR-019-ffi-abi))
 - Date: 2026-11-08
 - Owner: WP-09; WP-04 adds the data
 - Reviewers: architecture lead, security reviewer, Android SDK owner (WP-10), iOS SDK owner (WP-11)
@@ -35,7 +35,9 @@ The source of the 2048-byte size on WebView 145: NOT FOUND.
 
 ### Evidence: a stream that ends with an error (Android)
 
-<Badge type="tip" text="FACT" /> A main-frame stream that throws after 3000 of 8192 bytes gives `net::ERR_FAILED` and the WebView error page, not the delivered bytes. The session must load the URL again (CL-33). The WebView read the same 3000 bytes (count and SHA-256) before the error (CAP-A-08, [API 37 runs](https://github.com/robotoss/rivqen/tree/main/evidence/spikes/wp-04/android/CAP-A-08/37), [API 29 runs](https://github.com/robotoss/rivqen/tree/main/evidence/spikes/wp-04/android/CAP-A-08/29)). A cut after the document commits (a partial page): NOT FOUND at the date of this ADR (the catalog says "not tested").
+<Badge type="tip" text="FACT" /> A main-frame stream that throws after 3000 of 8192 bytes gives `net::ERR_FAILED` and the WebView error page, not the delivered bytes. The session must load the URL again (CL-33). The WebView read the same 3000 bytes (count and SHA-256) before the error (CAP-A-08, [API 37 runs](https://github.com/robotoss/rivqen/tree/main/evidence/spikes/wp-04/android/CAP-A-08/37), [API 29 runs](https://github.com/robotoss/rivqen/tree/main/evidence/spikes/wp-04/android/CAP-A-08/29)).
+
+<Badge type="tip" text="FACT" /> A cut after the document commits leaves a **partial page**, not an error page (CAP-A-08 partial-page set, [WP-04 S3](/engineering/plan/sprints/WP-04-S3) T-02; [Android SDK](/engineering/platforms/android) §5, row "Partial response"; [API 37 runs](https://github.com/robotoss/rivqen/tree/main/evidence/spikes/wp-04/android/CAP-A-08/37/partial), [API 29 runs](https://github.com/robotoss/rivqen/tree/main/evidence/spikes/wp-04/android/CAP-A-08/29/partial)). The host held the connection after the delivered bytes, then closed it. The page committed, and the delivered part ran: on API 37 the chunk script probed `chunk` 0, and on both APIs the beacon of chunk 0 reached the host before the cut. When the stream then failed, the WebView called `onPageStarted`, `onReceivedError` (`net::ERR_FAILED`) and `onPageFinished`, but kept the partial page (`readyState` `loading`, the delivered text, no error page). On WebView 91 the page had only the first full 64 KiB read block (the last 4464 of 70,000 bytes never reached it). So the session must detect the error itself and load the URL again (CL-33). The byte count at which the WebView commits: NOT FOUND (with the local host, a cut after 100,000 of 200,000 bytes still came before the commit in one exploration run on API 37, not stored).
 
 ### Evidence: iOS
 
@@ -58,9 +60,9 @@ Ranges over the Mac host, the iOS simulator and the ART emulator (indicative, H-
 
 | Item | State |
 |---|---|
-| Bytes from Kotlin or Swift into the core | NOT FOUND |
+| Bytes from Kotlin or Swift into the core | Measured on the Mac host (WP-09 S1 T-04, indicative): one copy per byte on every write path; see [ADR-002](/engineering/architecture/adr/ADR-002-ffi-technology) "Not measured". Emulator and simulator: the quiet run of WP-09 S3 (H-165) |
 | An ownership transfer (the core allocates, the adapter frees) | NOT FOUND |
-| A cut after the commit (partial page) | NOT FOUND at the date of this ADR |
+| A cut after the commit (partial page) | Measured (CAP-A-08 partial set, WP-04 S3): the partial page stays; see "Evidence: a stream that ends with an error" |
 | Devices | NOT FOUND (H-129) |
 
 ## Options
@@ -97,8 +99,8 @@ The core calls the adapter with each chunk.
 2. **Pull.** On Android, the bridge `InputStream.read(b, off, len)` asks the core (or the network buffer) for at most `len` bytes and writes them into `b`. This is one copy from the source into the array that the WebView passed. On iOS, the own-scheme adapter pulls a chunk and gives it to `didReceive(_:)`.
 3. **No bytes yet.** The core never blocks. When it has no bytes and no end, it says so (for example a `PENDING` code), and the adapter waits for the next network event. WP-09 names the code.
 4. **Chunk size.** The WebView sets the block (2048 bytes on WebView 145, 64 KiB on WebView 91), not the core. The default chunk stays 16 KiB, within 8 to 64 KiB and at most `maxChunkBytes`. `available()` of the bridge stream reports the bytes that it can give without a wait.
-5. **Errors.** A network error or a validation error is an error code, never `END`. The Android adapter then throws an `IOException`; the WebView shows its error page, and the session loads the URL again (CL-33, INV-05). A body that ends early never looks like a complete page.
-6. **Bounds.** Pending bytes in the core are at most `prefixBufferBytes + maxChunkBytes` ([Streaming](/engineering/core/streaming) §5). When the buffer is full, the core stops asking the network (backpressure).
+5. **Errors.** A network error or a validation error is an error code, never `END`. The Android adapter then throws an `IOException`. Before the document commits, the WebView shows its error page. After the commit, it calls `onReceivedError` but keeps the partial page: no error page, and the scripts of the delivered part already ran (CAP-A-08 partial set). In both cases the session itself loads the URL again (CL-33, INV-05); it does not wait for an error page. A body that ends early never looks like a complete page to the core.
+6. **Bounds.** Pending bytes in the core are at most `prefixBufferBytes + maxChunkBytes` ([Streaming](/engineering/core/streaming) §5). When the buffer is full, the core stops asking the network (backpressure). A streamed RQP document as in option (b) of [ADR-018](/engineering/architecture/adr/ADR-018-streamed-delivery) (rule b7) would amend this rule: the session keeps the whole body for its checks and does not stop the network read.
 7. **One reader.** A stream has one reader at a time; the order of the bytes is the order of the calls. WP-09 decides whether the sequence number of [Streaming](/engineering/core/streaming) §3 stays in the ABI.
 
 Why: option 1 is the only measured shape with one copy, and it has no lifetime across the boundary (FFI-03). The WebView block rule means that a smaller chunk or a flush gives no earlier render, so the core does not need a flush operation.
@@ -107,7 +109,9 @@ Cost of the recommendation: the core keeps a bounded buffer for unread bytes; th
 
 ## Decision
 
-Not decided. **Decided in WP-09** (H-127), after [ADR-002](/engineering/architecture/adr/ADR-002-ffi-technology). With ADR-002 option 1 (UniFFI only), this ADR changes to option 4.
+<Badge type="info" text="DESIGN" /> **Accepted (H-171, human, 2026-12-01): option 1, pull into a buffer of the caller.** The "no bytes yet" code is `PENDING` (2). A failure is `FAILED` (−2) with the catalog number (1 to 20, the order of `ErrorCode::ALL`) in the out value, never `END`. The ABI has no sequence number: one reader per stream, bytes in the order of the calls. The write call is `rq_stream_write` on Android and iOS. The exports, the status values and the pointer contracts are in [FFI boundary](/engineering/core/ffi) §8 and `crates/rivqen-ffi/include/rivqen_stream.h`. Only legacy streams before the end of its checks; the RQP full document stays buffered ([ADR-018](/engineering/architecture/adr/ADR-018-streamed-delivery), H-170).
+
+<Badge type="info" text="DESIGN" /> [ADR-019](/engineering/architecture/adr/ADR-019-ffi-abi) proposes the decision (Q-A of WP-09): option 1, with `PENDING` (2) as the "no bytes yet" code, `FAILED` (−2) with the catalog number in the out value, no sequence number in the ABI, and `rq_stream_write` on both platforms.
 
 ## Consequences
 
@@ -131,5 +135,5 @@ Not decided. **Decided in WP-09** (H-127), after [ADR-002](/engineering/architec
 ## Related
 
 - [Streaming](/engineering/core/streaming), [FFI boundary](/engineering/core/ffi), [Resource limits](/engineering/core/resource-limits)
-- [ADR-002](/engineering/architecture/adr/ADR-002-ffi-technology), [ADR-003](/engineering/architecture/adr/ADR-003-ios-navigation), [ADR-014](/engineering/architecture/adr/ADR-014-android-http-stack), [ADR register](/engineering/architecture/adr/)
+- [ADR-002](/engineering/architecture/adr/ADR-002-ffi-technology), [ADR-003](/engineering/architecture/adr/ADR-003-ios-navigation), [ADR-014](/engineering/architecture/adr/ADR-014-android-http-stack), [ADR-018](/engineering/architecture/adr/ADR-018-streamed-delivery), [ADR register](/engineering/architecture/adr/)
 - [Android SDK](/engineering/platforms/android) §5

@@ -65,19 +65,10 @@ fn commit(
     basis: &WriteBasis,
     snapshot: &NewSnapshot,
     host: &str,
-    page_fields: &[FieldLine],
     freshness: Freshness<'_>,
 ) -> CacheTransaction {
-    record::commit(
-        basis,
-        snapshot,
-        host,
-        page_fields,
-        freshness,
-        &NO_VALUES,
-        &vary_key(),
-    )
-    .expect("a target that the navigation may write")
+    record::commit(basis, snapshot, host, freshness, &NO_VALUES, &vary_key())
+        .expect("a target that the navigation may write")
 }
 
 fn me() -> PartitionId {
@@ -137,8 +128,22 @@ fn public_policy() -> Policy {
     }
 }
 
+/// The page fields that a commit of [`response_fields`] stores (H-169).
 fn page_fields() -> Vec<FieldLine> {
-    vec![FieldLine::new("content-type", "text/html; charset=utf-8")]
+    vec![FieldLine::new(
+        "content-security-policy",
+        "default-src 'self'",
+    )]
+}
+
+/// The response fields of the full document of the tests: the page fields
+/// and the fields that the filter of H-169 drops.
+fn response_fields() -> Vec<FieldLine> {
+    vec![
+        FieldLine::new("Content-Type", "text/html; charset=utf-8"),
+        FieldLine::new("Content-Security-Policy", "default-src 'self'"),
+        FieldLine::new("Set-Cookie", "a=1"),
+    ]
 }
 
 /// A recovered empty store.
@@ -179,9 +184,8 @@ fn stored(snapshot: &NewSnapshot) -> StoredEntry {
             &basis,
             snapshot,
             HOST,
-            &page_fields(),
             Freshness::Response {
-                fields: &[],
+                fields: &response_fields(),
                 request_time: NOW,
                 response_time: NOW.plus(1),
             },
@@ -235,7 +239,6 @@ fn rqp_record_read_round_trip_of_a_patched_snapshot() {
             &basis,
             &first,
             HOST,
-            &page_fields(),
             Freshness::Response {
                 fields: &[FieldLine::new("cache-control", "max-age=60")],
                 request_time: NOW,
@@ -260,7 +263,6 @@ fn rqp_record_read_round_trip_of_a_patched_snapshot() {
             &basis,
             &patched,
             HOST,
-            &page_fields(),
             Freshness::Patched {
                 base: &base,
                 fields: &[],
@@ -510,7 +512,6 @@ fn rqp_record_read_finds_nothing_after_a_commit_that_fails_closed() {
             &basis,
             &snapshot_with(PAGE, mine(), None),
             HOST,
-            &[],
             Freshness::Response {
                 fields: &[],
                 request_time: NOW,
@@ -525,7 +526,6 @@ fn rqp_record_read_finds_nothing_after_a_commit_that_fails_closed() {
         &basis,
         &other,
         HOST,
-        &[],
         Freshness::Response {
             fields: &[],
             request_time: NOW,

@@ -39,6 +39,6 @@ Option 1: the Rust core is pure logic (sans-I/O); the adapters own all I/O. Opti
 | No I/O in the core crates | No `std::net`, `std::fs`, `std::thread` or system clock in the `src/` of the four core crates; time comes in through the `Clock` trait (`rivqen-model::time`). The test kit reads fixture files in tests only |
 | All tests on the host with fakes | `cargo test --workspace` runs on the Mac host and in the CI job `core` with `FakeClock` and `FakeTransport` (`rivqen-testkit`), no sleep, no thread; 330 tests at the S2 close |
 | Events in, actions out | `rivqen-core` gives `EngineConfig`, `Engine::new`, `Event`, `Action` and `Outcome` (skeleton, no session logic, DL-143: the state of WP-05; WP-08 added the session calls `Engine::open`, `handle`, `cancel`, `on_partition_changed` and `on_memory_pressure`) |
-| No `unsafe` | `#![forbid(unsafe_code)]` in every crate; `tools/rust-core/check-unsafe.sh` in CI; `rivqen-ffi` (WP-09) is the only planned exception |
+| No `unsafe` | `#![forbid(unsafe_code)]` in every crate; `tools/rust-core/check-unsafe.sh` in CI; `rivqen-ffi` (WP-09) is the only exception: it denies `unsafe` at the crate root and allows it only in its `abi` modules, and the script checks that (DL-242) |
 
 Not yet verified: the full event loop on a device (WP-08 to WP-11).

@@ -1,0 +1,10 @@
+{
+  "schema": "rivqen-ffi-android-sizes/1",
+  "source": "docs/engineering/core/ffi.md section 11, measured 2026-12-18 in the sandbox (Rust 1.99.1, Swift clang 21 with the sysroot of NDK r31 beta1, API 26)",
+  "builds": [
+    {"abi": "arm64-v8a", "variant": "legacy", "stripped": 3721048, "gzip_stripped": 1772072},
+    {"abi": "arm64-v8a", "variant": "default", "stripped": 3509592, "gzip_stripped": 1671487},
+    {"abi": "x86_64", "variant": "legacy", "stripped": 3946144, "gzip_stripped": 1879029},
+    {"abi": "x86_64", "variant": "default", "stripped": 3686432, "gzip_stripped": 1767868}
+  ]
+}

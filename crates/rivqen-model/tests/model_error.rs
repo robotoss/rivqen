@@ -249,11 +249,30 @@ fn ticks(cell: &str) -> Vec<&str> {
     cell.split('`').skip(1).step_by(2).collect()
 }
 
-/// One row of section 2: its codes, its category and the explicit hint.
+/// The column heads of the table of section 2, in this order. The FFI
+/// number is the last column (WP-09 S2, ADR-019 Q-A/2).
+const COLUMNS: [&str; 4] = ["Code", "Category", "Adapter behavior", "FFI number"];
+
+/// The cell text that a code with no FFI number has.
+const NO_NUMBER: &str = "\u{2014}";
+
+/// The cells of a table line, trimmed: the text between the outer `|`.
+fn cells(line: &str) -> Vec<&str> {
+    let inner = line.trim();
+    let inner = inner.strip_prefix('|').unwrap_or(inner);
+    let inner = inner.strip_suffix('|').unwrap_or(inner);
+    inner.split('|').map(str::trim).collect()
+}
+
+/// One row of section 2, read by column position: its codes, its category,
+/// the explicit hint of the behavior cell and the FFI number cell.
 struct PageRow {
+    line: String,
+    width: usize,
     codes: Vec<String>,
     category: String,
     hint: Option<String>,
+    numbers: Vec<String>,
 }
 
 fn page_rows(page: &str) -> Vec<PageRow> {
@@ -261,24 +280,50 @@ fn page_rows(page: &str) -> Vec<PageRow> {
         .into_iter()
         .filter(|l| l.starts_with("| `"))
         .map(|line| {
-            let mut cells = line.trim_start_matches('|').splitn(3, '|');
-            let codes = cells.next().unwrap();
-            let category = cells
-                .next()
-                .unwrap_or_else(|| panic!("no category: {line}"));
-            let behavior = cells
-                .next()
-                .unwrap_or_else(|| panic!("no behavior: {line}"));
-            let hint = behavior
+            let cells = cells(line);
+            let cell = |i: usize| cells.get(i).copied().unwrap_or("");
+            let hint = cell(2)
                 .split("Hint: `")
                 .nth(1)
                 .and_then(|t| t.split('`').next())
                 .map(str::to_owned);
             PageRow {
-                codes: ticks(codes).into_iter().map(str::to_owned).collect(),
-                category: category.trim().trim_matches('`').to_owned(),
+                line: line.to_owned(),
+                width: cells.len(),
+                codes: ticks(cell(0)).into_iter().map(str::to_owned).collect(),
+                category: cell(1).trim_matches('`').to_owned(),
                 hint,
+                numbers: cell(3).split('/').map(|n| n.trim().to_owned()).collect(),
             }
+        })
+        .collect()
+}
+
+/// The column heads of the table of section 2: the first table line.
+fn page_columns(page: &str) -> Vec<String> {
+    section(page, "## 2. Error codes")
+        .into_iter()
+        .find(|l| l.starts_with('|'))
+        .map(|l| cells(l).into_iter().map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
+fn header_text() -> String {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../rivqen-ffi/include/rivqen_stream.h");
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// The FFI number of each code in the C header:
+/// `#define RQ_STREAM_ERROR_<code> (<number>)`.
+fn header_numbers(header: &str) -> Vec<(String, String)> {
+    header
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("#define RQ_STREAM_ERROR_"))
+        .filter_map(|rest| {
+            let (code, value) = rest.split_once(' ')?;
+            let value = value.trim().trim_start_matches('(').trim_end_matches(')');
+            Some((code.to_owned(), value.to_owned()))
         })
         .collect()
 }
@@ -334,17 +379,56 @@ fn page_hints(page: &str, all: &[ErrorCode]) -> (Vec<(String, String)>, Option<S
 }
 
 /// The differences between the page and the codes; each names the code.
-fn catalog_problems(page: &str, all: &[ErrorCode]) -> Vec<String> {
+fn catalog_problems(page: &str, header: &str, all: &[ErrorCode]) -> Vec<String> {
     let mut problems = Vec::new();
+    let columns = page_columns(page);
+    if columns != COLUMNS {
+        problems.push(format!(
+            "column heads: {columns:?} on the page, {COLUMNS:?} expected"
+        ));
+    }
     let rows = page_rows(page);
+    let numbers = header_numbers(header);
     let (hints, count_problem) = page_hints(page, all);
     problems.extend(count_problem);
     let mut seen: Vec<&str> = Vec::new();
     for row in &rows {
-        for code in &row.codes {
+        if row.width != COLUMNS.len() {
+            problems.push(format!(
+                "{} cells, the table has {}: {}",
+                row.width,
+                COLUMNS.len(),
+                row.line
+            ));
+            continue;
+        }
+        if row.numbers.len() != row.codes.len() {
+            problems.push(format!(
+                "{} FFI numbers for {} codes: {}",
+                row.numbers.len(),
+                row.codes.len(),
+                row.line
+            ));
+            continue;
+        }
+        for (code, number) in row.codes.iter().zip(&row.numbers) {
             seen.push(code);
             if NOT_IN_ENUM.contains(&code.as_str()) {
+                if number != NO_NUMBER {
+                    problems.push(format!(
+                        "{code}: FFI number {number} on the page, a reserved code has none"
+                    ));
+                }
                 continue;
+            }
+            match numbers.iter().find(|(c, _)| c == code) {
+                Some((_, header)) if header == number => {}
+                Some((_, header)) => problems.push(format!(
+                    "{code}: FFI number {number} on the page, {header} in the header"
+                )),
+                None => problems.push(format!(
+                    "{code}: FFI number {number} on the page, no RQ_STREAM_ERROR_ line in the header"
+                )),
             }
             let Some(found) = all.iter().find(|c| c.as_str() == code) else {
                 problems.push(format!("{code}: on the page, not in ErrorCode::ALL"));
@@ -390,7 +474,7 @@ fn catalog_problems(page: &str, all: &[ErrorCode]) -> Vec<String> {
 
 #[test]
 fn model_error_catalog_matches_errors_md() {
-    let problems = catalog_problems(&page_text(), &ErrorCode::ALL);
+    let problems = catalog_problems(&page_text(), &header_text(), &ErrorCode::ALL);
     assert!(problems.is_empty(), "{problems:#?}");
 }
 
@@ -402,7 +486,7 @@ fn model_error_catalog_check_names_a_code_missing_from_the_page() {
         .filter(|l| !l.starts_with("| `TLS_ERROR`"))
         .collect::<Vec<_>>()
         .join("\n");
-    let problems = catalog_problems(&edited, &ErrorCode::ALL);
+    let problems = catalog_problems(&edited, &header_text(), &ErrorCode::ALL);
     assert!(
         problems.iter().any(|p| p.starts_with("TLS_ERROR:")),
         "{problems:?}"
@@ -416,7 +500,7 @@ fn model_error_catalog_check_names_a_code_missing_from_the_enum() {
         .copied()
         .filter(|c| *c != ErrorCode::TimeoutTotal)
         .collect();
-    let problems = catalog_problems(&page_text(), &all);
+    let problems = catalog_problems(&page_text(), &header_text(), &all);
     assert!(
         problems.iter().any(|p| p.starts_with("TIMEOUT_TOTAL:")),
         "{problems:?}"
@@ -429,7 +513,7 @@ fn model_error_catalog_check_names_a_changed_category() {
         "| `TIMEOUT_FIRST_BYTE` / `TIMEOUT_TOTAL` | Timeout |",
         "| `TIMEOUT_FIRST_BYTE` / `TIMEOUT_TOTAL` | Network |",
     );
-    let problems = catalog_problems(&edited, &ErrorCode::ALL);
+    let problems = catalog_problems(&edited, &header_text(), &ErrorCode::ALL);
     assert!(
         problems
             .iter()
@@ -441,11 +525,135 @@ fn model_error_catalog_check_names_a_changed_category() {
 #[test]
 fn model_error_catalog_check_names_a_changed_hint() {
     let edited = page_text().replace("| `RetryLater` |", "| `Stop` |");
-    let problems = catalog_problems(&edited, &ErrorCode::ALL);
+    let problems = catalog_problems(&edited, &header_text(), &ErrorCode::ALL);
     assert!(
         problems
             .iter()
             .any(|p| p.starts_with("TRANSPORT_DISCONNECTED: hint")),
         "{problems:?}"
+    );
+}
+
+/// Replaces the last cell of the row of section 2 that starts with `start`.
+fn with_last_cell(page: &str, start: &str, cell: &str) -> String {
+    page.lines()
+        .map(|l| {
+            if l.starts_with(start) {
+                let keep = l
+                    .trim_end()
+                    .trim_end_matches('|')
+                    .rsplit_once('|')
+                    .unwrap()
+                    .0;
+                format!("{keep}| {cell} |")
+            } else {
+                l.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn model_error_catalog_check_names_a_changed_ffi_number() {
+    let edited = with_last_cell(&page_text(), "| `TLS_ERROR`", "10");
+    let problems = catalog_problems(&edited, &header_text(), &ErrorCode::ALL);
+    assert!(
+        problems
+            .iter()
+            .any(|p| p == "TLS_ERROR: FFI number 10 on the page, 9 in the header"),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn model_error_catalog_check_names_a_number_of_a_reserved_code() {
+    let edited = with_last_cell(&page_text(), "| `TEMPLATE_MISMATCH`", "21");
+    let problems = catalog_problems(&edited, &header_text(), &ErrorCode::ALL);
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.starts_with("TEMPLATE_MISMATCH: FFI number 21")),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn model_error_catalog_check_names_a_code_missing_from_the_header() {
+    let header: String = header_text()
+        .lines()
+        .filter(|l| !l.contains("RQ_STREAM_ERROR_STORAGE_UNAVAILABLE"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let problems = catalog_problems(&page_text(), &header, &ErrorCode::ALL);
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.starts_with("STORAGE_UNAVAILABLE: FFI number 20")
+                && p.ends_with("no RQ_STREAM_ERROR_ line in the header")),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn model_error_catalog_check_names_a_wrong_number_count() {
+    let edited = with_last_cell(&page_text(), "| `PATCH_TOO_LARGE`", "14");
+    let problems = catalog_problems(&edited, &header_text(), &ErrorCode::ALL);
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.starts_with("1 FFI numbers for 2 codes:")),
+        "{problems:?}"
+    );
+}
+
+/// The columns are read by position: a moved column is a problem, not a
+/// silent read of another cell.
+#[test]
+fn model_error_catalog_check_names_a_moved_column() {
+    let edited = page_text().replace(
+        "| Code | Category | Adapter behavior | FFI number |",
+        "| Code | FFI number | Category | Adapter behavior |",
+    );
+    let problems = catalog_problems(&edited, &header_text(), &ErrorCode::ALL);
+    assert!(
+        problems.iter().any(|p| p.starts_with("column heads:")),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn model_error_catalog_check_names_a_row_without_the_ffi_cell() {
+    let edited: String = page_text()
+        .lines()
+        .map(|l| {
+            if l.starts_with("| `CACHE_CORRUPTED`") {
+                l.trim_end()
+                    .trim_end_matches('|')
+                    .rsplit_once('|')
+                    .unwrap()
+                    .0
+                    .to_owned()
+            } else {
+                l.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let problems = catalog_problems(&edited, &header_text(), &ErrorCode::ALL);
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.starts_with("3 cells, the table has 4: | `CACHE_CORRUPTED`")),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn model_error_catalog_header_numbers_reads_the_defines() {
+    let header = "#define RQ_STREAM_OK (0)\n#define RQ_STREAM_ERROR_TLS_ERROR (9)\n";
+    assert_eq!(
+        header_numbers(header),
+        vec![("TLS_ERROR".to_owned(), "9".to_owned())]
     );
 }

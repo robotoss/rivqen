@@ -22,30 +22,46 @@ Rivqen errors are typed. Each error has a category, a stable code, and a **fallb
 
 ## 2. Error codes
 
-| Code | Category | Adapter behavior |
-|---|---|---|
-| `PROTOCOL_UNSUPPORTED` | UnsupportedCapability | Try the allowed downgrade, else normal HTTPS |
-| `MANIFEST_INVALID` | Protocol | The RQP page manifest failed a client check ([manifest and patch §1.8](/engineering/protocol/manifest-patch#_1-8-client-checks-of-the-manifest)): no or two manifest elements, size, JSON, schema, URL, or the markup analysis of the original document. Show the document as a normal page; store no snapshot. Hint: `NormalLoad` |
-| `PATCH_INVALID` | Protocol | An RQP delta is malformed or unsolicited: JSON rules, schema (also an unknown operation), operation rules, a final URL with another cache key (H-58), or a delta for a request that did not offer one ([negotiation §6.3](/engineering/protocol/negotiation#_6-3-response)). Reject the patch; one fallback load of the full document. Hint: `NormalLoad` |
-| `PATCH_BASE_MISMATCH` | Protocol | Not produced by `rqp/1` since H-104; reserved, not reused. A delta for another base gives `INTEGRITY_ERROR`: the base revision is an input of the envelope member `binding`, and the client puts the page revision of its own snapshot there (H-107; [manifest and patch §2.4](/engineering/protocol/manifest-patch#_2-4-client-verification-and-apply), step 7) |
-| `TEMPLATE_MISMATCH` | Protocol | Not produced by `rqp/1` since H-104; reserved, not reused. A delta for another template gives `INTEGRITY_ERROR` (step 7) |
-| `INTEGRITY_ERROR` | Protocol | Reject; full reload. For an RQP delta: the envelope member `binding` is not the binding that the client computes from the final URL, its snapshot revision, the nonce that its request sent and the next page revision R′ (H-107, H-108; also a delta for another template, another or an earlier base, another URL, another request (another nonce), content that the server did not hash, a changed `policy` or `limits`, and an input of the binding that the client cannot compute), or the patched document does not have R′ ([manifest and patch §2.4](/engineering/protocol/manifest-patch#_2-4-client-verification-and-apply), steps 7 and 8). Log the code, never the `binding` value (it hashes the URL with the query) |
-| `PATCH_CONTENT_REJECTED` | SecurityViolation | The patched content failed the content rules ([manifest and patch §4](/engineering/protocol/manifest-patch#_4-content-rules)). Show nothing of the patch; one fallback load of the full document from the network; count the metric (rule 3). Hint: `NormalLoad` |
-| `RQP_MARKUP_LIMIT` | Protocol | The RQP markup analysis of a document stopped at a limit: the input size, the block count, the block size or the depth counter D ([markup](/engineering/protocol/markup) M-01, M-26; [resource limits](/engineering/core/resource-limits) `maxOpenElements`). Normal HTML without RQP |
-| `CACHE_CORRUPTED` | CacheCorruption | Delete the entry; fetch over HTTPS |
-| `AUTH_PARTITION_CHANGED` | AuthChanged | Stop the session; clear access to the old snapshot |
-| `TLS_ERROR` | SecurityViolation | **Do not bypass.** Return the error to the UI. Do not show sensitive stale HTML unless policy allows it. |
-| `ORIGIN_NOT_ALLOWED` | SecurityViolation | Do not load through Rivqen; normal load if allowed by the app |
-| `WEBVIEW_CAPABILITY_MISSING` | UnsupportedCapability | Disable that optimization, not the whole navigation |
-| `TRANSPORT_DISCONNECTED` | Network | HTTP revalidation with backoff; resync |
-| `MEMORY_BUDGET_EXCEEDED` | ResourceLimit | Free L1 cache, stop prefetch, fallback |
-| `STORAGE_UNAVAILABLE` | PlatformConstraint | The storage driver could not read or write: the disk is full, an I/O error, or the key of the partition is not available (H-148). A failed write stores nothing; a failed read counts as no entry. Load the page normally. Not for a damaged entry: that is `CACHE_CORRUPTED`. Hint: `NormalLoad` |
-| `PATCH_TOO_LARGE` / `DOCUMENT_TOO_LARGE` | ResourceLimit | Fallback. `DOCUMENT_TOO_LARGE` also when the response head is over `maxHeaderBytes` (DL-153): the core reads no field of that response |
-| `TIMEOUT_FIRST_BYTE` / `TIMEOUT_TOTAL` | Timeout | Fallback |
-| `INTERNAL_ERROR` | Internal | A broken invariant or a caught panic. Fallback; report with location and build id. |
-| `CONFIG_INVALID` | Internal | `Engine::new` got a configuration outside the [safe ranges](/engineering/core/resource-limits#_1-1-safe-ranges) (H-141, DL-158): a bug of the host app. No engine; load pages normally. The cause names the limit and the rule, never the value. Hint: `NormalLoad` |
-| `LEGACY_MODE_USED` | Notice | Not an error: the deprecated legacy module served this session. One warning per origin per app start. |
-| `SERVER_PASSTHROUGH` | Server | Server SDK error: the original response is sent unchanged, without its `Rq-*` fields (DL-030). |
+| Code | Category | Adapter behavior | FFI number |
+|---|---|---|---|
+| `PROTOCOL_UNSUPPORTED` | UnsupportedCapability | Try the allowed downgrade, else normal HTTPS | 1 |
+| `MANIFEST_INVALID` | Protocol | The RQP page manifest failed a client check ([manifest and patch §1.8](/engineering/protocol/manifest-patch#_1-8-client-checks-of-the-manifest)): no or two manifest elements, size, JSON, schema, URL, or the markup analysis of the original document. Show the document as a normal page; store no snapshot. Hint: `NormalLoad` | 2 |
+| `PATCH_INVALID` | Protocol | An RQP delta is malformed or unsolicited: JSON rules, schema (also an unknown operation), operation rules, a final URL with another cache key (H-58), or a delta for a request that did not offer one ([negotiation §6.3](/engineering/protocol/negotiation#_6-3-response)). Reject the patch; one fallback load of the full document. Hint: `NormalLoad` | 3 |
+| `PATCH_BASE_MISMATCH` | Protocol | Not produced by `rqp/1` since H-104; reserved, not reused. A delta for another base gives `INTEGRITY_ERROR`: the base revision is an input of the envelope member `binding`, and the client puts the page revision of its own snapshot there (H-107; [manifest and patch §2.4](/engineering/protocol/manifest-patch#_2-4-client-verification-and-apply), step 7) | — |
+| `TEMPLATE_MISMATCH` | Protocol | Not produced by `rqp/1` since H-104; reserved, not reused. A delta for another template gives `INTEGRITY_ERROR` (step 7) | — |
+| `INTEGRITY_ERROR` | Protocol | Reject; full reload. For an RQP delta: the envelope member `binding` is not the binding that the client computes from the final URL, its snapshot revision, the nonce that its request sent and the next page revision R′ (H-107, H-108; also a delta for another template, another or an earlier base, another URL, another request (another nonce), content that the server did not hash, a changed `policy` or `limits`, and an input of the binding that the client cannot compute), or the patched document does not have R′ ([manifest and patch §2.4](/engineering/protocol/manifest-patch#_2-4-client-verification-and-apply), steps 7 and 8). Log the code, never the `binding` value (it hashes the URL with the query) | 4 |
+| `PATCH_CONTENT_REJECTED` | SecurityViolation | The patched content failed the content rules ([manifest and patch §4](/engineering/protocol/manifest-patch#_4-content-rules)). Show nothing of the patch; one fallback load of the full document from the network; count the metric (rule 3). Hint: `NormalLoad` | 5 |
+| `RQP_MARKUP_LIMIT` | Protocol | The RQP markup analysis of a document stopped at a limit: the input size, the block count, the block size or the depth counter D ([markup](/engineering/protocol/markup) M-01, M-26; [resource limits](/engineering/core/resource-limits) `maxOpenElements`). Normal HTML without RQP | 6 |
+| `CACHE_CORRUPTED` | CacheCorruption | Delete the entry; fetch over HTTPS | 7 |
+| `AUTH_PARTITION_CHANGED` | AuthChanged | Stop the session; clear access to the old snapshot | 8 |
+| `TLS_ERROR` | SecurityViolation | **Do not bypass.** Return the error to the UI. Do not show sensitive stale HTML unless policy allows it. | 9 |
+| `ORIGIN_NOT_ALLOWED` | SecurityViolation | Do not load through Rivqen; normal load if allowed by the app | 10 |
+| `WEBVIEW_CAPABILITY_MISSING` | UnsupportedCapability | Disable that optimization, not the whole navigation | 11 |
+| `TRANSPORT_DISCONNECTED` | Network | HTTP revalidation with backoff; resync | 12 |
+| `MEMORY_BUDGET_EXCEEDED` | ResourceLimit | Free L1 cache, stop prefetch, fallback | 13 |
+| `STORAGE_UNAVAILABLE` | PlatformConstraint | The storage driver could not read or write: the disk is full, an I/O error, or the key of the partition is not available (H-148). A failed write stores nothing; a failed read counts as no entry. Load the page normally. Not for a damaged entry: that is `CACHE_CORRUPTED`. Hint: `NormalLoad` | 20 |
+| `PATCH_TOO_LARGE` / `DOCUMENT_TOO_LARGE` | ResourceLimit | Fallback. `DOCUMENT_TOO_LARGE` also when the response head is over `maxHeaderBytes` (DL-153): the core reads no field of that response | 14 / 15 |
+| `TIMEOUT_FIRST_BYTE` / `TIMEOUT_TOTAL` | Timeout | Fallback | 16 / 17 |
+| `INTERNAL_ERROR` | Internal | A broken invariant or a caught panic. Fallback; report with location and build id. | 18 |
+| `CONFIG_INVALID` | Internal | `Engine::new` got a configuration outside the [safe ranges](/engineering/core/resource-limits#_1-1-safe-ranges) (H-141, DL-158): a bug of the host app. No engine; load pages normally. The cause names the limit and the rule, never the value. Hint: `NormalLoad` | 19 |
+| `LEGACY_MODE_USED` | Notice | Not an error: the deprecated legacy module served this session. One warning per origin per app start. | — |
+| `SERVER_PASSTHROUGH` | Server | Server SDK error: the original response is sent unchanged, without its `Rq-*` fields (DL-030). | — |
+
+### 2.1 FFI numbers
+
+<Badge type="tip" text="FACT" /> The column **FFI number** gives the number of the code at the FFI boundary. The source is `rivqen_ffi::abi::status::error_number` (`crates/rivqen-ffi/src/abi/status.rs`). The C header has each number as `RQ_STREAM_ERROR_<code>` (`crates/rivqen-ffi/include/rivqen_stream.h`). The byte channel gives the number in the out value of `FAILED` ([FFI boundary](/engineering/core/ffi) §8.3).
+
+<Badge type="tip" text="FACT" /> The UniFFI errors have the same number in their field `number` ([ADR-019](/engineering/architecture/adr/ADR-019-ffi-abi) §3 Q-A/2 and §5, H-171): the variants of `FfiEngineError` (`crates/rivqen-ffi/src/control/types.rs`) and `FfiStoreError::Failed` (`crates/rivqen-ffi/src/store/object.rs`), built in WP-09 S2 ([FFI boundary](/engineering/core/ffi) §9, §10).
+
+Rules:
+
+1. The numbers are 1 to 20, in the order of `ErrorCode::ALL` when they were set.
+2. A number never changes its code. A number is never used again.
+3. A new code gets the next free number (21, then 22). Add the number to `error_number`, to the header and to this table in the same change.
+4. A code that the table of `error_number` does not know reads as 18 (`INTERNAL_ERROR`): a failure, never an end. The test `ffi_stream_error_numbers_cover_the_catalog` fails first.
+5. A reserved code or a notice code has no number (`—`): no boundary sends it.
+
+The test `model_error_catalog_matches_errors_md` (`crates/rivqen-model/tests/model_error.rs`) reads the four columns of this table by position. It compares the FFI number of each code with the `RQ_STREAM_ERROR_<code>` line of the header, and it requires `—` for a code that is not in `ErrorCode`.
 
 ## 3. Rules
 

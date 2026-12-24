@@ -1666,6 +1666,228 @@ fn legacy_engine_stop_full_set_of_held_keys_fails_closed() {
     assert!(matches!(effects.as_slice(), [Effect::Lookup { .. }]));
 }
 
+// --- the stop of one session (`LegacyEngine::stop`, DL-238, DL-246) ---
+
+/// The stop of one session with `run`; the timers are left out as in
+/// [`Run::step`] (a stop gives none).
+fn stop_one(run: &mut Run, id: SessionId) -> Vec<Effect> {
+    let now = run.now();
+    let effects = run.engine.stop(now, id);
+    check_writes(PARTITION, &effects);
+    assert_eq!(writes(&effects), 0, "a stop never writes (FSM-07)");
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, Effect::ScheduleTimer(_) | Effect::LoadData { .. })),
+        "{effects:?}"
+    );
+    effects
+}
+
+/// The result effect with no result codes (CL-22: `-1 / -1`).
+const NO_RESULT: Effect = Effect::Result {
+    src: rivqen_proto_legacy::message::ResultCode::NoResult,
+    final_code: rivqen_proto_legacy::message::ResultCode::NoResult,
+};
+
+/// After its stop the session gives no effect, its key stays taken until
+/// its `Destroy` (CL-07), and the `Destroy` frees it.
+fn assert_stopped_holds_its_key(run: &mut Run, id: SessionId) {
+    for input in [
+        lookup(None, false),
+        Input::Cookie(None),
+        Input::BindClient,
+        Input::ClientReady,
+        Input::Intercept(InterceptId(8)),
+        Input::GetDiff,
+        Input::Tick,
+        Input::Refresh {
+            network_valid: true,
+        },
+    ] {
+        assert_eq!(run.step(id, input), Vec::new());
+    }
+    assert_eq!(stop_one(run, id), Vec::new(), "a second stop");
+    let (_, effects) = run.open(context(URL, PARTITION, true));
+    assert_eq!(effects, vec![Effect::Closed], "CL-07: the key is taken");
+    assert_eq!(run.step(id, Input::Destroy), Vec::new());
+    let (_, effects) = run.open(context(URL, PARTITION, true));
+    assert!(matches!(effects.as_slice(), [Effect::Lookup { .. }]));
+}
+
+#[test]
+fn legacy_engine_stop_one_while_the_lookup_waits() {
+    let mut run = Run::new(Presentation::Quick);
+    let (id, _) = run.open(context(URL, PARTITION, true));
+    assert_eq!(stop_one(&mut run, id), vec![NO_RESULT, Effect::Closed]);
+    assert_stopped_holds_its_key(&mut run, id);
+}
+
+#[test]
+fn legacy_engine_stop_one_while_the_cookie_read_waits() {
+    let mut run = Run::new(Presentation::Quick);
+    let (id, _) = run.open(context(URL, PARTITION, true));
+    assert_eq!(run.step(id, lookup(None, false)), vec![Effect::ReadCookie]);
+    assert_eq!(stop_one(&mut run, id), vec![NO_RESULT, Effect::Closed]);
+    assert_stopped_holds_its_key(&mut run, id);
+}
+
+#[test]
+fn legacy_engine_stop_one_while_the_head_waits() {
+    let text = page();
+    let mut run = Run::new(Presentation::Quick);
+    let (id, exchange, _) = run.start(None);
+    assert_eq!(stop_one(&mut run, id), vec![NO_RESULT, Effect::Closed]);
+    // A late response gives no effect: no cookies, no write (CL-11 item 4).
+    assert_eq!(
+        run.respond(id, exchange, 200, legacy_head(&text), text.as_bytes()),
+        Vec::new()
+    );
+    assert_stopped_holds_its_key(&mut run, id);
+}
+
+#[test]
+fn legacy_engine_stop_one_answers_the_waiting_intercept_with_null() {
+    let mut run = Run::new(Presentation::Standard);
+    let (id, _, _) = run.start(None);
+    let _ = run.client(id);
+    assert_eq!(run.step(id, Input::Intercept(InterceptId(1))), Vec::new());
+    assert_eq!(
+        stop_one(&mut run, id),
+        vec![
+            NO_RESULT,
+            Effect::AnswerNull(InterceptId(1)),
+            Effect::Closed
+        ]
+    );
+    assert_stopped_holds_its_key(&mut run, id);
+}
+
+#[test]
+fn legacy_engine_stop_one_ends_an_open_stream_incomplete() {
+    let text = page();
+    let mut run = Run::new(Presentation::Standard);
+    let (id, exchange, _) = run.start(None);
+    let _ = run.client(id);
+    let _ = run.step(id, Input::Intercept(InterceptId(1)));
+    let _ = run.head(id, exchange, legacy_head(&text));
+    let streamed = run.chunk(id, exchange, b"<html>");
+    assert_eq!(
+        answer(&streamed, InterceptId(1)),
+        Some(Answer::Open(b"<html>".to_vec()))
+    );
+    assert_eq!(
+        stop_one(&mut run, id),
+        vec![
+            NO_RESULT,
+            Effect::StreamEnd {
+                intercept: InterceptId(1),
+                complete: false
+            },
+            Effect::Closed
+        ]
+    );
+    assert_eq!(run.chunk(id, exchange, b"<body>"), Vec::new());
+    assert_eq!(run.step(id, Input::BodyEnd { exchange }), Vec::new());
+    assert_stopped_holds_its_key(&mut run, id);
+}
+
+#[test]
+fn legacy_engine_stop_one_keeps_the_result_codes_of_the_session() {
+    // CL-22: the stop gives the codes that the session has: a Quick first
+    // load whose page ended is `1000 / 304` before `client_ready`.
+    let text = page();
+    let mut run = Run::new(Presentation::Quick);
+    let (id, exchange, _) = run.start(None);
+    let _ = run.step(id, Input::BindClient);
+    let effects = run.respond(id, exchange, 200, legacy_head(&text), text.as_bytes());
+    assert_eq!(results(&effects), vec![(1000, 304)]);
+    assert_eq!(writes(&effects), 1, "the first load commits");
+    let effects = stop_one(&mut run, id);
+    assert_eq!(results(&effects), vec![(1000, 304)]);
+    assert_eq!(effects.last(), Some(&Effect::Closed));
+    assert_eq!(effects.len(), 2, "{effects:?}");
+    // The page is not given after the stop.
+    assert_eq!(run.step(id, Input::ClientReady), Vec::new());
+}
+
+#[test]
+fn legacy_engine_stop_one_is_the_stop_of_a_partition_change() {
+    // The same session state: `partition_changed` gives, after its revoke,
+    // what `stop` gives for the session.
+    let text = page();
+    let build = || {
+        let mut run = Run::new(Presentation::Standard);
+        let (id, exchange, _) = run.start(None);
+        let _ = run.client(id);
+        let _ = run.step(id, Input::Intercept(InterceptId(1)));
+        let _ = run.head(id, exchange, legacy_head(&text));
+        let _ = run.chunk(id, exchange, b"<html>");
+        let _ = run.step(id, Input::Intercept(InterceptId(2)));
+        (run, id)
+    };
+    let (mut by_call, id) = build();
+    let want = stop_one(&mut by_call, id);
+    let (mut by_partition, same) = build();
+    let now = by_partition.now();
+    let effects = by_partition.engine.partition_changed(now, PARTITION);
+    let got: Vec<Effect> = effects[1..]
+        .iter()
+        .map(|(session, effect)| {
+            assert_eq!(*session, Some(same));
+            effect.clone()
+        })
+        .collect();
+    assert_eq!(got, want);
+    assert!(matches!(&effects[0], (Some(first), Effect::Cache(_)) if *first == same));
+}
+
+#[test]
+fn legacy_engine_stop_one_unknown_destroyed_or_refused_gives_no_effect() {
+    let mut run = Run::new(Presentation::Quick);
+    assert_eq!(stop_one(&mut run, SessionId(77)), Vec::new());
+    let (id, _) = run.open(context(URL, PARTITION, true));
+    // A second open of the key is refused (CL-07): its id names no session.
+    let (refused, effects) = run.open(context(URL, PARTITION, true));
+    assert_eq!(effects, vec![Effect::Closed]);
+    assert_eq!(stop_one(&mut run, refused), Vec::new());
+    // A destroyed session.
+    assert_eq!(
+        run.step(id, Input::Destroy),
+        vec![NO_RESULT, Effect::Closed]
+    );
+    assert_eq!(stop_one(&mut run, id), Vec::new());
+    // A session that a disabled key closed at its lookup (CL-08).
+    let (disabled, _) = run.open(context(URL, PARTITION, true));
+    assert_eq!(run.step(disabled, lookup(None, true)), vec![Effect::Closed]);
+    assert_eq!(stop_one(&mut run, disabled), Vec::new());
+    // A session that `partition_changed` stopped.
+    let (stopped, _) = run.open(context(URL, PARTITION, true));
+    let now = run.now();
+    let _ = run.engine.partition_changed(now, PARTITION);
+    assert_eq!(stop_one(&mut run, stopped), Vec::new());
+}
+
+#[test]
+fn legacy_engine_stop_one_stops_only_its_session_and_frees_its_place() {
+    // DL-229 (h): a stopped session does not count in the bound of open
+    // sessions; the other sessions go on.
+    let mut config = config(Presentation::Quick);
+    config.max_sessions = 2;
+    let mut run = Run::with_config(config);
+    let (first, _) = run.open(context(URL, PARTITION, true));
+    let (second, _) = run.open(context("https://shop.example.com/b", PARTITION, true));
+    let (_, effects) = run.open(context("https://shop.example.com/c", PARTITION, true));
+    assert_eq!(effects, vec![Effect::Closed], "two open sessions");
+    assert_eq!(stop_one(&mut run, first), vec![NO_RESULT, Effect::Closed]);
+    assert_eq!(
+        run.step(second, lookup(None, false)),
+        vec![Effect::ReadCookie]
+    );
+    let (_, effects) = run.open(context("https://shop.example.com/c", PARTITION, true));
+    assert!(matches!(effects.as_slice(), [Effect::Lookup { .. }]));
+}
+
 #[test]
 fn legacy_engine_stop_partition_changed_without_a_session() {
     let mut engine = LegacyEngine::new(config(Presentation::Quick));
@@ -2207,4 +2429,213 @@ fn legacy_engine_debug_texts_of_a_session_and_a_held_key_are_exact() {
         "{text}"
     );
     assert!(!text.contains("shop.example"), "{text}");
+}
+
+// --- reload and memory pressure (CL-35, H-177, DL-238 L-3) ---
+
+#[test]
+fn legacy_engine_reload_is_buffering_while_a_document_body_is_open() {
+    let mut run = Run::new(Presentation::Quick);
+    let (id, exchange, _) = run.start(None);
+    assert!(!run.engine.is_buffering(id), "no head yet");
+    let text = page();
+    run.head(id, exchange, legacy_head(&text));
+    assert!(run.engine.is_buffering(id), "a first load buffers its body");
+    run.chunk(id, exchange, &text.as_bytes()[..10]);
+    assert!(run.engine.is_buffering(id), "the body is still open");
+    run.step(id, Input::BodyEnd { exchange });
+    assert!(!run.engine.is_buffering(id), "the body ended");
+}
+
+#[test]
+fn legacy_engine_reload_refresh_buffers_the_body_of_the_new_generation() {
+    // The reload of the facade is the refresh of CL-35: the new generation
+    // sends its own request, and its body is buffered again.
+    let mut run = Run::new(Presentation::Quick);
+    let (id, exchange, _) = run.start(None);
+    let text = page();
+    run.respond(id, exchange, 200, legacy_head(&text), text.as_bytes());
+    assert!(!run.engine.is_buffering(id));
+    let next = run.refresh(id);
+    assert_ne!(next, exchange);
+    assert!(
+        !run.engine.is_buffering(id),
+        "no head of the new request yet"
+    );
+    run.head(id, next, legacy_head(&text));
+    assert!(run.engine.is_buffering(id));
+}
+
+#[test]
+fn legacy_engine_reload_stopped_or_unknown_session_is_not_buffering() {
+    let mut run = Run::new(Presentation::Quick);
+    let (id, exchange, _) = run.start(None);
+    run.head(id, exchange, legacy_head(&page()));
+    assert!(run.engine.is_buffering(id));
+    let now = run.now();
+    let effects = run.engine.stop(now, id);
+    assert_eq!(effects.last(), Some(&Effect::Closed));
+    assert!(
+        !run.engine.is_buffering(id),
+        "a stopped session holds no body"
+    );
+    assert!(
+        !run.engine.is_buffering(SessionId(99)),
+        "an unknown session"
+    );
+}
+
+// --- a failed cache read (H-179, DL-267, DL-268) ---
+
+#[test]
+fn legacy_engine_lookup_failed_opening_closes_like_a_disabled_key() {
+    for presentation in [Presentation::Quick, Presentation::Standard] {
+        let mut failed = Run::new(presentation);
+        let (id, _) = failed.open(context(URL, PARTITION, true));
+        assert_eq!(
+            failed.step(id, Input::Intercept(InterceptId(4))),
+            Vec::new()
+        );
+        let effects = failed.step(id, Input::LookupFailed);
+        assert_eq!(
+            effects,
+            vec![Effect::AnswerNull(InterceptId(4)), Effect::Closed],
+            "{presentation:?}"
+        );
+        // The same effects as a disabled key (CL-08).
+        let mut disabled = Run::new(presentation);
+        let (other, _) = disabled.open(context(URL, PARTITION, true));
+        disabled.step(other, Input::Intercept(InterceptId(4)));
+        assert_eq!(disabled.step(other, lookup(None, true)), effects);
+        // The session is gone and its key is free.
+        assert_eq!(failed.step(id, Input::ClientReady), Vec::new());
+        let (_, effects) = failed.open(context(URL, PARTITION, true));
+        assert!(matches!(effects.as_slice(), [Effect::Lookup { .. }]));
+    }
+    // With no waiting intercept: only `Closed`.
+    let mut run = Run::new(Presentation::Quick);
+    let (id, _) = run.open(context(URL, PARTITION, true));
+    assert_eq!(run.step(id, Input::LookupFailed), vec![Effect::Closed]);
+}
+
+#[test]
+fn legacy_engine_open_disabled_key_answers_waiting_intercepts_then_closes() {
+    // DL-268: the waiting intercept gets `null` before `Closed`; a later
+    // intercept was already answered at its arrival (CL-20 item 5).
+    let mut run = Run::new(Presentation::Standard);
+    let (id, _) = run.open(context(URL, PARTITION, true));
+    assert_eq!(run.step(id, Input::Intercept(InterceptId(1))), Vec::new());
+    assert_eq!(
+        run.step(id, Input::Intercept(InterceptId(2))),
+        vec![Effect::AnswerNull(InterceptId(2))]
+    );
+    assert_eq!(
+        run.step(id, lookup(Some(stored()), true)),
+        vec![Effect::AnswerNull(InterceptId(1)), Effect::Closed]
+    );
+    assert_eq!(run.step(id, Input::Intercept(InterceptId(3))), Vec::new());
+}
+
+fn failed_refresh() -> (Run, SessionId, ExchangeId) {
+    // DL-267: a failed read at a refresh (CL-35) is a miss.
+    let mut run = Run::new(Presentation::Quick);
+    let (id, exchange, _) = run.start(None);
+    let text = page();
+    let first = run.respond(id, exchange, 200, legacy_head(&text), text.as_bytes());
+    assert!(writes(&first) > 0, "the first load writes: {first:?}");
+    let effects = run.step(
+        id,
+        Input::Refresh {
+            network_valid: true,
+        },
+    );
+    assert!(matches!(effects.as_slice(), [Effect::Lookup { .. }]));
+    assert_eq!(run.step(id, Input::LookupFailed), vec![Effect::ReadCookie]);
+    let effects = run.step(id, Input::Cookie(None));
+    let [Effect::Send(spec)] = effects.as_slice() else {
+        panic!("{effects:?}");
+    };
+    assert_eq!(
+        spec.fields,
+        vec![line("accept-diff", "true")],
+        "a miss: no validators"
+    );
+    (run, id, spec.exchange)
+}
+
+#[test]
+fn legacy_engine_lookup_failed_refresh_disables_key_on_http() {
+    let (mut run, id, exchange) = failed_refresh();
+    let text = page();
+    let mut fields = legacy_head(&text);
+    fields[4] = line("cache-offline", "http");
+    let effects = run.respond(id, exchange, 200, fields, text.as_bytes());
+    assert_eq!(writes(&effects), 1, "{effects:?}");
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::Cache(txn) if matches!(txn.op, TxnOp::DisableKey { .. })))
+    );
+}
+
+#[test]
+fn legacy_engine_lookup_failed_refresh_still_removes_later_damage() {
+    let (mut run, id, exchange) = failed_refresh();
+    let text = page();
+    run.respond(id, exchange, 200, legacy_head(&text), text.as_bytes());
+    run.client(id);
+    run.step(
+        id,
+        Input::Refresh {
+            network_valid: true,
+        },
+    );
+    let mut effects = run.step(id, lookup(Some(stored()), false));
+    effects.extend(run.step(id, Input::Cookie(None)));
+    assert_eq!(writes(&effects), 1, "{effects:?}");
+    assert!(effects.iter().any(|e| matches!(e, Effect::Cache(txn) if matches!(txn.op, TxnOp::Remove { .. }) && txn.pre.entry == rivqen_cache::txn::Expect::Version(EntryVersion(3)))));
+}
+
+#[test]
+fn legacy_engine_lookup_failed_refresh_blocks_data_writes() {
+    let (mut run, id, exchange) = failed_refresh();
+    let text = page();
+    let mut effects = run.respond(id, exchange, 200, legacy_head(&text), text.as_bytes());
+    effects.extend(run.client(id));
+    assert_eq!(writes(&effects), 0, "{effects:?}");
+    assert_eq!(results(&effects).len(), 1, "{effects:?}");
+    // Another refresh: data writes stay off until the session ends.
+    let next = run.refresh(id);
+    let effects = run.respond(id, next, 200, legacy_head(&text), text.as_bytes());
+    assert_eq!(writes(&effects), 0, "{effects:?}");
+}
+
+#[test]
+fn legacy_engine_lookup_failed_refresh_without_a_network_loads_normally() {
+    let mut run = Run::new(Presentation::Quick);
+    let (id, _) = run.open(context(URL, PARTITION, false));
+    assert_eq!(
+        run.step(id, lookup(Some(committed_entry()), false)),
+        Vec::new()
+    );
+    run.step(
+        id,
+        Input::Refresh {
+            network_valid: false,
+        },
+    );
+    // No entry: no cached page; the client gets a normal load (CL-10).
+    assert_eq!(run.step(id, Input::LookupFailed), Vec::new());
+    assert_eq!(run.client(id), vec![Effect::LoadUrl]);
+}
+
+#[test]
+fn legacy_engine_lookup_failed_out_of_the_lookup_gives_nothing() {
+    let mut run = Run::new(Presentation::Quick);
+    let (id, exchange, _) = run.start(None);
+    assert_eq!(run.step(id, Input::LookupFailed), Vec::new());
+    let text = page();
+    let effects = run.respond(id, exchange, 200, legacy_head(&text), text.as_bytes());
+    assert!(writes(&effects) > 0, "the write stays on: {effects:?}");
+    assert_eq!(format!("{:?}", Input::LookupFailed), "LookupFailed");
 }

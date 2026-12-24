@@ -73,6 +73,10 @@ pub(crate) struct Exchange {
     /// When the request was sent (monotonic): the start of its deadlines
     /// (FSM-05).
     pub(crate) sent_at: Instant,
+    /// When the body last made progress (monotonic): the arrival of the
+    /// head, then of each chunk that added a byte to the buffer. The start
+    /// of the progress deadline of a streamed body (DL-254).
+    pub(crate) progress_at: Instant,
     /// The response head, after it arrived.
     pub(crate) head: Option<Head>,
     /// The buffered body bytes.
@@ -94,6 +98,7 @@ impl Exchange {
             id,
             generation,
             sent_at,
+            progress_at: sent_at,
             head: None,
             body: Vec::new(),
             valid: 0,

@@ -28,7 +28,7 @@
 //! | Step | Arguments | Call |
 //! |---|---|---|
 //! | 0 | target (RQP, RQP, legacy, none, URL of the input), flags (other partition, nonce, no network) | `open` |
-//! | 1 | handle, shift (none, request epoch, site epoch, `public` epoch, disabled) | the lookup answer from the store |
+//! | 1 | handle, shift (none, request epoch, site epoch, `public` epoch, disabled; bit 7: the read failed) | the lookup answer from the store, or `CacheFailed` (H-179) |
 //! | 2 | handle, cookie bit | `Cookie` |
 //! | 3 | handle, request, response, flags (credentials, redirect, fields not seen) | `HttpResponseHead` |
 //! | 4 | handle, request, response, start (u16), length (u16) | `HttpBodyChunk` of a part of the body |
@@ -37,11 +37,12 @@
 //! | 7 | handle, request, kind | `HttpFailed` |
 //! | 8 | handle, seconds | `Tick` after the time moves |
 //! | 9 | handle, which | a web view event or `Intercept` |
-//! | 10, 15 | handle, how | `cancel`, `NavigationCancelled`, `PartitionChanged` |
+//! | 10 | handle, how | `cancel`, `NavigationCancelled`, `PartitionChanged` |
 //! | 11 | other partition bit | `on_partition_changed` |
-//! | 12 | — | `on_memory_pressure` |
+//! | 12 | — | `on_memory_pressure` (`Moderate`, then `Critical`) |
 //! | 13 | status (u16), field count, fields, body (u16 length) | a raw response for later steps |
 //! | 14 | flags (legacy, other partition, nonce, cancel at the end), response, pieces, ready | a whole navigation |
+//! | 15 | handle, flags (nonce, no network) | `reload` (FSM-01, H-177) |
 //!
 //! The responses: the RQP full document of `page-a`, the delta to
 //! `page-b`, a `304` with the etag of `page-a`, a `public` document, a
@@ -70,6 +71,23 @@
 //!   gives no error. A partition change gives first the one revoke of the
 //!   partition under the handle id 0 (a maintenance write), then only
 //!   sessions of that partition, in handle order, each closed.
+//! - `reload` keeps the id and gives a later generation, never an old one;
+//!   a closed handle gives itself back with no action, and so does the
+//!   handle before a reload (its events and `cancel` give no action). An
+//!   RQP reload is a new navigation (two requests and one page again); a
+//!   legacy reload allows one more request.
+//! - `on_memory_pressure`: `Moderate` gives no group; `Critical` gives one
+//!   group per stopped session, in handle order, each of an open session
+//!   that it closes, each with a result that names
+//!   `MEMORY_BUDGET_EXCEEDED`, and no cache write.
+//! - `CacheFailed` (H-179, DL-266 to DL-268): an RQP session that waits
+//!   for its lookup goes on as a miss (`SendHttpRequest` with no fallback,
+//!   then `ScheduleTimer`), else gives no action. A legacy opening closes:
+//!   only `LoadNormally` or `Intercept(Null)`, then `SessionClosed`; at
+//!   most one normal load, never with a `null` answer. A legacy refresh
+//!   gives no request, no write and no close at once. After it the
+//!   session can only remove or disable (H-185, RQP until a reload). The handle
+//!   before a reload gives no action for it.
 //! - No `Debug` text of an action holds the host or the path.
 //! - After the steps, a drain answers the lookups and cookie reads, gives
 //!   a `Tick` after every deadline and `WebViewReady`: then every RQP
@@ -92,6 +110,7 @@ use rivqen_core::event::{
     ResponseMeta, Snapshot,
 };
 use rivqen_core::session::{Now, OpenRequest, Presentation, SessionHandle};
+use rivqen_model::error::ErrorCode;
 use rivqen_model::http::FieldLine;
 use rivqen_model::ids::{PartitionId, RequestId};
 use rivqen_model::safe::Secret;
@@ -281,6 +300,10 @@ struct Track {
     lookups: VecDeque<LookupSpec>,
     cookie: bool,
     opening: Option<Epoch>,
+    /// The reloads of a legacy session (one request each).
+    reloads: usize,
+    /// A cache read of the session failed (H-179): only removal or disable can pass.
+    write_off: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -338,13 +361,24 @@ fn check(track: &mut Track, actions: &[Action], cause: Cause) {
                         assert_eq!(spec.fallback, track.sends.len() == 2);
                     }
                     Proto::Legacy => {
-                        assert!(track.sends.len() <= 1, "a second legacy request");
+                        assert!(
+                            track.sends.len() <= 1 + track.reloads,
+                            "a second legacy request in a generation"
+                        );
                         assert!(!spec.fallback);
                     }
                     Proto::None => panic!("a request with no session"),
                 }
             }
             Action::CommitCache(txn) => {
+                assert!(
+                    !track.write_off
+                        || matches!(
+                            txn.transaction().op,
+                            TxnOp::Remove { .. } | TxnOp::DisableKey { .. }
+                        ),
+                    "a data write after CacheFailed"
+                );
                 let opening = track.opening.expect("a write after the lookup answer");
                 assert_eq!(
                     txn.transaction().pre.writer,
@@ -462,6 +496,8 @@ impl Run {
             lookups: VecDeque::new(),
             cookie: false,
             opening: None,
+            reloads: 0,
+            write_off: false,
         });
         if proto == Proto::None {
             assert!(
@@ -476,7 +512,12 @@ impl Run {
 
     fn answer(&mut self, index: usize, shift: u8) {
         let wall = self.now().wall;
-        let mut answer = match self.tracks[index].lookups.pop_front() {
+        let due = self.tracks[index].lookups.pop_front();
+        if shift & 0x80 != 0 {
+            self.failed(index, due.is_some());
+            return;
+        }
+        let mut answer = match due {
             Some(spec) => {
                 let key = spec.request;
                 let entry = self
@@ -521,6 +562,53 @@ impl Run {
             track.opening = Some(answer.request_epoch);
         }
         self.event(index, Event::CacheResult(answer));
+    }
+
+    /// `CacheFailed` for the track `index`; `due`: a lookup of the track
+    /// had no answer yet.
+    fn failed(&mut self, index: usize, due: bool) {
+        let track = &self.tracks[index];
+        let (open, proto, handle) = (!track.closed, track.proto, track.handle);
+        let actions = self.engine.handle(self.now(), handle, Event::CacheFailed);
+        if open && proto == Proto::Rqp && !actions.is_empty() {
+            assert!(
+                matches!(
+                    actions.as_slice(),
+                    [Action::SendHttpRequest(spec), Action::ScheduleTimer(_)] if !spec.fallback
+                ),
+                "an RQP failed lookup goes on as a miss"
+            );
+            // RQP has no lookup epochs. A removal uses the zero epoch.
+            self.tracks[index].opening = Some(Epoch(0));
+            self.tracks[index].write_off = true;
+        }
+        if open && proto == Proto::Legacy {
+            if let Some((Action::SessionClosed, body)) = actions.split_last() {
+                let loads = body
+                    .iter()
+                    .filter(|a| matches!(a, Action::LoadNormally(_)))
+                    .count();
+                let nulls = body
+                    .iter()
+                    .filter(|a| matches!(a, Action::Intercept(InterceptAnswer::Null(_))))
+                    .count();
+                assert_eq!(loads + nulls, body.len(), "a failed opening only answers");
+                assert!(loads <= 1, "one normal load");
+                assert!(loads == 0 || nulls == 0, "a normal load and null answers");
+            } else {
+                assert!(
+                    !actions.iter().any(|a| matches!(
+                        a,
+                        Action::SendHttpRequest(_) | Action::CommitCache(_) | Action::SessionClosed
+                    )),
+                    "a failed refresh read gives no request, write or close"
+                );
+                if due {
+                    self.tracks[index].write_off = true;
+                }
+            }
+        }
+        self.record(index, &actions, Cause::Other);
     }
 
     fn request(&self, index: usize, req: u8) -> RequestId {
@@ -613,6 +701,79 @@ impl Run {
         }
     }
 
+    fn reload(&mut self, index: usize, nonce: bool, network: bool) {
+        let old = self.tracks[index].handle;
+        let nonce = nonce.then(|| fixtures().nonce);
+        let (handle, actions) = self.engine.reload(self.now(), old, nonce, network);
+        if self.tracks[index].closed {
+            assert_eq!(handle, old, "a closed handle gives itself back");
+            assert!(actions.is_empty(), "a closed handle: no action");
+            return;
+        }
+        assert_eq!(handle.id(), old.id(), "reload keeps the id");
+        assert!(
+            handle.generation() > old.generation(),
+            "reload never gives back an old generation"
+        );
+        let track = &mut self.tracks[index];
+        track.handle = handle;
+        match track.proto {
+            Proto::Rqp => {
+                track.sends.clear();
+                track.lookups.clear();
+                track.delivered = false;
+                track.opening = None;
+                track.write_off = false;
+            }
+            Proto::Legacy => track.reloads += 1,
+            Proto::None => panic!("an open track has a protocol"),
+        }
+        self.record(index, &actions, Cause::Other);
+        let now = self.now();
+        assert!(
+            self.engine
+                .handle(now, old, Event::Tick(Instant(u64::MAX)))
+                .is_empty()
+        );
+        assert!(self.engine.handle(now, old, Event::CacheFailed).is_empty());
+        assert_eq!(self.engine.reload(now, old, None, true), (old, Vec::new()));
+        assert!(self.engine.cancel(now, old).is_empty());
+    }
+
+    fn pressure(&mut self) {
+        let moderate = self
+            .engine
+            .on_memory_pressure(self.now(), PressureLevel::Moderate);
+        assert!(moderate.is_empty(), "Moderate stops nothing");
+        let groups = self
+            .engine
+            .on_memory_pressure(self.now(), PressureLevel::Critical);
+        let mut previous = 0;
+        for (handle, actions) in groups {
+            assert!(handle.id() > previous, "groups in handle order");
+            previous = handle.id();
+            let index = self
+                .tracks
+                .iter()
+                .position(|t| t.handle == handle)
+                .expect("a known handle");
+            assert!(!self.tracks[index].closed, "a group of a closed session");
+            assert!(
+                !actions.iter().any(|a| matches!(a, Action::CommitCache(_))),
+                "a write at memory pressure"
+            );
+            assert!(
+                actions.iter().any(|a| matches!(
+                    a,
+                    Action::Result(r) if r.error == Some(ErrorCode::MemoryBudgetExceeded)
+                )),
+                "the result names MEMORY_BUDGET_EXCEEDED"
+            );
+            self.record(index, &actions, Cause::Other);
+            assert!(self.tracks[index].closed, "the session stops");
+        }
+    }
+
     fn step(&mut self, input: &mut Reader<'_>) {
         self.mono = self.mono.saturating_add(1);
         let code = input.byte() % 16;
@@ -632,11 +793,7 @@ impl Run {
                 let other = input.byte() & 1 != 0;
                 self.partition_changed(if other { Q } else { P });
             }
-            12 => {
-                for level in [PressureLevel::Moderate, PressureLevel::Critical] {
-                    assert!(self.engine.on_memory_pressure(self.now(), level).is_empty());
-                }
-            }
+            12 => self.pressure(),
             13 => {
                 let status = input.u16();
                 let count = usize::from(input.byte()) % (MAX_FIELDS + 1);
@@ -757,6 +914,10 @@ impl Run {
                             _ => Event::Intercept(InterceptId(u64::from(which))),
                         };
                         self.event(index, event);
+                    }
+                    15 => {
+                        let flags = input.byte();
+                        self.reload(index, flags & 1 != 0, flags & 2 == 0);
                     }
                     _ => match input.byte() % 3 {
                         0 => self.cancel(index),

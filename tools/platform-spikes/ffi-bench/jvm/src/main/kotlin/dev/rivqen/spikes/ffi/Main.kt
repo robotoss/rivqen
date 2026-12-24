@@ -6,13 +6,15 @@ package dev.rivqen.spikes.ffi
 import java.io.File
 import java.nio.ByteBuffer
 import kotlin.system.exitProcess
+import uniffi.ffi_bench.openSink
 import uniffi.ffi_bench.openStream
 
 /*
  * JVM harness CLI (run.sh starts one JVM per case, so the peak RSS of a case is its own):
  *   --lib <libffi_bench.dylib> --selfcheck
  *   --lib <libffi_bench.dylib> --versions <out.json>
- *   --lib <libffi_bench.dylib> --path <id> --size N --chunk N --warmup N --docs N --out <case.json>
+ *   --lib <libffi_bench.dylib> --path <id> [--direction read|write] --size N --chunk N --warmup N
+ *         --docs N --out <case.json>
  * Exit 0 on success; 1 when a check fails (also a SHA-256 mismatch); 2 for a usage error.
  */
 
@@ -108,11 +110,106 @@ private fun selfCheck() {
     check(percentile(longArrayOf(4, 1, 3, 2), 50) == 2L, "percentile even")
     check(percentile(longArrayOf(9), 95) == 9L, "percentile one")
     check(kotlinDocSha256(0).size == 32, "kotlin sha")
+    selfCheckWrite()
+}
+
+/** The write direction (WP-09 S1): the JNI write functions and the UniFFI sink. */
+private fun selfCheckWrite() {
+    val array = ByteArray(16)
+    val direct = ByteBuffer.allocateDirect(16)
+    val digest = ByteArray(32)
+    for (h in longArrayOf(0L, -1L, 0x7fff_ffffL)) {
+        check(NativeBench.writeDirect(h, direct, 4) == NativeBench.E_HANDLE, "writeDirect bad handle $h")
+        check(NativeBench.writeArray(h, array, 4) == NativeBench.E_HANDLE, "writeArray bad handle $h")
+        check(NativeBench.sinkCheck(h) == NativeBench.E_HANDLE, "sinkCheck bad handle $h")
+        check(NativeBench.sinkFinish(h, digest) == NativeBench.E_HANDLE, "sinkFinish bad handle $h")
+    }
+    check(NativeBench.openSink(1, 0) == 0L, "openSink chunk 0")
+    check(NativeBench.openSink(1, 65_537) == 0L, "openSink chunk 65537")
+    check(NativeBench.openSink(-1, 16) == 0L, "openSink negative size")
+    check(NativeBench.openSink(1, -1) == 0L, "openSink negative chunk")
+    // A stream handle in a sink call and a sink handle in a stream call: a table miss.
+    val stream = NativeBench.open(4, 4)
+    val w = NativeBench.openSink(10, 4)
+    check(stream != 0L && w != 0L, "open stream and sink")
+    check(NativeBench.writeArray(stream, docBytes(4), 4) == NativeBench.E_HANDLE, "write to a stream")
+    check(NativeBench.readArray(w, array) == NativeBench.E_HANDLE, "read from a sink")
+    check(NativeBench.close(stream) == 0, "close stream")
+    // Arguments that the write refuses, as the read does; nothing is copied.
+    check(NativeBench.writeArray(w, docBytes(8), 0) == NativeBench.E_ARG, "len 0")
+    check(NativeBench.writeArray(w, docBytes(8), -1) == NativeBench.E_ARG, "negative len")
+    check(NativeBench.writeArray(w, docBytes(3), 4) == NativeBench.E_ARG, "len over the array")
+    check(NativeBench.writeArray(w, docBytes(8), 5) == NativeBench.E_ARG, "len over the chunk")
+    check(NativeBench.writeDirect(w, ByteBuffer.allocateDirect(3), 4) == NativeBench.E_ARG, "len over the buffer")
+    check(NativeBench.writeDirect(w, ByteBuffer.allocate(8), 4) == NativeBench.E_JNI, "heap buffer")
+    val nullDirect = NativeBench::class.java.getMethod(
+        "writeDirect",
+        Long::class.javaPrimitiveType,
+        ByteBuffer::class.java,
+        Int::class.javaPrimitiveType,
+    )
+    check(nullDirect.invoke(null, w, null, 4) == NativeBench.E_NULL, "null buffer (JNI)")
+    val nullArray = NativeBench::class.java.getMethod(
+        "writeArray",
+        Long::class.javaPrimitiveType,
+        ByteArray::class.java,
+        Int::class.javaPrimitiveType,
+    )
+    check(nullArray.invoke(null, w, null, 4) == NativeBench.E_NULL, "null array (JNI)")
+    check(NativeBench.copied(w) == 0L, "refused writes copy nothing")
+    // The write only reads, so a read-only direct buffer is accepted.
+    val readOnly = ByteBuffer.allocateDirect(4).put(docBytes(4)).asReadOnlyBuffer()
+    check(NativeBench.writeDirect(w, readOnly, 4) == 0, "read-only direct buffer")
+    check(NativeBench.writeArray(w, docBytes(1, 4), 1) == NativeBench.E_ARG, "buffer of the sink full")
+    check(NativeBench.sinkCheck(w) == 0, "check 1")
+    check(NativeBench.writeArray(w, docBytes(4, 4), 4) == 0, "write 2")
+    check(NativeBench.sinkFinish(w, digest) == NativeBench.E_ARG, "finish before the end")
+    check(NativeBench.sinkCheck(w) == 0, "check 2")
+    check(NativeBench.writeArray(w, docBytes(3, 8), 3) == NativeBench.E_ARG, "over the end")
+    check(NativeBench.writeArray(w, docBytes(2, 8), 2) == 0, "short last write")
+    check(NativeBench.sinkCheck(w) == 0, "check 3")
+    check(NativeBench.sinkFinish(w, ByteArray(31)) == NativeBench.E_ARG, "digest array of 31 bytes")
+    check(NativeBench.sinkFinish(w, digest) == 0, "finish")
+    check(digest.contentEquals(NativeBench.sha256(10)), "sink digest")
+    check(NativeBench.copied(w) == 10L, "copied 10")
+    check(NativeBench.close(w) == 0, "close sink")
+    check(NativeBench.close(w) == NativeBench.E_HANDLE, "close sink twice")
+    check(NativeBench.writeArray(w, docBytes(4), 4) == NativeBench.E_HANDLE, "write after close")
+    // A wrong byte: the check fails, and so does every later call (fail closed).
+    val bad = NativeBench.openSink(8, 4)
+    check(NativeBench.writeArray(bad, ByteArray(4), 4) == 0, "write wrong bytes")
+    check(NativeBench.sinkCheck(bad) == NativeBench.E_DATA, "wrong byte")
+    check(NativeBench.writeArray(bad, docBytes(4, 4), 4) == NativeBench.E_DATA, "write after a wrong byte")
+    check(NativeBench.sinkFinish(bad, digest) == NativeBench.E_DATA, "finish after a wrong byte")
+    check(NativeBench.close(bad) == 0, "close bad sink")
+    // UniFFI sink: `&[u8]` is a direct ByteBuffer in the generated Kotlin.
+    val us = openSink(10u, 4u)
+    val heap = runCatching { us.writeChunk(ByteBuffer.allocate(4).put(docBytes(4)).flip()) }
+    check(heap.exceptionOrNull() is IllegalArgumentException, "uniffi heap buffer")
+    check(!us.writeChunk(ByteBuffer.allocateDirect(0)), "uniffi 0 bytes")
+    check(!us.writeChunk(ByteBuffer.allocateDirect(5).put(docBytes(5)).flip()), "uniffi over the chunk")
+    check(us.writeChunk(ByteBuffer.allocateDirect(4).put(docBytes(4)).flip()), "uniffi write")
+    check(us.check() && us.finish() == null, "uniffi not complete")
+    check(us.copiedBytes() == 4UL, "uniffi copied")
+    us.close()
+    check(runCatching { us.check() }.exceptionOrNull() is IllegalStateException, "uniffi call after close")
+    check(!openSink(10u, 0u).writeChunk(ByteBuffer.allocateDirect(1)), "uniffi bad open")
+    // UniFFI 0.32.2 sends `remaining()` bytes from the address of the buffer, not from its
+    // position (Native.getDirectBufferPointer gives the start of the buffer memory).
+    val shifted = ByteBuffer.allocateDirect(8)
+    shifted.put(ByteArray(4)).put(docBytes(4))
+    shifted.position(4)
+    val ps = openSink(4u, 4u)
+    check(ps.writeChunk(shifted), "uniffi write with position 4")
+    val fromPosition = ps.check()
+    ps.close()
+    check(!fromPosition, "uniffi &[u8] takes the bytes from address 0, not from the position")
+    println("note: uniffi-kotlin &[u8] with position 4 sent the bytes at address 0 (position ignored)")
 }
 
 private fun json(r: CaseResult): String =
     "{\"chunk\":${r.chunk},\"chunk_median_ns\":${r.chunkMedianNs},\"copied_bytes\":${r.copiedBytes}," +
-        "\"docs\":${r.docs},\"glue_copied_bytes\":${r.glueCopiedBytes},\"median_ns\":${r.medianNs}," +
+        "\"direction\":\"${r.direction}\",\"docs\":${r.docs},\"glue_copied_bytes\":${r.glueCopiedBytes},\"median_ns\":${r.medianNs}," +
         "\"p95_ns\":${r.p95Ns},\"path\":\"${r.path}\",\"rss_delta_kib\":${r.rssDeltaKib}," +
         "\"rust_copied_bytes\":${r.rustCopiedBytes},\"sha256_ok\":${r.sha256Ok},\"size\":${r.size}}\n"
 
@@ -146,14 +243,16 @@ fun main(argv: Array<String>) {
             a["versions"] != null -> File(a.getValue("versions")).writeText(versions())
             else -> {
                 val path = JvmPath.of(a["path"] ?: throw IllegalArgumentException("--path"))
+                val direction = Direction.of(a["direction"] ?: "read")
                 val size = a["size"]?.toLongOrNull() ?: throw IllegalArgumentException("--size")
                 val chunk = a["chunk"]?.toIntOrNull() ?: throw IllegalArgumentException("--chunk")
                 val warmup = a["warmup"]?.toIntOrNull() ?: 200
                 val docs = a["docs"]?.toIntOrNull() ?: 1000
                 val out = a["out"] ?: throw IllegalArgumentException("--out")
-                val r = JvmBench(path, size, chunk) { NativeBench.peakRssBytes() }.run(warmup, docs)
+                val r = JvmBench(path, direction, size, chunk) { NativeBench.peakRssBytes() }
+                    .run(warmup, docs)
                 File(out).writeText(json(r))
-                println("${r.path} chunk ${r.chunk}: median ${r.medianNs} ns, p95 ${r.p95Ns} ns")
+                println("${r.path} ${r.direction} chunk ${r.chunk}: median ${r.medianNs} ns, p95 ${r.p95Ns} ns")
             }
         }
     } catch (e: IllegalArgumentException) {

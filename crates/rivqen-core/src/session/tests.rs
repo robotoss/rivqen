@@ -61,15 +61,21 @@ fn core_session_config_rqp_engine_gets_the_settings_and_the_limits() {
         rqp.navigation.limits.template().max_document_bytes(),
         2 * 1024 * 1024
     );
-    assert_eq!(rqp.max_document_bytes, 2 * 1024 * 1024);
     assert_eq!(rqp.max_sessions, 3);
     assert_eq!(rqp.deadlines, Deadlines::from_limits(&limits));
     assert_eq!(
         rqp.deadlines,
         Deadlines {
             head_ms: 5_000,
-            total_ms: 20_000
+            total_ms: 20_000,
+            progress_ms: 3_000,
         }
+    );
+    // DL-253: the RQP engine buffers F up to the F limit of H-158, the
+    // limit of O plus the largest manifest element.
+    assert_eq!(
+        rqp.navigation.limits.template().max_full_bytes(),
+        2 * 1024 * 1024 + 65_593
     );
 }
 
@@ -120,77 +126,30 @@ fn core_session_generation_engine_handle_names_no_session() {
 }
 
 #[test]
-fn core_session_handle_rqp_lookup_answer_records_a_found_entry() {
-    let (mut engine, handle) = engine_with_slot();
-    let actions = engine.handle(
-        now(),
-        handle,
-        Event::CacheResult(LookupResult::new(None, Epoch(1), Epoch(1))),
-    );
-    assert_eq!(actions, Vec::<Action>::new());
-    assert!(!engine.sessions.get_mut(handle).unwrap().found);
-    let entry = rivqen_testkit_free_entry();
-    let mut result = LookupResult::new(None, Epoch(1), Epoch(1));
-    result.public = Some(entry);
-    let _ = engine.handle(now(), handle, Event::CacheResult(result));
-    assert!(engine.sessions.get_mut(handle).unwrap().found);
-}
-
-/// A stored entry built here (a unit test does not use the test kit).
-fn rivqen_testkit_free_entry() -> crate::event::Snapshot {
-    use rivqen_cache::header::CacheControl;
-    use rivqen_cache::key::Protocol;
-    use rivqen_cache::policy::{EntryPolicy, Expires};
-    use rivqen_cache::txn::{EntryMeta, EntryVersion, SnapshotBody, StoredEntry, Validators};
-    use rivqen_model::ids::CacheKey;
-    use rivqen_model::safe::PageBytes;
-    use rivqen_model::time::UnixTime;
-    let wall = UnixTime(1_800_000_000);
-    crate::event::Snapshot::new(StoredEntry {
-        meta: EntryMeta {
-            key: CacheKey::from_bytes([2; 32]),
-            partition: Partition::Public,
-            host: "shop.example.com".to_owned(),
-            protocol: Protocol::Rqp,
-            vary: Vec::new(),
-            validators: Validators::default(),
-            policy: EntryPolicy {
-                cache_control: CacheControl::default(),
-                expires: Expires::Absent,
-                date: None,
-                age: None,
-                request_time: wall,
-                response_time: wall,
-                ttl_seconds: None,
-                offline: false,
-            },
-            stored_at: wall,
-            last_used_at: wall,
-        },
-        version: EntryVersion(1),
-        body: SnapshotBody {
-            page: PageBytes::new(b"<p>page</p>".to_vec()),
-            template: None,
-            data: Vec::new(),
-            fields: Vec::new(),
-        },
-    })
-}
-
-#[test]
 fn core_session_outcome_rqp_results_map_as_core_api_section_3() {
     let fallback = |code| Outcome::Fallback(FallbackReason { code });
+    // DL-238 CR-3: `replaced` (a usable S at the opening lookup) decides
+    // between `FirstLoad` and `TemplateChanged`; it counts only for
+    // `Stored` with no error.
     let cases = [
         (RqpOutcome::Stored, None, false, Outcome::FirstLoad),
         (RqpOutcome::Stored, None, true, Outcome::TemplateChanged),
         (RqpOutcome::Patched, None, true, Outcome::DataUpdated),
+        (RqpOutcome::Patched, None, false, Outcome::DataUpdated),
         (
             RqpOutcome::NotModified,
             None,
             true,
             Outcome::CacheHitNotModified,
         ),
+        (
+            RqpOutcome::NotModified,
+            None,
+            false,
+            Outcome::CacheHitNotModified,
+        ),
         (RqpOutcome::Normal, None, false, fallback(None)),
+        (RqpOutcome::Normal, None, true, fallback(None)),
         (
             RqpOutcome::Rejected,
             Some(ErrorCode::ManifestInvalid),
@@ -205,15 +164,24 @@ fn core_session_outcome_rqp_results_map_as_core_api_section_3() {
             fallback(Some(ErrorCode::DocumentTooLarge)),
         ),
         (
+            RqpOutcome::Stored,
+            Some(ErrorCode::DocumentTooLarge),
+            true,
+            fallback(Some(ErrorCode::DocumentTooLarge)),
+        ),
+        (
             RqpOutcome::NotModified,
             Some(ErrorCode::AuthPartitionChanged),
             true,
             fallback(Some(ErrorCode::AuthPartitionChanged)),
         ),
     ];
-    for (outcome, error, found, want) in cases {
-        let got = rqp::result(outcome, error, found);
-        assert_eq!(got.outcome, want, "{outcome:?} {error:?} found={found}");
+    for (outcome, error, replaced, want) in cases {
+        let got = rqp::result(outcome, error, replaced);
+        assert_eq!(
+            got.outcome, want,
+            "{outcome:?} {error:?} replaced={replaced}"
+        );
         assert_eq!(got.error, error);
         #[cfg(feature = "legacy")]
         assert_eq!(got.legacy, None);
@@ -487,12 +455,11 @@ fn core_session_debug_slot_has_exact_text_without_the_url() {
     assert_eq!(
         format!("{slot:?}"),
         "Slot { generation: 0, kind: Rqp(SessionId(77)), url_len: 32, delivered: false, \
-         closed: false, found: false, requests: 0 }"
+         closed: false, requests: 0 }"
     );
     slot.generation = 4;
     slot.delivered = true;
     slot.closed = true;
-    slot.found = true;
     slot.requests = vec![
         (RequestId::new(1), ExchangeId(0)),
         (RequestId::new(2), ExchangeId(1)),
@@ -500,7 +467,7 @@ fn core_session_debug_slot_has_exact_text_without_the_url() {
     assert_eq!(
         format!("{slot:?}"),
         "Slot { generation: 4, kind: Rqp(SessionId(77)), url_len: 32, delivered: true, \
-         closed: true, found: true, requests: 2 }"
+         closed: true, requests: 2 }"
     );
 }
 
@@ -511,7 +478,7 @@ fn core_session_debug_slot_names_the_legacy_kind() {
     assert_eq!(
         format!("{slot:?}"),
         "Slot { generation: 0, kind: Legacy(SessionId(3)), url_len: 0, delivered: false, \
-         closed: false, found: false, requests: 0 }"
+         closed: false, requests: 0 }"
     );
 }
 
@@ -581,4 +548,125 @@ fn core_session_debug_open_request_has_exact_text_without_url_or_nonce() {
         "OpenRequest { url_len: 0, partition: PartitionId(03030303), anonymous: false, \
          network_valid: true, platform_fields: 0, nonce: false, .. }"
     );
+}
+
+// --- reload (FSM-01, H-177) and the request map ------------------------------
+
+#[test]
+fn core_reload_last_generation_fails_closed() {
+    // FSM-01: no generation is given twice; at the last one the session
+    // ends as a defect ends it, and the same handle comes back.
+    let mut engine = rqp_engine();
+    let url = "https://shop.example.com/catalog";
+    let (handle, _) = engine.open(now(), open_request(url));
+    engine
+        .sessions
+        .slots
+        .get_mut(&handle.id())
+        .unwrap()
+        .generation = u32::MAX;
+    let last = SessionHandle::new(handle.id(), u32::MAX);
+    let (back, actions) = engine.reload(now(), last, Some([1; 16]), true);
+    assert_eq!(back, last);
+    let [
+        Action::LoadNormally(load),
+        Action::Result(_),
+        Action::SessionClosed,
+    ] = actions.as_slice()
+    else {
+        panic!("{actions:?}");
+    };
+    assert_eq!(load.url, url);
+    assert_eq!(engine.sessions.len(), 0, "the slot goes");
+    assert!(!engine.rqp.is_buffering(SessionId(0)));
+    assert_eq!(engine.reload(now(), last, None, true), (last, Vec::new()));
+}
+
+#[test]
+fn core_reload_rqp_slot_without_its_session_fails_closed() {
+    // The invariant "an open RQP slot names an open RQP session" broken:
+    // a normal load and the close, no new session.
+    let (mut engine, handle) = engine_with_slot();
+    let (back, actions) = engine.reload(now(), handle, None, true);
+    assert_eq!(back, handle);
+    assert_eq!(
+        actions,
+        vec![
+            Action::LoadNormally(LoadUrl {
+                url: "https://shop.example.com/".to_owned()
+            }),
+            Action::SessionClosed
+        ]
+    );
+    assert_eq!(engine.sessions.len(), 0);
+}
+
+#[cfg(feature = "legacy")]
+#[test]
+fn core_reload_legacy_last_generation_frees_the_key() {
+    let mut engine = mixed_engine(MAX_HANDLES);
+    let url = "https://legacy.example.com/a";
+    let (handle, _) = engine.open(now(), open_request(url));
+    engine
+        .sessions
+        .slots
+        .get_mut(&handle.id())
+        .unwrap()
+        .generation = u32::MAX;
+    let last = SessionHandle::new(handle.id(), u32::MAX);
+    let (back, actions) = engine.reload(now(), last, None, true);
+    assert_eq!(back, last);
+    let [
+        Action::LoadNormally(_),
+        Action::Result(_),
+        Action::SessionClosed,
+    ] = actions.as_slice()
+    else {
+        panic!("{actions:?}");
+    };
+    assert_eq!(engine.sessions.len(), 0, "the slot goes");
+    // The destroy freed the key (CL-07): the same key opens again.
+    let (_, actions) = engine.open(now(), open_request(url));
+    assert!(
+        matches!(actions.as_slice(), [Action::CacheLookup(_)]),
+        "{actions:?}"
+    );
+}
+
+#[cfg(feature = "legacy")]
+#[test]
+fn core_reload_legacy_full_request_map_drops_its_oldest_entry() {
+    // A legacy session sends one request per generation (CL-35): a full
+    // map makes room for the new request instead of failing the session.
+    let mut slot = Slot::new(Kind::Legacy(SessionId(1)), String::new());
+    for n in 0..MAX_REQUESTS_PER_SESSION as u64 {
+        slot.requests.push((RequestId::new(100 + n), ExchangeId(n)));
+    }
+    let mut ids = RequestIds::new();
+    let mut out = Out::new(&mut slot, &mut ids, false);
+    let id = out.request(ExchangeId(50));
+    assert_eq!(id, Some(RequestId::FIRST));
+    assert_eq!(slot.requests.len(), MAX_REQUESTS_PER_SESSION);
+    assert_eq!(
+        slot.requests.first(),
+        Some(&(RequestId::new(101), ExchangeId(1)))
+    );
+    assert_eq!(
+        slot.requests.last(),
+        Some(&(RequestId::FIRST, ExchangeId(50)))
+    );
+    assert_eq!(slot.exchange(RequestId::new(100)), None, "the oldest went");
+}
+
+#[test]
+fn core_reload_rqp_full_request_map_takes_no_id() {
+    let mut slot = Slot::new(Kind::Rqp(SessionId(1)), String::new());
+    for n in 0..MAX_REQUESTS_PER_SESSION as u64 {
+        slot.requests.push((RequestId::new(100 + n), ExchangeId(n)));
+    }
+    let mut ids = RequestIds::new();
+    let mut out = Out::new(&mut slot, &mut ids, false);
+    assert_eq!(out.request(ExchangeId(50)), None);
+    assert_eq!(ids.next, Some(RequestId::FIRST), "no id was taken");
+    assert_eq!(slot.requests.len(), MAX_REQUESTS_PER_SESSION);
 }

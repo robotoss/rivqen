@@ -60,7 +60,7 @@ An **ADR** records one important decision: the context, the options, the decisio
 | [ADR-006](#adr-006) | RQP wire schema and markup | WP-17 | RQP | **Accepted:** `data-rq-block` attributes, inline manifest, `Rq-*` Structured Field headers, base64url SHA-256 |
 | [ADR-007](#adr-007) | WebSocket vs WebTransport | WP-16 | Realtime | WebSocket first; WebTransport experimental |
 | [ADR-008](#adr-008) | Security and privacy model | WP-18 | Release | Per threat model |
-| [ADR-009](/engineering/architecture/adr/ADR-009-streaming-abi) | Streaming ABI and buffer ownership | WP-09 (WP-04 adds data) | Streaming | Pull into a caller-owned buffer; no ownership transfer; the WebView block sets the granularity |
+| [ADR-009](/engineering/architecture/adr/ADR-009-streaming-abi) | Streaming ABI and buffer ownership | WP-09 (WP-04 adds data) | Streaming | Pull into a caller-owned buffer; no ownership transfer; the WebView block sets the granularity **Accepted** (H-171) |
 | [ADR-010](#adr-010) | Server SDK implementation strategy | WP-13…15 | Servers | Native-language SDKs + shared conformance |
 | [ADR-011](/engineering/architecture/adr/ADR-011-cache-encryption) | Cache encryption (AEAD and keys) | WP-07, WP-18 | Authenticated cache | Platform keys + audited AEAD crate. Accepted (H-153): XChaCha20-Poly1305 for every entry, a key for each partition (H-147, H-151) |
 | [ADR-012](#adr-012) | Release hardening profiles | WP-18, WP-21 | Release | Standard toolchain optimizations only |
@@ -69,6 +69,8 @@ An **ADR** records one important decision: the context, the options, the decisio
 | [ADR-015](#adr-015) | Minimum platform versions | WP-21 | Support matrix | See support matrix |
 | [ADR-016](#adr-016) | Native protocol first; legacy mode end of life | WP-00 | Roadmap, packaging | **Accepted direction:** RQP default in 1.0; legacy as optional modules, deprecated 1.0, removed 1.5 |
 | [ADR-017](#adr-017) | Error handling and logging | WP-05 | All code | No ignored errors; typed error chains; redacted structured logs |
+| [ADR-018](#adr-018) | Streamed delivery against the RQP checks | WP-09 (Q-B) | RQP streaming (WP-09 S2) | **Accepted** (H-170): stream only legacy; the RQP full document stays buffered until a measurement shows a gain |
+| [ADR-019](#adr-019) | The ABI of `rivqen-ffi` | WP-09 (Q-A) | FFI (WP-09 S2) | **Accepted** (H-171 to H-173): a UniFFI mapping layer and one engine object; the T-06 byte channel as the ABI of ADR-009; the C ABI write on both platforms; the store in the library with a key port callback |
 
 ## ADR-001: Rust core boundaries {#adr-001}
 
@@ -80,7 +82,7 @@ An **ADR** records one important decision: the context, the options, the decisio
 
 ## ADR-002: FFI technology {#adr-002}
 
-**Status: Accepted** (human, 2026-11-09, H-135). File: [ADR-002](/engineering/architecture/adr/ADR-002-ffi-technology). Recommendation: UniFFI for the control plane and a narrow C ABI byte channel for document bytes. Measured (indicative, H-129): UniFFI takes 21 to 108 times the time of the C ABI and copies each byte 3 or 4 times, against once. Verification: WP-09 on a device, both directions.
+**Status: Accepted** (human, 2026-11-09, H-135). File: [ADR-002](/engineering/architecture/adr/ADR-002-ffi-technology). Recommendation: UniFFI for the control plane and a narrow C ABI byte channel for document bytes. Measured (indicative, H-129): UniFFI takes 21 to 108 times the time of the C ABI and copies each byte 3 or 4 times, against once. Verification: WP-09 on a device, both directions. The device part of the check is replaced by a quiet run on the lab emulator and the simulator (H-165, human, 2026-11-30); device numbers are a benchmark item of WP-19.
 
 ## ADR-003: iOS navigation strategy {#adr-003}
 
@@ -124,7 +126,7 @@ An **ADR** records one important decision: the context, the options, the decisio
 
 ## ADR-009: Streaming ABI {#adr-009}
 
-**Status: Proposed — decided in WP-09** (H-127). File: [ADR-009](/engineering/architecture/adr/ADR-009-streaming-abi). Recommendation: pull into a buffer that the caller owns (one copy, no ownership transfer); an error is never END; pending bytes are at most `prefixBufferBytes + maxChunkBytes`. The Android WebView reads in 2048-byte (WebView 145) or 64 KiB (WebView 91) blocks.
+**Status: Accepted** (human, 2026-12-01, H-171). File: [ADR-009](/engineering/architecture/adr/ADR-009-streaming-abi). Recommendation: pull into a buffer that the caller owns (one copy, no ownership transfer); an error is never END; pending bytes are at most `prefixBufferBytes + maxChunkBytes`. The Android WebView reads in 2048-byte (WebView 145) or 64 KiB (WebView 91) blocks.
 
 ## ADR-010: Server SDK strategy {#adr-010}
 
@@ -175,3 +177,11 @@ An **ADR** records one important decision: the context, the options, the decisio
 - **Decision direction:** no error is ignored; every error is typed, carries context and a stable code, and is propagated to a place that decides; logs are structured and redacted; release builds never crash on recoverable errors and never log secrets or page content.
 - **Details:** [Error handling and logging](/engineering/architecture/errors-logging).
 - **File:** [ADR-017](/engineering/architecture/adr/ADR-017-errors-logging) with the WP-05 evidence (**Accepted**, human, 2026-11-11, H-140).
+
+## ADR-018: Streamed delivery against the RQP checks {#adr-018}
+
+**Status: Accepted** (human, 2026-12-01, H-170: option (a), stream only legacy). File: [ADR-018](/engineering/architecture/adr/ADR-018-streamed-delivery). The record lists, for each response class, which bytes the web view gets before the checks of the session end, and what a wrong document can do. Recommendation of the draft: option (a), stream only legacy; the RQP full document F stays buffered. A security review of the draft comes before the decision.
+
+## ADR-019: The ABI of rivqen-ffi {#adr-019}
+
+**Status: Accepted** (human, 2026-12-01, H-171 to H-173). File: [ADR-019](/engineering/architecture/adr/ADR-019-ffi-abi). The record gives the facts, the options and a recommendation for eight decision points of the FFI ABI, and proposes the decision of ADR-009.

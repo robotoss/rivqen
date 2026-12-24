@@ -5,7 +5,9 @@
 //! public API with the record of `record.rs`: the timer of each network
 //! wait, the failure of a wait at its deadline (CL-18 before the head,
 //! CL-33 after it, DL-229 (c) for an older generation), and no effect for
-//! a `Tick` before a deadline or without a wait.
+//! a `Tick` before a deadline or without a wait. WP-09 S1 (DL-254): the
+//! progress deadline of a body that streams to the web view
+//! (`legacy_engine_deadline_progress_*`).
 #![cfg(feature = "legacy")]
 #![allow(
     clippy::unwrap_used,
@@ -68,6 +70,12 @@ fn legacy_head() -> Vec<FieldLine> {
 }
 
 fn config(presentation: Presentation) -> LegacyConfig {
+    config_with_progress(presentation, TOTAL_MS)
+}
+
+/// The configuration with the progress deadline `progress_ms` of a
+/// streamed body (DL-254). `TOTAL_MS` never comes before the body deadline.
+fn config_with_progress(presentation: Presentation, progress_ms: u64) -> LegacyConfig {
     LegacyConfig {
         presentation,
         accept_diff: true,
@@ -78,6 +86,7 @@ fn config(presentation: Presentation) -> LegacyConfig {
         deadlines: Deadlines {
             head_ms: HEAD_MS,
             total_ms: TOTAL_MS,
+            progress_ms,
         },
         max_sessions: 8,
         support_local_server: false,
@@ -138,8 +147,18 @@ struct Run {
 
 impl Run {
     fn new(presentation: Presentation) -> Self {
+        Self::with_config(config(presentation))
+    }
+
+    /// A run whose streamed bodies have the progress deadline
+    /// `progress_ms` (DL-254).
+    fn with_progress(presentation: Presentation, progress_ms: u64) -> Self {
+        Self::with_config(config_with_progress(presentation, progress_ms))
+    }
+
+    fn with_config(config: LegacyConfig) -> Self {
         Self {
-            engine: LegacyEngine::new(config(presentation)),
+            engine: LegacyEngine::new(config),
             id: SessionId(0),
             mono: 0,
         }
@@ -199,22 +218,86 @@ impl Run {
 
     /// The legacy head of a first load and the first 10 body bytes of
     /// `exchange`, then an intercept that gets them as a stream (an
-    /// intercept waits for the first body byte).
-    fn stream(&mut self, exchange: ExchangeId, intercept: InterceptId) {
+    /// intercept waits for the first body byte). The timers of the
+    /// intercept: the progress deadline of the stream when it is the
+    /// earliest one (DL-254).
+    fn stream(&mut self, exchange: ExchangeId, intercept: InterceptId) -> Vec<Instant> {
         let _ = self.head(exchange, 200, legacy_head());
         let effects = self.step(Input::BodyChunk {
             exchange,
             bytes: page().as_bytes()[..10].to_vec(),
         });
-        assert!(timers(&effects).is_empty(), "the deadline did not change");
+        assert!(
+            timers(&effects).is_empty(),
+            "no stream: the deadline did not change"
+        );
         let effects = self.step(Input::Intercept(intercept));
         assert!(
             matches!(
                 effects.as_slice(),
                 [Effect::AnswerDocument { .. }, Effect::StreamChunk { .. }]
+                    | [
+                        Effect::AnswerDocument { .. },
+                        Effect::StreamChunk { .. },
+                        Effect::ScheduleTimer(_)
+                    ]
             ),
             "{effects:?}"
         );
+        timers(&effects)
+    }
+
+    /// A body chunk of `exchange` at the monotonic time `at`.
+    fn chunk_at(&mut self, at: u64, exchange: ExchangeId, bytes: &[u8]) -> Vec<Effect> {
+        self.mono = at;
+        self.step(Input::BodyChunk {
+            exchange,
+            bytes: bytes.to_vec(),
+        })
+    }
+
+    /// A Standard session whose first load streams to the intercept
+    /// `intercept`: the send at 0, the head, 10 body bytes and the intercept
+    /// at `at`. The exchange and the timers of the intercept.
+    fn streaming_at(&mut self, at: u64, intercept: InterceptId) -> (ExchangeId, Vec<Instant>) {
+        let (_, exchange) = self.start(None, 0);
+        assert_eq!(self.step(Input::ClientReady), Vec::new());
+        assert_eq!(self.step(Input::BindClient), vec![Effect::LoadUrl]);
+        self.mono = at;
+        let timers = self.stream(exchange, intercept);
+        (exchange, timers)
+    }
+}
+
+/// The progress deadline of the tests (DL-254): shorter than the body
+/// deadline `TOTAL_MS`.
+const PROGRESS_MS: u64 = 500;
+
+/// The effects of a cut of a stream as CL-33 (DL-254): the stream ends
+/// incomplete, then the web view loads normally.
+fn cut(intercept: InterceptId) -> Vec<Effect> {
+    vec![
+        Effect::StreamEnd {
+            intercept,
+            complete: false,
+        },
+        Effect::LoadUrl,
+    ]
+}
+
+impl Run {
+    /// `Destroy`: the session had no result (CL-33 gives `-1 / -1`).
+    fn assert_no_result(&mut self) {
+        let effects = self.step(Input::Destroy);
+        assert_eq!(
+            effects.first(),
+            Some(&Effect::Result {
+                src: ResultCode::NoResult,
+                final_code: ResultCode::NoResult
+            }),
+            "{effects:?}"
+        );
+        assert!(no_cache(&effects));
     }
 }
 
@@ -571,4 +654,129 @@ fn legacy_engine_deadline_older_generation_request_has_no_head_deadline() {
     // over, so its late head gives no effect (no timer of a body wait).
     assert_eq!(run.tick_at(HEAD_MS + HEAD_MS), Vec::new());
     assert_eq!(run.head(new, 200, legacy_head()), Vec::new());
+}
+
+// --- the progress deadline of a streamed body (DL-254) ---
+
+#[test]
+fn legacy_engine_deadline_progress_stall_cuts_the_stream() {
+    // No new byte within `progress_ms` after the last one: CL-33 before the
+    // body deadline; no commit; the late end of the body changes nothing.
+    let mut run = Run::with_progress(Presentation::Standard, PROGRESS_MS);
+    let (exchange, timers) = run.streaming_at(100, InterceptId(2));
+    assert_eq!(timers, vec![Instant(100 + PROGRESS_MS)]);
+    assert_eq!(run.tick_at(100 + PROGRESS_MS - 1), Vec::new());
+    let effects = run.tick_at(100 + PROGRESS_MS);
+    assert_eq!(effects, cut(InterceptId(2)));
+    assert!(no_cache(&effects));
+    assert_eq!(run.step(Input::BodyEnd { exchange }), Vec::new());
+    run.assert_no_result();
+}
+
+#[test]
+fn legacy_engine_deadline_progress_each_byte_moves_the_deadline() {
+    let mut run = Run::with_progress(Presentation::Standard, PROGRESS_MS);
+    let (exchange, _) = run.streaming_at(100, InterceptId(2));
+    let effects = run.chunk_at(400, exchange, &page().as_bytes()[10..20]);
+    assert!(
+        matches!(
+            effects.as_slice(),
+            [
+                Effect::StreamChunk { .. },
+                Effect::ScheduleTimer(Instant(900))
+            ]
+        ),
+        "{effects:?}"
+    );
+    // The old deadline passed with no effect; the new one cuts.
+    assert_eq!(run.tick_at(100 + PROGRESS_MS), Vec::new());
+    assert_eq!(run.tick_at(400 + PROGRESS_MS), cut(InterceptId(2)));
+}
+
+#[test]
+fn legacy_engine_deadline_progress_empty_chunk_is_no_progress() {
+    let mut run = Run::with_progress(Presentation::Standard, PROGRESS_MS);
+    let (exchange, _) = run.streaming_at(100, InterceptId(2));
+    let effects = run.chunk_at(400, exchange, b"");
+    assert!(timers(&effects).is_empty(), "{effects:?}");
+    assert_eq!(run.tick_at(100 + PROGRESS_MS), cut(InterceptId(2)));
+}
+
+#[test]
+fn legacy_engine_deadline_progress_body_deadline_still_comes_first() {
+    // A progress deadline after the body deadline: the body deadline
+    // counts, and a chunk that moves the progress gives no new timer.
+    let mut run = Run::with_progress(Presentation::Standard, TOTAL_MS);
+    let (exchange, timers) = run.streaming_at(100, InterceptId(2));
+    assert_eq!(timers, Vec::new(), "the body deadline is already scheduled");
+    let effects = run.chunk_at(1_000, exchange, &page().as_bytes()[10..20]);
+    assert!(
+        matches!(effects.as_slice(), [Effect::StreamChunk { .. }]),
+        "{effects:?}"
+    );
+    assert_eq!(run.tick_at(TOTAL_MS - 1), Vec::new());
+    assert_eq!(run.tick_at(TOTAL_MS), cut(InterceptId(2)));
+}
+
+#[test]
+fn legacy_engine_deadline_progress_needs_a_stream() {
+    // A buffered body that no stream reads keeps only the body deadline.
+    let mut run = Run::with_progress(Presentation::Standard, PROGRESS_MS);
+    let (_, exchange) = run.start(None, 0);
+    let effects = run.head(exchange, 200, legacy_head());
+    assert_eq!(timers(&effects), vec![Instant(TOTAL_MS)]);
+    let effects = run.chunk_at(100, exchange, &page().as_bytes()[..10]);
+    assert!(timers(&effects).is_empty(), "{effects:?}");
+    assert_eq!(run.tick_at(100 + PROGRESS_MS), Vec::new());
+    assert_eq!(run.tick_at(TOTAL_MS - 1), Vec::new());
+}
+
+#[test]
+fn legacy_engine_deadline_progress_stream_after_a_gap_ends_at_the_next_tick() {
+    // The last byte came at 100; the stream starts at 1 000, after the
+    // progress deadline: its timer has passed, and the next `Tick` cuts.
+    let mut run = Run::with_progress(Presentation::Standard, PROGRESS_MS);
+    let (_, exchange) = run.start(None, 0);
+    assert_eq!(run.step(Input::ClientReady), Vec::new());
+    assert_eq!(run.step(Input::BindClient), vec![Effect::LoadUrl]);
+    run.mono = 100;
+    let _ = run.head(exchange, 200, legacy_head());
+    let _ = run.chunk_at(100, exchange, &page().as_bytes()[..10]);
+    run.mono = 1_000;
+    let effects = run.step(Input::Intercept(InterceptId(2)));
+    assert_eq!(
+        timers(&effects),
+        vec![Instant(100 + PROGRESS_MS)],
+        "{effects:?}"
+    );
+    assert_eq!(run.tick_at(1_000), cut(InterceptId(2)));
+}
+
+#[test]
+fn legacy_engine_deadline_progress_old_generation_stream() {
+    // A refresh during a streamed first load (CL-35): the old body keeps
+    // its progress deadline; at it the stream ends incomplete and the web
+    // view loads normally (DL-229 (c)); no cache effect, no result.
+    let mut run = Run::with_progress(Presentation::Standard, PROGRESS_MS);
+    let (_, _) = run.streaming_at(100, InterceptId(3));
+    run.mono = 200;
+    let _ = run.step(Input::Refresh {
+        network_valid: true,
+    });
+    assert_eq!(run.step(lookup(None)), vec![Effect::ReadCookie]);
+    let effects = run.step(Input::Cookie(None));
+    assert!(timers(&effects).is_empty(), "{effects:?}");
+    let effects = run.tick_at(100 + PROGRESS_MS);
+    assert_eq!(
+        effects,
+        vec![
+            Effect::StreamEnd {
+                intercept: InterceptId(3),
+                complete: false
+            },
+            Effect::LoadUrl,
+            Effect::ScheduleTimer(Instant(200 + HEAD_MS)),
+        ]
+    );
+    run.assert_no_result();
 }

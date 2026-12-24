@@ -3,10 +3,19 @@
 
 // Joins the case files of one target into the result file of CONTRACT.md section 10.
 //   node merge.mjs --target <t> --date <d> --machine <m> --os <o> [--toolchain k=v]...
-//                  [--toolchain-file <json>] --out <file> <case.json>...
+//                  [--toolchain-file <json>] [--load-start "<1> <5> <15>" --load-end "..."]
+//                  --out <file> <case.json>...
 // Fails (exit 1) when a case is missing a member, has sha256_ok false, has docs != the
-// others, or has a copy split (rust_copied_bytes, glue_copied_bytes) that does not add up to
-// copied_bytes. Tests: node --test merge.test.mjs
+// others, has a copy split (rust_copied_bytes, glue_copied_bytes) that does not add up to
+// copied_bytes, has a direction other than "read" or "write", or repeats the path, direction
+// and chunk of another case. Tests: node --test merge.test.mjs
+//
+// WP-09 S1 additions (all optional, so the WP-04 case files still merge to the same output):
+// - `direction` ("read": Rust to the foreign side; "write": the foreign side to Rust), written
+//   right after `path`. A case with `direction` also gets `copies_per_byte`
+//   (copied_bytes / size), written after the copy members.
+// - `load`: the load average of the host (1, 5 and 15 minutes) at the start and the end of the
+//   cases of the target, written after `indicative`.
 
 import { readFileSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
@@ -17,6 +26,7 @@ const CASE_KEYS = [
 ];
 // Optional members of section 10, written right after copied_bytes.
 const SPLIT_KEYS = ['rust_copied_bytes', 'glue_copied_bytes'];
+const DIRECTIONS = ['read', 'write'];
 
 export class MergeError extends Error {
   constructor(message) {
@@ -39,9 +49,17 @@ export function normalizeCase(c, name) {
   if (c.sha256_ok !== true) throw new MergeError(`${name}: sha256_ok is not true`);
   const split = SPLIT_KEYS.filter((k) => k in c);
   if (split.length === 1) throw new MergeError(`${name}: ${split[0]} without its pair`);
+  const directed = 'direction' in c;
+  if (directed && !DIRECTIONS.includes(c.direction)) {
+    throw new MergeError(`${name}: direction must be "read" or "write"`);
+  }
+  if (directed && !(isCount(c.size) && c.size > 0 && isCount(c.copied_bytes))) {
+    throw new MergeError(`${name}: size and copied_bytes must be counts (size > 0)`);
+  }
   const out = {};
   for (const k of CASE_KEYS) {
     out[k] = c[k];
+    if (k === 'path' && directed) out.direction = c.direction;
     if (k === 'copied_bytes' && split.length === 2) {
       for (const s of SPLIT_KEYS) {
         if (!isCount(c[s])) throw new MergeError(`${name}: ${s} is not a count`);
@@ -51,8 +69,18 @@ export function normalizeCase(c, name) {
         throw new MergeError(`${name}: rust_copied_bytes + glue_copied_bytes != copied_bytes`);
       }
     }
+    if (k === 'copied_bytes' && directed) out.copies_per_byte = c.copied_bytes / c.size;
   }
   return out;
+}
+
+/** Three load averages (1, 5, 15 minutes) from "a b c"; `name` names the option in errors. */
+export function parseLoad(text, name) {
+  const v = String(text).trim().split(/\s+/).map(Number);
+  if (v.length !== 3 || !v.every((x) => Number.isFinite(x) && x >= 0)) {
+    throw new MergeError(`${name} needs three load averages, got "${text}"`);
+  }
+  return v;
 }
 
 /** The result file object of one target. */
@@ -61,22 +89,37 @@ export function buildResult(opt, namedCases) {
     if (!opt[k]) throw new MergeError(`--${k} is required`);
   }
   if (namedCases.length === 0) throw new MergeError('no case files');
+  if ((opt['load-start'] === undefined) !== (opt['load-end'] === undefined)) {
+    throw new MergeError('--load-start and --load-end go together');
+  }
   const cases = namedCases.map(([name, c]) => normalizeCase(c, name));
   const docs = cases[0].docs;
+  const seen = new Set();
   cases.forEach((c, i) => {
-    if (c.docs !== docs) throw new MergeError(`${namedCases[i][0]}: docs ${c.docs}, others ${docs}`);
+    const name = namedCases[i][0];
+    if (c.docs !== docs) throw new MergeError(`${name}: docs ${c.docs}, others ${docs}`);
+    const key = `${c.path} ${c.direction ?? 'read'} ${c.chunk}`;
+    if (seen.has(key)) throw new MergeError(`${name}: a second case ${key}`);
+    seen.add(key);
   });
   const tc = opt.toolchain ?? {};
   const toolchain = Object.fromEntries(Object.keys(tc).sort().map((k) => [k, tc[k]]));
-  return {
+  const result = {
     target: opt.target,
     date: opt.date,
     machine: opt.machine,
     os: opt.os,
     toolchain,
     indicative: true,
-    cases,
   };
+  if (opt['load-start'] !== undefined) {
+    result.load = {
+      start: parseLoad(opt['load-start'], '--load-start'),
+      end: parseLoad(opt['load-end'], '--load-end'),
+    };
+  }
+  result.cases = cases;
+  return result;
 }
 
 function main(argv) {

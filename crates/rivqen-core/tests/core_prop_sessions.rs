@@ -19,9 +19,26 @@
 //! - No action names a session after its `SessionClosed` (also after
 //!   `cancel`, FSM-04, core API section 2 rule 5). An event of a handle
 //!   of an earlier navigation, of a closed session, of no session or of
-//!   the engine (id 0) gives no action (rule 4; S4 has no reload, so a
-//!   handle with another generation cannot be made outside the crate:
-//!   `src/session/tests.rs` tests it).
+//!   the engine (id 0) gives no action (rule 4). The handle before a
+//!   `reload` is such a handle: its events, `cancel` and `reload` give no
+//!   action.
+//! - `reload` (FSM-01, H-177) keeps the id and gives a later generation,
+//!   never an old one; a closed handle gives itself back with no action.
+//!   An RQP reload is a new navigation (its own two requests and one
+//!   page); a legacy reload is a new generation of the same session (one
+//!   more request at most).
+//! - `on_memory_pressure` (DL-238 L-3): `Moderate` stops nothing;
+//!   `Critical` gives one group per stopped session, in handle order, each
+//!   of an open session, each closed by it (FSM-06 holds), each with a
+//!   result that names `MEMORY_BUDGET_EXCEEDED`, and no cache write.
+//! - `CacheFailed` (H-179, DL-266 to DL-268; `Answer` with shift 6): an
+//!   RQP session that waits for its lookup sends its request at once as a
+//!   miss (`SendHttpRequest` with no fallback, `ScheduleTimer`), else gives
+//!   no action. A legacy opening that fails closes: only `LoadNormally` or
+//!   `Intercept(Null)` answers, then `SessionClosed`; at most one normal
+//!   load, never together with a `null` answer. A legacy refresh that
+//!   fails gives no request, no write and no close at once. After it the
+//!   session can only remove or disable (H-185, RQP until a reload).
 //! - `SessionClosed` is the last action of its list. A session that closes
 //!   for another reason than `cancel` has a delivery to the web view (a
 //!   document, a normal load of the URL of the navigation, an intercept
@@ -35,7 +52,7 @@
 //!   M-2).
 //! - An RQP navigation sends at most two requests: the request, then at
 //!   most one fallback load (`RequestSpec::fallback`). A legacy navigation
-//!   sends at most one (S4 has no refresh). No session sends for an origin
+//!   sends at most one per generation. No session sends for an origin
 //!   with no protocol.
 //! - Every `CommitCache` of a session names the request writer of its
 //!   partition with the epoch of its opening lookup (DL-220), and the store
@@ -84,6 +101,7 @@ use rivqen_core::event::{
     ResponseMeta, Snapshot,
 };
 use rivqen_core::session::{Now, OpenRequest, Presentation, SessionHandle};
+use rivqen_model::error::ErrorCode;
 use rivqen_model::http::FieldLine;
 use rivqen_model::ids::{PartitionId, RequestId};
 use rivqen_model::safe::Secret;
@@ -215,6 +233,8 @@ fn menu() -> &'static Menu {
             legacy_response("FX-LEG-CL-CS04-Q", 1),
             legacy_response("FX-LEG-CL-CS06-Q", 1),
             legacy_response("FX-LEG-CL-CS08-Q", 1),
+            // A single http directive after a failed refresh lookup.
+            legacy_response("FX-LEG-CL-KEY-DISABLED-Q", 0),
         ];
         Menu {
             rqp,
@@ -309,6 +329,12 @@ enum Op {
         other: bool,
     },
     Pressure,
+    /// `reload` of the handle `h` (FSM-01, H-177).
+    Reload {
+        h: usize,
+        nonce: bool,
+        network: bool,
+    },
     /// A whole navigation: the open, the lookup answer, the cookie
     /// answer, the response in `pieces` chunks with `WebViewReady` at the
     /// position `ready`, then (with `leave`) the cancel.
@@ -331,7 +357,7 @@ fn op() -> impl Strategy<Value = Op> {
         3 => (0_u8..5, any::<bool>(), any::<bool>(), prop::bool::weighted(0.9)).prop_map(
             |(target, other, nonce, network)| Op::Open { target, other, nonce, network }
         ),
-        3 => (h.clone(), 0_u8..6).prop_map(|(h, shift)| Op::Answer { h, shift }),
+        3 => (h.clone(), 0_u8..7).prop_map(|(h, shift)| Op::Answer { h, shift }),
         2 => (h.clone(), any::<bool>()).prop_map(|(h, some)| Op::Cookie { h, some }),
         1 => (h.clone(), req.clone(), kind.clone(), 0_u8..3, prop::bool::weighted(0.1)).prop_map(
             |(h, req, kind, credentials, redirected)| Op::Head { h, req, kind, credentials, redirected }
@@ -345,6 +371,8 @@ fn op() -> impl Strategy<Value = Op> {
         1 => (h.clone(), req, 0_u8..4).prop_map(|(h, req, kind)| Op::Fail { h, req, kind }),
         2 => (h.clone(), 0_u8..7).prop_map(|(h, advance)| Op::Tick { h, advance }),
         3 => (h.clone(), 0_u8..7).prop_map(|(h, which)| Op::View { h, which }),
+        2 => (h.clone(), any::<bool>(), prop::bool::weighted(0.9))
+            .prop_map(|(h, nonce, network)| Op::Reload { h, nonce, network }),
         1 => (h, 0_u8..3).prop_map(|(h, how)| Op::Cancel { h, how }),
         1 => any::<bool>().prop_map(|other| Op::PartitionChanged { other }),
         1 => Just(Op::Pressure),
@@ -407,6 +435,10 @@ fn engine(settings: Settings) -> Engine {
 
 /// What the run knows of one handle.
 #[derive(Debug)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent facts that the checks read one by one"
+)]
 struct Track {
     handle: SessionHandle,
     proto: Proto,
@@ -419,6 +451,10 @@ struct Track {
     cookie: bool,
     /// The epoch of the request partition of the opening lookup answer.
     opening: Option<Epoch>,
+    /// The number of reloads of a legacy session (one request each).
+    reloads: usize,
+    /// A cache read of the session failed (H-179): only removal or disable can pass.
+    write_off: bool,
 }
 
 /// Why a list of actions came.
@@ -493,6 +529,8 @@ impl Run {
             lookups: VecDeque::new(),
             cookie: false,
             opening: None,
+            reloads: 0,
+            write_off: false,
         });
         let index = self.tracks.len() - 1;
         if proto == Proto::None {
@@ -565,10 +603,14 @@ impl Run {
     }
 
     /// The answer to the oldest lookup of the track, from the store; with
-    /// no lookup due, an answer with nothing found.
+    /// no lookup due, an answer with nothing found. Shift 6: the read
+    /// failed (`CacheFailed`).
     fn answer(&mut self, index: usize, shift: u8) -> TestCaseResult {
         let wall = self.now().wall;
         let lookup = self.tracks[index].lookups.pop_front();
+        if shift == 6 {
+            return self.failed(index, lookup.is_some());
+        }
         let mut answer = match lookup {
             Some(spec) => {
                 let key = spec.request;
@@ -607,6 +649,56 @@ impl Run {
             track.opening = Some(answer.request_epoch);
         }
         self.event(index, Event::CacheResult(answer))
+    }
+
+    /// `CacheFailed` for the track `index`; `due`: a lookup of the track
+    /// had no answer yet.
+    fn failed(&mut self, index: usize, due: bool) -> TestCaseResult {
+        let track = &self.tracks[index];
+        let (open, proto) = (!track.closed, track.proto);
+        let handle = track.handle;
+        let actions = self.engine.handle(self.now(), handle, Event::CacheFailed);
+        if open && proto == Proto::Rqp && !actions.is_empty() {
+            // DL-266: the request at once, as a miss.
+            let miss = matches!(
+                actions.as_slice(),
+                [Action::SendHttpRequest(spec), Action::ScheduleTimer(_)] if !spec.fallback
+            );
+            prop_assert!(miss, "an RQP failed lookup: {:?}", actions);
+            // RQP has no lookup epochs. A removal uses the zero epoch.
+            self.tracks[index].opening = Some(Epoch(0));
+            self.tracks[index].write_off = true;
+        }
+        if open && proto == Proto::Legacy {
+            if actions.last() == Some(&Action::SessionClosed) {
+                // DL-267, DL-268: the opening does not open.
+                let (body, _) = actions.split_at(actions.len() - 1);
+                let loads = body
+                    .iter()
+                    .filter(|a| matches!(a, Action::LoadNormally(_)))
+                    .count();
+                let nulls = body
+                    .iter()
+                    .filter(|a| matches!(a, Action::Intercept(InterceptAnswer::Null(_))))
+                    .count();
+                prop_assert_eq!(loads + nulls, body.len(), "only answers: {:?}", actions);
+                prop_assert!(loads <= 1, "one normal load: {:?}", actions);
+                prop_assert!(loads == 0 || nulls == 0, "a load and nulls: {:?}", actions);
+            } else {
+                // DL-267: a failed refresh read is a miss with no data write.
+                let bad = actions.iter().any(|a| {
+                    matches!(
+                        a,
+                        Action::SendHttpRequest(_) | Action::CommitCache(_) | Action::SessionClosed
+                    )
+                });
+                prop_assert!(!bad, "a legacy failed refresh read: {:?}", actions);
+                if due {
+                    self.tracks[index].write_off = true;
+                }
+            }
+        }
+        self.record(index, actions, Cause::Other)
     }
 
     /// The request id `req` of the track: the last sent one (0, 1), the
@@ -656,13 +748,7 @@ impl Run {
             return self.partition_changed(if *other { Q } else { P });
         }
         if let Op::Pressure = op {
-            for level in [PressureLevel::Moderate, PressureLevel::Critical] {
-                prop_assert_eq!(
-                    self.engine.on_memory_pressure(self.now(), level),
-                    Vec::new()
-                );
-            }
-            return Ok(());
+            return self.pressure();
         }
         if self.tracks.is_empty() {
             return Ok(());
@@ -760,8 +846,95 @@ impl Run {
                 ready,
                 leave,
             } => self.flow(legacy, other, nonce, kind, pieces, ready, leave),
+            Op::Reload { h, nonce, network } => self.reload(pick(h), nonce, network),
             Op::Open { .. } | Op::PartitionChanged { .. } | Op::Pressure => Ok(()),
         }
+    }
+
+    /// `reload` of the track `index` (FSM-01, H-177): the same id and a
+    /// later generation for an open session; the old handle then gives no
+    /// action. A closed handle gives itself back with no action.
+    fn reload(&mut self, index: usize, nonce: bool, network: bool) -> TestCaseResult {
+        let old = self.tracks[index].handle;
+        let nonce = nonce.then(|| menu().delta_nonce);
+        let (handle, actions) = self.engine.reload(self.now(), old, nonce, network);
+        if self.tracks[index].closed {
+            prop_assert_eq!(handle, old, "a closed handle gives itself back");
+            prop_assert_eq!(actions, Vec::new(), "a closed handle: no action");
+            return Ok(());
+        }
+        prop_assert_eq!(handle.id(), old.id(), "reload keeps the id");
+        prop_assert!(
+            handle.generation() > old.generation(),
+            "reload never gives back an old generation: {:?} -> {:?}",
+            old,
+            handle
+        );
+        let track = &mut self.tracks[index];
+        track.handle = handle;
+        match track.proto {
+            Proto::Rqp => {
+                // A new navigation: its own requests, lookups and page.
+                track.sends.clear();
+                track.lookups.clear();
+                track.delivered = false;
+                track.opening = None;
+                track.write_off = false;
+            }
+            Proto::Legacy => track.reloads += 1,
+            Proto::None => prop_assert!(false, "an open track has a protocol"),
+        }
+        self.record(index, actions, Cause::Other)?;
+        // The handle before the reload reaches nothing.
+        let now = self.now();
+        prop_assert_eq!(
+            self.engine.handle(now, old, Event::Tick(Instant(u64::MAX))),
+            Vec::new()
+        );
+        prop_assert_eq!(self.engine.handle(now, old, Event::CacheFailed), Vec::new());
+        prop_assert_eq!(self.engine.reload(now, old, None, true), (old, Vec::new()));
+        prop_assert_eq!(self.engine.cancel(now, old), Vec::new());
+        Ok(())
+    }
+
+    /// `on_memory_pressure` (DL-238 L-3): `Moderate` stops nothing;
+    /// `Critical` stops sessions in handle order, each with the code
+    /// `MEMORY_BUDGET_EXCEEDED` and no write.
+    fn pressure(&mut self) -> TestCaseResult {
+        let moderate = self
+            .engine
+            .on_memory_pressure(self.now(), PressureLevel::Moderate);
+        prop_assert_eq!(moderate, Vec::new(), "Moderate stops nothing");
+        let groups = self
+            .engine
+            .on_memory_pressure(self.now(), PressureLevel::Critical);
+        let mut previous = 0;
+        for (handle, actions) in groups {
+            prop_assert!(handle.id() > previous, "groups in handle order");
+            previous = handle.id();
+            let index = self
+                .tracks
+                .iter()
+                .position(|t| t.handle == handle)
+                .ok_or_else(|| TestCaseError::fail("a group of an unknown handle"))?;
+            prop_assert!(!self.tracks[index].closed, "a group of a closed session");
+            prop_assert!(
+                !actions.iter().any(|a| matches!(a, Action::CommitCache(_))),
+                "a write at memory pressure: {:?}",
+                actions
+            );
+            let named = actions.iter().any(|a| {
+                matches!(a, Action::Result(r) if r.error == Some(ErrorCode::MemoryBudgetExceeded))
+            });
+            prop_assert!(
+                named,
+                "the result names MEMORY_BUDGET_EXCEEDED: {:?}",
+                actions
+            );
+            self.record(index, actions, Cause::Other)?;
+            prop_assert!(self.tracks[index].closed, "the session stops");
+        }
+        Ok(())
     }
 
     /// The steps of [`Op::Flow`].
@@ -993,13 +1166,24 @@ fn check(track: &mut Track, actions: &[Action], cause: Cause) -> TestCaseResult 
                         prop_assert_eq!(spec.fallback, track.sends.len() == 2);
                     }
                     Proto::Legacy => {
-                        prop_assert!(track.sends.len() <= 1, "a second legacy request");
+                        prop_assert!(
+                            track.sends.len() <= 1 + track.reloads,
+                            "a second legacy request in a generation"
+                        );
                         prop_assert!(!spec.fallback);
                     }
                     Proto::None => prop_assert!(false, "a request with no session"),
                 }
             }
             Action::CommitCache(txn) => {
+                prop_assert!(
+                    !track.write_off
+                        || matches!(
+                            txn.transaction().op,
+                            TxnOp::Remove { .. } | TxnOp::DisableKey { .. }
+                        ),
+                    "a data write after CacheFailed: {actions:?}"
+                );
                 let opening = track
                     .opening
                     .ok_or_else(|| TestCaseError::fail("a write before the lookup answer"))?;
@@ -1060,6 +1244,7 @@ fn every_event(request: RequestId) -> Vec<Event> {
     vec![
         Event::WebViewReady,
         Event::CacheResult(LookupResult::new(None, Epoch(0), Epoch(0))),
+        Event::CacheFailed,
         Event::HttpResponseHead(head),
         Event::HttpBodyChunk(BodyChunk::new(request, full.body.clone())),
         Event::HttpCompleted(request),
@@ -1087,5 +1272,115 @@ proptest! {
         let first = run(settings, &ops)?;
         let second = run(settings, &ops)?;
         prop_assert_eq!(first, second, "the same events give the same actions");
+    }
+}
+
+/// A pinned case: `CacheFailed` for an RQP session that waits for its
+/// lookup, for one in the network state and for a reload (DL-266); then a
+/// response that would write.
+#[test]
+fn core_prop_checks_see_failed_lookups() {
+    let settings = Settings {
+        public: false,
+        standard: false,
+        max_sessions: 8,
+    };
+    let open = Op::Open {
+        target: 0,
+        other: false,
+        nonce: true,
+        network: true,
+    };
+    let respond = Op::Respond {
+        h: 0,
+        req: 0,
+        kind: 0,
+        credentials: 0,
+        pieces: 2,
+    };
+    let ops = [
+        open.clone(),
+        Op::Answer { h: 0, shift: 6 },
+        Op::Answer { h: 0, shift: 6 },
+        respond.clone(),
+        Op::Reload {
+            h: 0,
+            nonce: false,
+            network: true,
+        },
+        Op::Answer { h: 0, shift: 6 },
+        Op::Answer { h: 0, shift: 0 },
+        respond,
+        open,
+        Op::Answer { h: 1, shift: 0 },
+        Op::Answer { h: 1, shift: 6 },
+    ];
+    let first = run(settings, &ops).unwrap();
+    assert_eq!(first, run(settings, &ops).unwrap());
+    assert!(
+        first
+            .iter()
+            .flat_map(|(_, actions)| actions)
+            .any(|a| matches!(a, Action::LoadDocument(_))),
+        "the page after the failed read is shown: {first:?}"
+    );
+}
+
+/// A pinned case: a legacy opening whose lookup fails, with a waiting
+/// intercept and without (DL-267, DL-268), and a legacy refresh whose
+/// lookup fails, in both presentations.
+#[test]
+fn core_prop_checks_see_a_failed_legacy_opening_lookup() {
+    for standard in [false, true] {
+        let settings = Settings {
+            public: false,
+            standard,
+            max_sessions: 8,
+        };
+        let open = Op::Open {
+            target: 2,
+            other: false,
+            nonce: false,
+            network: true,
+        };
+        let ops = [
+            open.clone(),
+            Op::View { h: 0, which: 6 },
+            Op::Answer { h: 0, shift: 6 },
+            open,
+            Op::Answer { h: 1, shift: 6 },
+            Op::Flow {
+                legacy: true,
+                other: false,
+                nonce: false,
+                kind: 0,
+                pieces: 1,
+                ready: 0,
+                leave: false,
+            },
+            Op::Reload {
+                h: 2,
+                nonce: false,
+                network: true,
+            },
+            Op::Answer { h: 2, shift: 6 },
+            Op::Cookie { h: 2, some: false },
+            Op::Respond {
+                h: 2,
+                req: 0,
+                kind: 5, // CL-19: cache-offline http
+                credentials: 0,
+                pieces: 1,
+            },
+        ];
+        let trace = run(settings, &ops).unwrap();
+        assert!(trace.iter().flat_map(|(_, actions)| actions).any(|action| matches!(action, Action::CommitCache(txn) if matches!(txn.transaction().op, TxnOp::DisableKey { .. }))), "{trace:?}");
+        let closes = trace
+            .iter()
+            .filter(|(handle, actions)| {
+                handle.generation() == 0 && actions.last() == Some(&Action::SessionClosed)
+            })
+            .count();
+        assert!(closes >= 2, "both failed openings close: {trace:?}");
     }
 }

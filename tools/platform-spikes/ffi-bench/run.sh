@@ -9,8 +9,12 @@
 #   sh tools/platform-spikes/ffi-bench/run.sh android [selfcheck] ART on emulator-5602: android-37
 #
 # Builds the Rust library and the UniFFI bindings, runs the self-checks, then one process per
-# case (path x chunk size), and writes evidence/spikes/wp-04/ffi/<target>.json. All build output
-# goes to the lab root (lab-env.sh), never to the repository.
+# case (direction x path x chunk size), and writes evidence/spikes/wp-09/ffi/<target>.json (the
+# WP-04 results stay in evidence/spikes/wp-04/ffi/). All build output goes to the lab root
+# (lab-env.sh), never to the repository.
+# Directions (WP-09 S1): read (Rust to Kotlin or Swift) and write (Kotlin or Swift to Rust).
+# RQ_FFI_DIRECTIONS="read" or "write" runs one of them; the result file then has only those cases.
+# The result file has the load average of the host at the start and the end of the cases.
 # RQ_FFI_WARMUP and RQ_FFI_DOCS change the document counts for a quick try; then the results go
 # to $LAB_OUT/ffi-bench/ only, because the evidence needs 200 warm-up and 1000 measured documents.
 # Run it with nothing else heavy on the machine. No network after the first build.
@@ -54,11 +58,15 @@ WARMUP=${RQ_FFI_WARMUP:-200}
 DOCS=${RQ_FFI_DOCS:-1000}
 SIZE=1048576
 CHUNKS="16384 65536"
+DIRECTIONS=${RQ_FFI_DIRECTIONS:-read write}
+for d in $DIRECTIONS; do
+    case "$d" in read | write) ;; *) echo "run.sh: RQ_FFI_DIRECTIONS: unknown direction $d" >&2; exit 2 ;; esac
+done
 
 OUT="$LAB_OUT/ffi-bench"
 mkdir -p "$LAB_HOME/tmp" "$GRADLE_USER_HOME" "$OUT/cases" "$OUT/gen"
 if [ "$WARMUP" = 200 ] && [ "$DOCS" = 1000 ]; then
-    RESULTS="$ROOT/evidence/spikes/wp-04/ffi"
+    RESULTS="$ROOT/evidence/spikes/wp-09/ffi"
 else
     RESULTS="$OUT/results"
     echo "note: $WARMUP warm-up and $DOCS measured documents; results go to $RESULTS" >&2
@@ -86,10 +94,16 @@ cargo build --quiet --locked --release --lib
     --metadata-no-deps --out-dir "$OUT/gen" "$DYLIB" >/dev/null
 
 # Stops when the pinned toolchain has no standard library for the target (no automatic install).
-# Load average of the Mac (1, 5, 15 min) before and after the cases of a target; the numbers go
-# to the log and to ffi.md (the result file format of section 10 has no member for them).
+# Load average of the Mac (1, 5, 15 min) before and after the cases of a target: printed to the
+# log, kept in LOAD_START and LOAD_END, and written to the result file (member load).
+loadavg() {
+    sysctl -n vm.loadavg | tr -d '{}' | awk '{$1 = $1; print}'
+}
 load() {
-    echo "load $1: $(sysctl -n vm.loadavg | tr -d '{}' | awk '{$1 = $1; print}')"
+    case "$1" in
+    *" start") LOAD_START=$(loadavg); echo "load $1: $LOAD_START" ;;
+    *) LOAD_END=$(loadavg); echo "load $1: $LOAD_END" ;;
+    esac
 }
 
 need_rust_target() {
@@ -135,22 +149,25 @@ run_jvm() {
     harness --versions "$OUT/jvm-versions.json"
     load "host-jvm start"
     cases=""
-    for path in uniffi-kotlin jni-direct jni-bytearray; do
-        for chunk in $CHUNKS; do
-            f="$OUT/cases/host-jvm-$path-$chunk.json"
-            rm -f "$f"
-            harness --path "$path" --size "$SIZE" --chunk "$chunk" --warmup "$WARMUP" \
-                --docs "$DOCS" --out "$f"
-            cases="$cases $f"
+    for dir in $DIRECTIONS; do
+        for path in uniffi-kotlin jni-direct jni-bytearray; do
+            for chunk in $CHUNKS; do
+                f="$OUT/cases/host-jvm-$dir-$path-$chunk.json"
+                rm -f "$f"
+                harness --path "$path" --direction "$dir" --size "$SIZE" --chunk "$chunk" \
+                    --warmup "$WARMUP" --docs "$DOCS" --out "$f"
+                cases="$cases $f"
+            done
         done
     done
+    load "host-jvm end"
     # shellcheck disable=SC2086
     node "$HERE/merge.mjs" --target host-jvm --date "$DATE" --machine "$HOST_CPU" \
         --os "macOS $(sw_vers -productVersion)" \
         --toolchain "rust=$RUST" --toolchain "uniffi=$UNIFFI" --toolchain "gradle=$GRADLE_VERSION" \
         --toolchain-file "$OUT/jvm-versions.json" \
+        --load-start "$LOAD_START" --load-end "$LOAD_END" \
         --out "$RESULTS/host-jvm.json" $cases
-    load "host-jvm end"
 }
 
 # Module map of the generated UniFFI header and of include/rq_bench.h.
@@ -182,21 +199,24 @@ run_swift() {
     "$BIN" --selfcheck
     load "host-swift start"
     cases=""
-    for path in uniffi-swift c-swift; do
-        for chunk in $CHUNKS; do
-            f="$OUT/cases/host-swift-$path-$chunk.json"
-            rm -f "$f"
-            "$BIN" --path "$path" --size "$SIZE" --chunk "$chunk" --warmup "$WARMUP" \
-                --docs "$DOCS" --out "$f"
-            cases="$cases $f"
+    for dir in $DIRECTIONS; do
+        for path in uniffi-swift c-swift; do
+            for chunk in $CHUNKS; do
+                f="$OUT/cases/host-swift-$dir-$path-$chunk.json"
+                rm -f "$f"
+                "$BIN" --path "$path" --direction "$dir" --size "$SIZE" --chunk "$chunk" \
+                    --warmup "$WARMUP" --docs "$DOCS" --out "$f"
+                cases="$cases $f"
+            done
         done
     done
+    load "host-swift end"
     # shellcheck disable=SC2086
     node "$HERE/merge.mjs" --target host-swift --date "$DATE" --machine "$HOST_CPU" \
         --os "macOS $(sw_vers -productVersion)" \
         --toolchain "rust=$RUST" --toolchain "uniffi=$UNIFFI" --toolchain "swift=$SWIFT" \
+        --load-start "$LOAD_START" --load-end "$LOAD_END" \
         --out "$RESULTS/host-swift.json" $cases
-    load "host-swift end"
 }
 
 run_ios_sim() {
@@ -275,25 +295,28 @@ run_ios_sim() {
     XCODE=$(xcodebuild -version | awk 'NR == 1 { print $2 }')
     load "ios-sim-$SIM_OS start"
     cases=""
-    for path in uniffi-swift c-swift; do
-        for chunk in $CHUNKS; do
-            name="ios-sim-$path-$chunk.json"
-            f="$OUT/cases/ios-sim-$SIM_OS-$path-$chunk.json"
-            rm -f "$f" "$DATA/Documents/$name"
-            app --path "$path" --size "$SIZE" --chunk "$chunk" --warmup "$WARMUP" \
-                --docs "$DOCS" --out "$name"
-            cp "$DATA/Documents/$name" "$f"
-            cases="$cases $f"
+    for dir in $DIRECTIONS; do
+        for path in uniffi-swift c-swift; do
+            for chunk in $CHUNKS; do
+                name="ios-sim-$dir-$path-$chunk.json"
+                f="$OUT/cases/ios-sim-$SIM_OS-$dir-$path-$chunk.json"
+                rm -f "$f" "$DATA/Documents/$name"
+                app --path "$path" --direction "$dir" --size "$SIZE" --chunk "$chunk" \
+                    --warmup "$WARMUP" --docs "$DOCS" --out "$name"
+                cp "$DATA/Documents/$name" "$f"
+                cases="$cases $f"
+            done
         done
     done
+    load "ios-sim-$SIM_OS end"
     # shellcheck disable=SC2086
     node "$HERE/merge.mjs" --target "ios-sim-$SIM_OS" --date "$DATE" \
         --machine "$HOST_CPU (iOS simulator, $(echo "$LAB_SIM_DEVICE_TYPE" | sed 's/.*SimDeviceType\.//'))" \
         --os "$RUNTIME" \
         --toolchain "rust=$RUST" --toolchain "uniffi=$UNIFFI" --toolchain "swift=$SWIFT" \
         --toolchain "xcode=$XCODE" \
+        --load-start "$LOAD_START" --load-end "$LOAD_END" \
         --out "$RESULTS/ios-sim-$SIM_OS.json" $cases
-    load "ios-sim-$SIM_OS end"
 }
 
 run_android() {
@@ -419,24 +442,27 @@ run_android() {
     $ADB pull -q "$D/versions.json" "$OUT/android-versions.json"
     load "$TARGET start"
     cases=""
-    for path in uniffi-kotlin jni-direct jni-bytearray; do
-        for chunk in $CHUNKS; do
-            f="$OUT/cases/$TARGET-$path-$chunk.json"
-            rm -f "$f"
-            harness --path "$path" --size "$SIZE" --chunk "$chunk" --warmup "$WARMUP" \
-                --docs "$DOCS" --out "$D/case.json"
-            $ADB pull -q "$D/case.json" "$f"
-            cases="$cases $f"
+    for dir in $DIRECTIONS; do
+        for path in uniffi-kotlin jni-direct jni-bytearray; do
+            for chunk in $CHUNKS; do
+                f="$OUT/cases/$TARGET-$dir-$path-$chunk.json"
+                rm -f "$f"
+                harness --path "$path" --direction "$dir" --size "$SIZE" --chunk "$chunk" \
+                    --warmup "$WARMUP" --docs "$DOCS" --out "$D/case.json"
+                $ADB pull -q "$D/case.json" "$f"
+                cases="$cases $f"
+            done
         done
     done
+    load "$TARGET end"
     # shellcheck disable=SC2086
     node "$HERE/merge.mjs" --target "$TARGET" --date "$DATE" \
         --machine "$MACHINE" --os "Android $REL (API $API, $BUILD_ID), page size $PAGE" \
         --toolchain "rust=$RUST" --toolchain "uniffi=$UNIFFI" --toolchain "gradle=$GRADLE_VERSION" \
         --toolchain "ndk=$NDK_VERSION" --toolchain "d8=$(basename "$BUILD_TOOLS")" \
         --toolchain-file "$OUT/android-versions.json" \
+        --load-start "$LOAD_START" --load-end "$LOAD_END" \
         --out "$RESULTS/$TARGET.json" $cases
-    load "$TARGET end"
 }
 
 case "$MODE" in

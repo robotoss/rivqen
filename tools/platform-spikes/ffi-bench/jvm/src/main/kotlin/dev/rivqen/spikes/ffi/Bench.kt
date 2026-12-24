@@ -5,8 +5,10 @@ package dev.rivqen.spikes.ffi
 
 import java.nio.ByteBuffer
 import java.security.MessageDigest
+import uniffi.ffi_bench.DocSink
 import uniffi.ffi_bench.DocStream
 import uniffi.ffi_bench.docSha256
+import uniffi.ffi_bench.openSink
 import uniffi.ffi_bench.openStream
 
 /**
@@ -16,8 +18,26 @@ import uniffi.ffi_bench.openStream
  * Timing: the time of a document is the sum of the timed segments open, every read (also the
  * last read that reports the end) and close. The SHA-256 update of a chunk runs between two
  * segments and is not timed. Each segment includes one `System.nanoTime` pair.
+ *
+ * Write direction (WP-09 S1): the time of a document is the sum of open, every write and
+ * close. Between two writes, not timed, the harness fills its reused buffer with the next
+ * chunk (the network side), hashes it, and asks the sink to check the bytes it took.
  */
-internal enum class JvmPath(val id: String, val glueCopiesPerByte: Int) {
+internal enum class Direction(val id: String) {
+    /** Rust gives the document to Kotlin. */
+    READ("read"),
+
+    /** Kotlin gives the document to Rust. */
+    WRITE("write"),
+    ;
+
+    companion object {
+        fun of(id: String): Direction =
+            entries.firstOrNull { it.id == id } ?: throw IllegalArgumentException("unknown direction $id")
+    }
+}
+
+internal enum class JvmPath(val id: String, private val readGlueCopiesPerByte: Int) {
     /**
      * UniFFI through JNA. Rust copies the slice into a `Vec` (counted by Rust), the UniFFI
      * scaffolding writes it into a `RustBuffer` (`Vec<T>::write`, one copy), and the generated
@@ -31,6 +51,18 @@ internal enum class JvmPath(val id: String, val glueCopiesPerByte: Int) {
     /** JNI, Rust copies into a reused `ByteArray` with `SetByteArrayRegion` (counted by Rust). */
     JNI_BYTEARRAY("jni-bytearray", 0),
     ;
+
+    /**
+     * Copies of each byte inside the binding glue, counted from the code. Write direction: 0 on
+     * every path. UniFFI 0.32.2 lowers a `&[u8]` argument with `FfiConverterByRefBytes.lower`:
+     * a `ForeignBytes` struct with `remaining()` and the address of the direct `ByteBuffer`
+     * (`Native.getDirectBufferPointer`), no copy; Rust then copies the slice into the sink. The
+     * JNI paths copy straight from the buffer or the array into the sink (counted by Rust).
+     */
+    fun glueCopiesPerByte(direction: Direction): Int = when (direction) {
+        Direction.READ -> readGlueCopiesPerByte
+        Direction.WRITE -> 0
+    }
 
     companion object {
         fun of(id: String): JvmPath =
@@ -47,6 +79,7 @@ private const val MAX_CHUNK_TIMES = 1 shl 24
 
 internal data class CaseResult(
     val path: String,
+    val direction: String,
     val size: Long,
     val chunk: Int,
     val docs: Int,
@@ -102,8 +135,13 @@ private class Timer {
 /** Result of one document. */
 private class DocRun(val bytes: Long, val rustCopied: Long, val docNs: Long, val chunks: Int)
 
+/** The document bytes `0 until n` (byte `i` is `(i * 31 + 7) mod 251`). */
+internal fun docBytes(n: Int, from: Long = 0): ByteArray =
+    ByteArray(n) { (((from + it) % 251 * 31 + 7) % 251).toByte() }
+
 internal class JvmBench(
     private val path: JvmPath,
+    private val direction: Direction,
     private val size: Long,
     private val chunk: Int,
     private val rssBytes: () -> Long,
@@ -117,6 +155,12 @@ internal class JvmBench(
     private val md: MessageDigest = MessageDigest.getInstance("SHA-256")
     private val direct: ByteBuffer = ByteBuffer.allocateDirect(chunk)
     private val array = ByteArray(chunk)
+
+    /**
+     * Write direction: the bytes `i .. i + n` of the document are `table[i % 251 ..]` (the byte
+     * depends only on `i mod 251`), so one period plus one chunk is enough for any size.
+     */
+    private val table: ByteArray = if (direction == Direction.WRITE) docBytes(251 + chunk) else ByteArray(0)
     private val expected: ByteArray = when (path) {
         JvmPath.UNIFFI_KOTLIN -> docSha256(size.toULong())
         JvmPath.JNI_DIRECT, JvmPath.JNI_BYTEARRAY -> NativeBench.sha256(size)
@@ -146,7 +190,7 @@ internal class JvmBench(
             val r = oneDocument(if (measured) chunkNs else null, chunkCount)
             if (r.bytes != size) throw BenchFailure("document $d: ${r.bytes} bytes, want $size")
             if (r.rustCopied != size) throw BenchFailure("document $d: Rust copied ${r.rustCopied}")
-            val docGlue = path.glueCopiesPerByte * r.bytes
+            val docGlue = path.glueCopiesPerByte(direction) * r.bytes
             if (rustCopied >= 0 && (rustCopied != r.rustCopied || glueCopied != docGlue)) {
                 throw BenchFailure("copied bytes changed")
             }
@@ -161,6 +205,7 @@ internal class JvmBench(
         if (rssBefore < 0 || rssAfter < 0) throw BenchFailure("peak RSS not available")
         return CaseResult(
             path = path.id,
+            direction = direction.id,
             size = size,
             chunk = chunk,
             docs = docs,
@@ -175,8 +220,94 @@ internal class JvmBench(
         )
     }
 
+    private fun oneDocument(chunkNs: LongArray?, chunkAt: Int): DocRun = when (direction) {
+        Direction.READ -> readDocument(chunkNs, chunkAt)
+        Direction.WRITE -> writeDocument(chunkNs, chunkAt)
+    }
+
+    /**
+     * Fills the reused buffer of the path with the document bytes from [at] (not timed: this is
+     * the network side) and adds them to the SHA-256 of the sent bytes. Returns the length.
+     */
+    private fun fill(at: Long): Int {
+        val n = minOf(chunk.toLong(), size - at).toInt()
+        val start = (at % 251).toInt()
+        if (path == JvmPath.JNI_BYTEARRAY) {
+            System.arraycopy(table, start, array, 0, n)
+            md.update(array, 0, n)
+        } else {
+            // Position 0 and limit n: UniFFI passes `remaining()` bytes from the buffer address.
+            direct.clear()
+            direct.put(table, start, n)
+            direct.flip()
+            md.update(direct)
+            direct.flip()
+        }
+        return n
+    }
+
+    /**
+     * Writes one document into a Rust sink; per-write times go to [chunkNs] from [chunkAt].
+     * The sink checks every byte; its SHA-256, the SHA-256 of the sent bytes and the expected
+     * digest must be equal.
+     */
+    private fun writeDocument(chunkNs: LongArray?, chunkAt: Int): DocRun {
+        md.reset()
+        val timer = Timer()
+        var bytes = 0L
+        var chunks = 0
+        val rustCopied: Long
+        val received: ByteArray
+        when (path) {
+            JvmPath.UNIFFI_KOTLIN -> {
+                val s: DocSink = timer.time { openSink(size.toULong(), chunk.toUInt()) }
+                while (bytes < size) {
+                    val n = fill(bytes)
+                    val ok = timer.time { s.writeChunk(direct) }
+                    if (!ok) throw BenchFailure("write refused at $bytes")
+                    chunkNs?.set(chunkAt + chunks, timer.last)
+                    chunks++
+                    bytes += n
+                    if (!s.check()) throw BenchFailure("sink check failed at $bytes")
+                }
+                received = s.finish() ?: throw BenchFailure("sink finish failed")
+                rustCopied = s.copiedBytes().toLong()
+                timer.time { s.close() }
+            }
+            JvmPath.JNI_DIRECT, JvmPath.JNI_BYTEARRAY -> {
+                val h = timer.time { NativeBench.openSink(size, chunk) }
+                if (h == 0L) throw BenchFailure("open sink failed")
+                while (bytes < size) {
+                    val n = fill(bytes)
+                    val rc = timer.time {
+                        if (path == JvmPath.JNI_DIRECT) {
+                            NativeBench.writeDirect(h, direct, n)
+                        } else {
+                            NativeBench.writeArray(h, array, n)
+                        }
+                    }
+                    if (rc != 0) throw BenchFailure("write error $rc at $bytes")
+                    chunkNs?.set(chunkAt + chunks, timer.last)
+                    chunks++
+                    bytes += n
+                    val cc = NativeBench.sinkCheck(h)
+                    if (cc != 0) throw BenchFailure("sink check error $cc at $bytes")
+                }
+                received = ByteArray(32)
+                val fc = NativeBench.sinkFinish(h, received)
+                if (fc != 0) throw BenchFailure("sink finish error $fc")
+                rustCopied = NativeBench.copied(h)
+                val rc = timer.time { NativeBench.close(h) }
+                if (rc != 0) throw BenchFailure("close error $rc")
+            }
+        }
+        if (!received.contentEquals(expected)) throw BenchFailure("SHA-256 of the sink differs")
+        if (!md.digest().contentEquals(expected)) throw BenchFailure("SHA-256 of the sent bytes differs")
+        return DocRun(bytes, rustCopied, timer.docNs, chunks)
+    }
+
     /** Reads one document; per-chunk times go to [chunkNs] from [chunkAt]; a SHA-256 mismatch throws. */
-    private fun oneDocument(chunkNs: LongArray?, chunkAt: Int): DocRun {
+    private fun readDocument(chunkNs: LongArray?, chunkAt: Int): DocRun {
         md.reset()
         val timer = Timer()
         var bytes = 0L

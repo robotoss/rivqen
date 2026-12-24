@@ -64,3 +64,6 @@ tools/upstream-lab/.work/
 
 # Root Cargo workspace (WP-05, DL-142)
 /target/
+
+# Bundles, the Android device kit and device reports (tools/ffi-android)
+/out/

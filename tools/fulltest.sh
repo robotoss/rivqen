@@ -6,7 +6,11 @@
 # CI (.github/workflows/checks.yml) runs the same groups.
 #
 # Usage: sh tools/fulltest.sh [group ...]
-#   Groups: node python core rust java php diff lab docs. No group: all groups.
+#   Groups: node python core rust java php diff lab docs miri ffi-host ffi-android
+#   ffi-ios. No group: all groups except miri (WP-09, H-166: run it on the development
+#   host at a sprint close), ffi-host (WP-09 S2 T-08, H-182: the host toolchains are not
+#   in CI), ffi-android (WP-09 S3 T-01: the Android compiler is not in CI) and ffi-ios
+#   (WP-09 S3 T-07: Swift is not in CI; the Mac part runs with tools/ffi-mobile/mac.sh).
 #
 # Requirements per group (install the dependencies first, see each package README):
 #   node    Node.js 22 or later; `npm ci --ignore-scripts` in tools/rqp-protocol,
@@ -23,6 +27,18 @@
 #   lab     macOS with xcrun and the JDK 21 that tools/upstream-lab/android/lab-env.sh names
 #           (client lab checks that need no UPSTREAM and no emulator; not in CI)
 #   docs    `npm ci` in the repository root
+#   miri    the toolchain nightly-2026-11-01 with the components miri and rust-src (the
+#           pin of fuzz/, DL-242); runs the tests of rivqen-ffi under Miri
+#   ffi-host Linux or macOS with JDK 21, kotlinc 2.4 and Swift 6; JNA 5.19.1 (JNA_JAR, or
+#           the download of tools/ffi-host/run.sh); KOTLIN_STDLIB for a compiler without
+#           a bundled runtime (tools/ffi-host/README.md)
+#   ffi-android the Rust targets aarch64-linux-android and x86_64-linux-android, the
+#           crates fetched (`cargo fetch --locked`), and ANDROID_NDK_HOME or
+#           RQ_ANDROID_CLANG_DIR (tools/ffi-android/README.md); without a compiler the
+#           build step is skipped with a "skip" line
+#   ffi-ios python3 (the fake-tool tests of tools/ffi-ios/run.sh and tools/ffi-mobile/mac.sh);
+#           Swift 6 for the host run of the Swift smoke test, else that step is skipped
+#           with a "skip" line (tools/ffi-ios/README.md)
 #
 # Exit code: 0 when every step passes, 1 otherwise. The log of a failed step is printed.
 
@@ -101,6 +117,15 @@ group_core() {
   # The storage driver without its test API (H-154): the library must build
   # and pass the lints when the feature `test-support` is off.
   step store-no-test-api 'cargo clippy -p rivqen-store --lib -q -- -D warnings && RUSTDOCFLAGS="-D warnings" cargo doc -p rivqen-store --no-deps -q'
+  # H-154. Check normal and build edges for every platform. Propagate cargo errors.
+  step ffi-no-test-api 'tree=$(cargo tree -p rivqen-ffi --all-features -e normal,build,features --target all) && if printf "%s\n" "$tree" | grep -F "rivqen-store feature \"test-support\""; then false; else test "$?" -eq 1; fi'
+  # rivqen-ffi with and without the feature legacy (ADR-019 section 1 rule 6). A
+  # workspace run with --features rivqen-testkit/legacy does not turn on
+  # rivqen-ffi/legacy.
+  step ffi-legacy 'RUST_TEST_THREADS=4 cargo test -p rivqen-ffi --features legacy -q'
+  # The JNI functions of the byte channel (DL-271).
+  step ffi-jni 'cargo clippy -p rivqen-ffi --all-targets --features jni -q -- -D warnings && RUST_TEST_THREADS=4 cargo test -p rivqen-ffi --features jni -q'
+  step ffi-no-legacy 'cargo clippy -p rivqen-ffi --all-targets -q -- -D warnings && RUST_TEST_THREADS=4 cargo test -p rivqen-ffi -q'
   # Linear time of the legacy split and rebuild (C-16, DL-077), release build.
   step core-timing 'cargo test -p rivqen-template --release -q --test legacy_timing -- --ignored'
   step core-deny 'cargo deny check'
@@ -137,6 +162,41 @@ group_lab() {
   step ffi-bench-test '. tools/platform-spikes/lab-env.sh && mkdir -p "$LAB_HOME/tmp" && cd tools/platform-spikes/ffi-bench && cargo test --quiet'
 }
 
+group_miri() {
+  # The handle table and the byte channel of the FFI under Miri (DL-242). The
+  # exports are called from Rust; no foreign code runs.
+  step miri-ffi 'MIRIFLAGS=-Zmiri-strict-provenance cargo +nightly-2026-11-01 miri test -p rivqen-ffi -q'
+  # The control plane with the legacy session (unit tests; no store, no file).
+  step miri-ffi-legacy 'MIRIFLAGS=-Zmiri-strict-provenance cargo +nightly-2026-11-01 miri test -p rivqen-ffi --features legacy --lib -q'
+}
+
+group_ffi_host() {
+  # The binding generator and the host lifecycle suites of the FFI library (DL-247, H-181).
+  step ffi-bindgen 'cd tools/ffi-bindgen && cargo fmt --check && cargo clippy --locked --all-targets -q -- -D warnings && cargo test --locked -q && cargo deny --config ../../deny.toml check licenses bans sources'
+  step ffi-host 'sh tools/ffi-host/run.sh'
+}
+
+group_ffi_android() {
+  # The Android library of rivqen-ffi: checker tests, then the builds and checks (DL-276).
+  step ffi-android-lib 'sh tools/ffi-android/lib/test.sh'
+  step ffi-android-device-test 'sh tools/ffi-android/lib/device-test.sh'
+  if reason=$(cd "$ROOT" && sh tools/ffi-android/build.sh --probe 2>&1); then
+    step ffi-android 'sh tools/ffi-android/build.sh'
+  else
+    echo "skip  ffi-android (${reason#ffi-android: })"
+  fi
+}
+
+group_ffi_ios() {
+  # The iOS runner and mac.sh with fake tools, then the Swift smoke test on the host (DL-248).
+  step ffi-ios-test 'sh tools/ffi-ios/lib/test.sh'
+  if command -v swiftc >/dev/null 2>&1; then
+    step ffi-ios-host-smoke 'sh tools/ffi-ios/lib/host-smoke.sh'
+  else
+    echo "skip  ffi-ios-host-smoke (no swiftc on PATH)"
+  fi
+}
+
 group_docs() {
   step docs 'npm run docs:build'
 }
@@ -144,7 +204,10 @@ group_docs() {
 [ $# -eq 0 ] && set -- node python core rust java php diff lab docs
 for g in "$@"; do
   case $g in
-    node | python | core | rust | java | php | diff | lab | docs) "group_$g" ;;
+    node | python | core | rust | java | php | diff | lab | docs | miri) "group_$g" ;;
+    ffi-host) group_ffi_host ;;
+    ffi-android) group_ffi_android ;;
+    ffi-ios) group_ffi_ios ;;
     *)
       echo "fulltest: unknown group '$g'" >&2
       exit 2

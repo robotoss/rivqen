@@ -22,7 +22,7 @@
 use core::fmt;
 
 use rivqen_cache::key::Partition;
-use rivqen_cache::txn::{EntryVersion, Epoch, SnapshotBody, StoredEntry};
+use rivqen_cache::txn::{EntryVersion, Epoch, SnapshotBody, StoredEntry, TxnOp};
 use rivqen_model::error::ErrorCode;
 use rivqen_model::http::FieldLine;
 use rivqen_model::ids::PartitionId;
@@ -97,7 +97,8 @@ pub(super) struct Exchange {
     pub(super) sent: Now,
     /// The head and the wall time of its arrival.
     pub(super) head: Option<(Box<RqpResponseHead>, UnixTime)>,
-    /// The buffered body, at most `max_document_bytes`.
+    /// The buffered body, at most the F limit of H-158
+    /// (`TemplateLimits::max_full_bytes` of the navigation, DL-253).
     pub(super) body: Vec<u8>,
 }
 
@@ -117,6 +118,15 @@ enum State {
     },
 }
 
+/// The cache write of a session (H-179).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Write {
+    /// The session writes its decisions.
+    On,
+    /// A cache read failed: the session stores no data until it ends.
+    Off,
+}
+
 /// One RQP session.
 pub(super) struct Session {
     /// The URL of the navigation.
@@ -124,7 +134,7 @@ pub(super) struct Session {
     /// The partition of the account.
     pub(super) partition: PartitionId,
     /// The nonce of the first network attempt (DL-063).
-    nonce: Option<Nonce>,
+    pub(super) nonce: Option<Nonce>,
     /// The request fields that the platform adds (H-160).
     pub(super) platform_fields: Vec<FieldLine>,
     /// The key of the `Vary` digests.
@@ -138,6 +148,22 @@ pub(super) struct Session {
     shown: bool,
     /// A `Result` effect was given.
     result_given: bool,
+    /// `Off` after a failed opening read (H-179, DL-266): the session
+    /// stores no data, and a later lookup answer gives no effect.
+    /// [`Session::handle`] keeps removal and disable (H-185).
+    write: Write,
+    /// What the opening lookup gave (DL-238 CR-3): a `Stored` result
+    /// replaces a usable S.
+    opening_s: OpeningS,
+}
+
+/// What the opening lookup of a session gave (DL-238 CR-3).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpeningS {
+    /// No lookup answer yet, no entry, or no entry that reads back.
+    NotUsable,
+    /// An S that `record::stored_snapshot` read back.
+    Usable,
 }
 
 impl fmt::Debug for Session {
@@ -199,8 +225,16 @@ impl Session {
             sends: 0,
             shown: false,
             result_given: false,
+            write: Write::On,
+            opening_s: OpeningS::NotUsable,
         };
         (session, RqpEffect::ScheduleTimer(deadline))
+    }
+
+    /// The session waits for the network: it holds the buffer of its
+    /// exchange and the S of its opening (`RqpEngine::is_buffering`).
+    pub(super) const fn buffers(&self) -> bool {
+        matches!(self.state, State::Network { .. })
     }
 
     /// The request values of the `Vary` digests (DL-232 (a)): the engine
@@ -213,7 +247,35 @@ impl Session {
     }
 
     /// One input (module documentation).
+    ///
+    /// The one point of the write switch (H-179): after a failed opening
+    /// read, keep only `Remove` and `DisableKey` (H-185).
     pub(super) fn handle(
+        &mut self,
+        config: &RqpEngineConfig,
+        now: Now,
+        input: RqpInput,
+        out: &mut Vec<RqpEffect>,
+    ) -> Fate {
+        let start = out.len();
+        let fate = self.route(config, now, input, out);
+        if self.write == Write::Off {
+            let mut tail = out.split_off(start);
+            // Invariant (H-185): only removal and disable pass; any other
+            // operation, also one added later, is cut (fail-closed).
+            tail.retain(|effect| match effect {
+                RqpEffect::Cache(txn) => {
+                    matches!(txn.op, TxnOp::Remove { .. } | TxnOp::DisableKey { .. })
+                }
+                _ => true,
+            });
+            out.append(&mut tail);
+        }
+        fate
+    }
+
+    /// The input to its step (see [`Self::handle`]).
+    fn route(
         &mut self,
         config: &RqpEngineConfig,
         now: Now,
@@ -222,6 +284,7 @@ impl Session {
     ) -> Fate {
         match input {
             RqpInput::Lookup(lookup) => self.on_lookup(config, now, &lookup, out),
+            RqpInput::LookupFailed => self.on_lookup_failed(config, now, out),
             RqpInput::ResponseHead(head) => self.on_head(config, now, head, out),
             RqpInput::BodyChunk { exchange, bytes } => self.on_chunk(config, exchange, &bytes, out),
             RqpInput::BodyEnd { exchange } => self.on_end(config, now, exchange, out),
@@ -256,6 +319,11 @@ impl Session {
         out: &mut Vec<RqpEffect>,
     ) -> Fate {
         if let State::Network { opening, .. } = &self.state {
+            if self.write == Write::Off {
+                // DL-266: after a failed opening read the opening has no
+                // epochs to compare.
+                return Fate::Stays;
+            }
             let same = opening.request_epoch == lookup.request_epoch
                 && opening.site_epoch == lookup.site_epoch
                 && (!self.public_asked || opening.public_epoch == lookup.public_epoch);
@@ -266,11 +334,51 @@ impl Session {
             };
         }
         let opening = self.opening(config, lookup);
+        self.opening_s = if opening.snapshot.is_some() {
+            OpeningS::Usable
+        } else {
+            OpeningS::NotUsable
+        };
         let plan = plan_request(
             &config.navigation,
             &self.url,
             self.partition,
             opening.snapshot.as_ref().map(|(s, _)| s),
+            self.nonce,
+            false,
+        );
+        self.send(config, now, Box::new(opening), plan, out)
+    }
+
+    /// The failed opening read (H-179, DL-266): the request goes at once as
+    /// a miss (no S, so no validators and no delta offer), and the session
+    /// stores no data. A removal uses zero epochs and `Expect::Absent`
+    /// because the lookup gave no entry. Out of the lookup wait it changes
+    /// nothing.
+    fn on_lookup_failed(
+        &mut self,
+        config: &RqpEngineConfig,
+        now: Now,
+        out: &mut Vec<RqpEffect>,
+    ) -> Fate {
+        if !matches!(self.state, State::Lookup { .. }) {
+            return Fate::Stays;
+        }
+        self.write = Write::Off;
+        self.opening_s = OpeningS::NotUsable;
+        let opening = Opening {
+            request_epoch: Epoch(0),
+            public_epoch: Epoch(0),
+            site_epoch: Epoch(0),
+            request_version: None,
+            public_version: None,
+            snapshot: None,
+        };
+        let plan = plan_request(
+            &config.navigation,
+            &self.url,
+            self.partition,
+            None,
             self.nonce,
             false,
         );
@@ -367,8 +475,11 @@ impl Session {
     }
 
     /// Body bytes of the current exchange after its head, buffered up to
-    /// `max_document_bytes`; over it the session ends with a normal load
-    /// and `DOCUMENT_TOO_LARGE`. Bytes before the head give no effect.
+    /// the F limit of H-158 (DL-253): `TemplateLimits::max_full_bytes` of
+    /// the navigation limits, the limit of O plus the largest manifest
+    /// element (65 593 bytes), the limit that `decide` applies to F. Over it
+    /// the session ends with a normal load and `DOCUMENT_TOO_LARGE`. Bytes
+    /// before the head give no effect.
     fn on_chunk(
         &mut self,
         config: &RqpEngineConfig,
@@ -386,7 +497,7 @@ impl Session {
             .body
             .len()
             .checked_add(bytes.len())
-            .is_some_and(|total| total <= config.max_document_bytes);
+            .is_some_and(|total| total <= max_body_bytes(config));
         if !fits {
             return self.fail(ErrorCode::DocumentTooLarge, out);
         }
@@ -506,6 +617,9 @@ impl Session {
             plan: &plan,
         };
         let txn = write::transaction(config, self, &opening, &response, &decision);
+        // H-169: the page fields of the shown document, read before S moves
+        // out of the opening; `None` gives `LoadUrl` (fail closed).
+        let fields = write::shown_fields(&opening, &response, decision.outcome);
         // DL-238 L-3: the document moves into `Show`; no copy.
         let document = match (decision.outcome, decision.next) {
             (RqpOutcome::Stored, Next::Show) if self.shows_full(&head, &plan) => Some(body),
@@ -516,7 +630,7 @@ impl Session {
                 .map(|(_, entry)| entry.body.page.into_vec()),
             _ => None,
         };
-        self.deliver(document, out);
+        self.deliver(document.zip(fields), out);
         if let Some(txn) = txn {
             out.push(RqpEffect::Cache(Box::new(txn)));
         }
@@ -537,13 +651,14 @@ impl Session {
             && rivqen_url::parse(&head.final_url).is_ok_and(|url| url.binding_url() == session_u)
     }
 
-    /// The delivery of a decision (H-66, DL-234 (a)): `Show` of `document`
-    /// (F, P or S after a `304`), or a normal load by the web view.
-    fn deliver(&mut self, document: Option<Vec<u8>>, out: &mut Vec<RqpEffect>) {
-        match document {
-            Some(document) => {
+    /// The delivery of a decision (H-66, DL-234 (a), H-169): `Show` of a
+    /// document (F, P or S after a `304`) with its page fields, or a normal
+    /// load by the web view.
+    fn deliver(&mut self, shown: Option<(Vec<u8>, Vec<FieldLine>)>, out: &mut Vec<RqpEffect>) {
+        match shown {
+            Some((document, fields)) => {
                 self.shown = true;
-                out.push(RqpEffect::Show { document });
+                out.push(RqpEffect::Show { document, fields });
             }
             None => out.push(RqpEffect::LoadUrl),
         }
@@ -556,8 +671,9 @@ impl Session {
         self.end(RqpOutcome::Rejected, Some(code), out)
     }
 
-    /// The session stops (a partition change, DL-229 (a)): a normal load
-    /// when nothing was shown, the result with `code`, `Closed`. No write.
+    /// The session stops (a partition change, DL-229 (a), the stop call of
+    /// the engine): a normal load when nothing was shown, the result with
+    /// `code`, `Closed`. No write. Always [`Fate::Ends`].
     pub(super) fn stop(&mut self, code: ErrorCode, out: &mut Vec<RqpEffect>) -> Fate {
         if !self.shown {
             out.push(RqpEffect::LoadUrl);
@@ -587,6 +703,8 @@ impl Session {
         Fate::Ends
     }
 
+    /// A `Result`; `replaced` only for `Stored` over a usable S (DL-238
+    /// CR-3).
     fn push_result(
         &mut self,
         outcome: RqpOutcome,
@@ -594,8 +712,19 @@ impl Session {
         out: &mut Vec<RqpEffect>,
     ) {
         self.result_given = true;
-        out.push(RqpEffect::Result { outcome, error });
+        out.push(RqpEffect::Result {
+            outcome,
+            error,
+            replaced: outcome == RqpOutcome::Stored && self.opening_s == OpeningS::Usable,
+        });
     }
+}
+
+/// The largest body that a session buffers (DL-253): the F limit of H-158,
+/// `TemplateLimits::max_full_bytes` of the navigation limits. `decide`
+/// rejects a larger F, so a larger body never shows.
+fn max_body_bytes(config: &RqpEngineConfig) -> usize {
+    config.navigation.limits.template().max_full_bytes()
 }
 
 /// `Metric` when the decision counts for the kill switch.

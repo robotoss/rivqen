@@ -84,9 +84,6 @@ const M1_LOAD_URL: [&str; 6] = [
     "FX-RQ-C25-FINAL-HOST-CASE",
 ];
 const PUBLIC_ORIGIN: &str = "https://shop.example.com";
-/// The buffer limit of the run: larger than every fixture body, so that the
-/// checks of `decide` (the template and patch limits) decide.
-const MAX_DOCUMENT: usize = 64 << 20;
 
 fn request_partition() -> PartitionId {
     PartitionId::from_bytes([7; 32])
@@ -122,11 +119,11 @@ fn config_of(inputs: &ClientInputs) -> RqpEngineConfig {
             authenticated_cache: false,
             limits: PatchLimits::new(MAX_PATCH_BYTES, TemplateLimits::default()),
         },
-        max_document_bytes: MAX_DOCUMENT,
         max_sessions: 1,
         deadlines: Deadlines {
             head_ms: 1_000,
             total_ms: 5_000,
+            progress_ms: 5_000,
         },
     }
 }
@@ -182,7 +179,6 @@ fn stored_s(inputs: &ClientInputs, url: &ParsedUrl) -> Result<Option<StoredEntry
         &basis,
         &snapshot,
         url.host(),
-        &[],
         freshness,
         &values,
         &vary_key(),
@@ -212,6 +208,8 @@ struct Run {
     request: Option<Vec<FieldLine>>,
     /// The replace of a cache write.
     replace: Option<StoredEntry>,
+    /// `replaced` of the last `Result` (DL-238 CR-3).
+    replaced: bool,
 }
 
 fn head_of(exchange: ExchangeId, inputs: &ClientInputs) -> RqpInput {
@@ -275,6 +273,7 @@ fn run(inputs: &ClientInputs, url: ParsedUrl) -> Result<Run, String> {
             metric: false,
             request: None,
             replace: None,
+            replaced: false,
         });
     }
     let public = s
@@ -313,14 +312,20 @@ fn run(inputs: &ClientInputs, url: ParsedUrl) -> Result<Run, String> {
         ));
     }
     effects.extend(engine.handle(now(4), id, RqpInput::BodyEnd { exchange }));
-    let result = effects.iter().rev().find_map(|e| match e {
-        RqpEffect::Result { outcome, error } => {
-            Some((*outcome, error.map(rivqen_model::error::ErrorCode::as_str)))
-        }
+    let last = effects.iter().rev().find_map(|e| match e {
+        RqpEffect::Result {
+            outcome,
+            error,
+            replaced,
+        } => Some((
+            (*outcome, error.map(rivqen_model::error::ErrorCode::as_str)),
+            *replaced,
+        )),
         _ => None,
     });
+    let result = last.map(|(result, _)| result);
     let document = effects.iter().find_map(|e| match e {
-        RqpEffect::Show { document } => Some(document.clone()),
+        RqpEffect::Show { document, .. } => Some(document.clone()),
         _ => None,
     });
     let delivery = if effects
@@ -359,6 +364,7 @@ fn run(inputs: &ClientInputs, url: ParsedUrl) -> Result<Run, String> {
         metric: effects.iter().any(|e| matches!(e, RqpEffect::Metric(_))),
         request: Some(send.1),
         replace,
+        replaced: last.is_some_and(|(_, replaced)| replaced),
     })
 }
 
@@ -423,6 +429,13 @@ fn compare(
         "error",
         format!("{:?}", want.error.as_deref()),
         format!("{error:?}"),
+    );
+    // DL-238 CR-3: the S of a fixture is a stored entry that a commit
+    // wrote, so it reads back; only `stored` over it replaces it.
+    diff(
+        "replaced",
+        (outcome == "stored" && inputs.snapshot.is_some()).to_string(),
+        got.replaced.to_string(),
     );
     let delivery = match (want.outcome.as_str(), want.next.as_deref()) {
         ("stored", Some("show")) if redirect_or_other_u(inputs) => {

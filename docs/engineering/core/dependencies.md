@@ -12,7 +12,7 @@ This page lists candidate dependencies for the Rust core with their license and 
 
 | Crate | Version | License (SPDX) | Role | Recommendation |
 |---|---|---|---|---|
-| `uniffi` | 0.32.2 | **MPL-2.0** | Kotlin/Swift bindings | Use (see license note). 0.32.2 takes `basic-toml` 0.1.10 (RUSTSEC-2026-0374, unmaintained): decide in WP-09 (DL-195) |
+| `uniffi` | 0.32.2 | **MPL-2.0** | Kotlin/Swift bindings | Use (see license note). 0.32.2 takes `basic-toml` 0.1.10 (RUSTSEC-2026-0374, unmaintained) only through the binding generator. Decided (H-164, 2026-11-30): `uniffi` =0.32.2 in `rivqen-ffi`, the advisory ignored with that reason; WP-09 adds the pin and the `deny.toml` entries with the crate |
 | `serde` | 1.0.229 | MIT OR Apache-2.0 | Serialization | Use |
 | `serde_json` | 1.0.151 | MIT OR Apache-2.0 | JSON | Use |
 | `thiserror` | 2.0.21 | MIT OR Apache-2.0 | Error types | Use |

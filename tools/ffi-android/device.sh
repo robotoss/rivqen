@@ -15,8 +15,8 @@
 #   all    test, smoke and bench (default)
 #
 # Environment:
-#   RQ_ADB              the adb command (default adb), for example
-#                       "adb -H host.docker.internal -P 5037" in the sandbox
+#   RQ_ADB              the adb command (default adb); the human runs this
+#                       script on the Mac through tools/ffi-mobile/mac.sh
 #   RQ_ANDROID_SERIAL   the device serial (--serial wins)
 #   RQ_BENCH_QUICK=1    a short benchmark (5 warm-up and 20 measured documents)
 #   RQ_REPORT_ROOT      where the report directory goes (default <repository>/out)

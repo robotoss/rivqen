@@ -319,8 +319,9 @@ Do these steps for each run:
 Options: `--kit DIR` (default `out/ffi-android-kit`), `--serial S` (or
 `RQ_ANDROID_SERIAL`), and one step: `check` (device and kit ABI only, no
 push), `test`, `smoke`, `bench` or `all` (default). `RQ_BENCH_QUICK=1` gives a
-short benchmark (5 warm-up and 20 measured documents). In the sandbox, set
-`RQ_ADB="adb -H host.docker.internal -P 5037"`.
+short benchmark (5 warm-up and 20 measured documents). The sandbox does not
+connect to a device: the human runs the device steps on the Mac with
+`sh tools/ffi-mobile/mac.sh`.
 
 ### What the runner does
 
